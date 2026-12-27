@@ -174,7 +174,13 @@ fn parse_pdf_impl(
             });
         }
 
-        for mut block in markdown_to_blocks(trimmed) {
+        let mut page_blocks = markdown_to_blocks(trimmed);
+        if total_pages > 1 {
+            strip_edge_page_number_blocks(&mut page_blocks, page_idx + 1, total_pages);
+        }
+        demote_sentence_like_headings(&mut page_blocks);
+
+        for mut block in page_blocks {
             if let Block::Table {
                 ref mut headers,
                 ref mut rows,
@@ -218,6 +224,85 @@ fn parse_pdf_impl(
 
     doc.meta.section_count = non_empty_pages;
     Ok(doc)
+}
+
+#[cfg(feature = "pdf")]
+fn strip_edge_page_number_blocks(blocks: &mut Vec<Block>, page_num: usize, total_pages: usize) {
+    if blocks.len() <= 1 {
+        return;
+    }
+    if let Some(Block::Paragraph(text)) = blocks.first()
+        && is_high_confidence_page_number(text, page_num, total_pages)
+    {
+        blocks.remove(0);
+    }
+    if blocks.len() <= 1 {
+        return;
+    }
+    if let Some(Block::Paragraph(text)) = blocks.last()
+        && is_high_confidence_page_number(text, page_num, total_pages)
+    {
+        blocks.pop();
+    }
+}
+
+#[cfg(feature = "pdf")]
+fn is_high_confidence_page_number(raw: &str, page_num: usize, total_pages: usize) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 24 || trimmed.contains('\n') {
+        return false;
+    }
+    // 1. 纯数字：必须与当前 PDF 物理页码精确一致，避免误删正文序号或代码行号
+    if let Ok(n) = trimmed.parse::<usize>() {
+        return n == page_num;
+    }
+    // 2. 装饰线包裹的当前页码，如 "- 3 -" / "— 3 —"
+    let stripped_dashes = trimmed
+        .trim_matches(|c: char| matches!(c, '-' | '–' | '—' | ' '))
+        .trim();
+    if stripped_dashes.len() < trimmed.len()
+        && let Ok(n) = stripped_dashes.parse::<usize>()
+    {
+        return n == page_num;
+    }
+    // 3. 显式页码标签："第 X 页" / "Page X" / "X / Y"
+    if let Some(inner) = trimmed
+        .strip_prefix('第')
+        .and_then(|s| s.strip_suffix('页'))
+        && let Ok(n) = inner.trim().parse::<usize>()
+    {
+        return n >= 1 && n <= total_pages;
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("Page ")
+        .or_else(|| trimmed.strip_prefix("page "))
+        .or_else(|| trimmed.strip_prefix("PAGE "))
+        && let Ok(n) = rest.trim().parse::<usize>()
+    {
+        return n >= 1 && n <= total_pages;
+    }
+    if let Some((left, right)) = trimmed.split_once('/')
+        && let (Ok(n), Ok(total)) = (left.trim().parse::<usize>(), right.trim().parse::<usize>())
+    {
+        return n >= 1 && n <= total && total <= total_pages.saturating_add(5);
+    }
+    false
+}
+
+/// 将以句末陈述标点（。；，）结尾的误判 PDF 标题保守降级为普通段落。
+#[cfg(feature = "pdf")]
+fn demote_sentence_like_headings(blocks: &mut [Block]) {
+    for block in blocks.iter_mut() {
+        let should_demote = matches!(
+            block,
+            Block::Heading { text, .. }
+                if text.trim().ends_with(['。', '；', '，'])
+        );
+        if should_demote && let Block::Heading { text, .. } = block {
+            let text = std::mem::take(text);
+            *block = Block::Paragraph(text);
+        }
+    }
 }
 
 #[cfg(feature = "pdf")]
@@ -463,5 +548,29 @@ mod tests {
         )
         .expect_err("all out-of-range pages must error");
         assert!(matches!(err, CoreError::InvalidOption(_)));
+    }
+
+    #[test]
+    fn strips_only_high_confidence_edge_page_numbers_and_demotes_sentence_headings() {
+        let mut blocks = vec![
+            Block::Paragraph(String::from("3")),
+            Block::Heading {
+                level: 2,
+                text: String::from("这是一整句被误判为标题的正文。"),
+            },
+            Block::Paragraph(String::from("3")),
+            Block::Heading {
+                level: 2,
+                text: String::from("为什么选择离线解析？"),
+            },
+            Block::Paragraph(String::from("3 / 12")),
+        ];
+        strip_edge_page_number_blocks(&mut blocks, 3, 12);
+        demote_sentence_like_headings(&mut blocks);
+
+        assert_eq!(blocks.len(), 3);
+        assert!(matches!(&blocks[0], Block::Paragraph(t) if t.ends_with('。')));
+        assert!(matches!(&blocks[1], Block::Paragraph(t) if t == "3"));
+        assert!(matches!(&blocks[2], Block::Heading { level: 2, text } if text.ends_with('？')));
     }
 }

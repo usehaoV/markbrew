@@ -134,6 +134,8 @@ pub fn format_chinese_text(raw: &str, opts: CnFormatOptions) -> (String, CnForma
                 if opts.fix_punctuation {
                     let (fixed, count) = fix_cn_punctuation(&current);
                     stats.punctuation_fixes += count;
+                    let (fixed, ws_count) = remove_spaces_before_cjk_punct(&fixed);
+                    stats.whitespace_fixes += ws_count;
                     current = fixed;
                 }
                 if opts.fix_spacing {
@@ -429,6 +431,45 @@ fn is_cjk_punct_no_space(c: char) -> bool {
     )
 }
 
+/// 移除正文段内紧邻中文闭标点前的半角空格（不触碰行首缩进、换行或跨段 URL 后空格）。
+fn remove_spaces_before_cjk_punct(input: &str) -> (String, usize) {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut fixes = 0usize;
+    let mut i = 0usize;
+    let mut at_line_start = true;
+
+    while i < len {
+        if bytes[i] == b' ' && !at_line_start {
+            let start = i;
+            while i < len && bytes[i] == b' ' {
+                i += 1;
+            }
+            if i < len
+                && let Some(next_ch) = input[i..].chars().next()
+                && is_cjk_punct_no_space(next_ch)
+            {
+                fixes += 1;
+                continue;
+            }
+            out.push_str(&input[start..i]);
+            continue;
+        }
+
+        let ch = input[i..].chars().next().expect("valid utf-8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+        if ch == '\n' {
+            at_line_start = true;
+        } else if ch != ' ' && ch != '\t' {
+            at_line_start = false;
+        }
+    }
+
+    (out, fixes)
+}
+
 /// 将全角破折号替换为 ` -- `，并单遍 O(N) 折叠紧邻多余半角空格，绝不误伤 `--flag`。
 fn fix_em_dashes(input: &str) -> (String, usize) {
     let em_pair = "\u{2014}\u{2014}";
@@ -659,6 +700,17 @@ mod tests {
             "参考 [https://example.org/markbrew](https://example.org/markbrew)。\n裸链接https://example.org/a 。\n英文 [site](https://example.org) ok。"
         );
         assert!(stats.whitespace_fixes >= 1);
+    }
+
+    #[test]
+    fn removes_inline_spaces_before_cjk_punctuation_in_prose() {
+        let input = "参数 a ：值 ，测试 **加粗** 。\n  。保留行首缩进\n第 1 项 、第 2 项 ）结束 ！";
+        let (formatted, stats) = format_chinese_text(input, CnFormatOptions::default());
+        assert_eq!(
+            formatted,
+            "参数 a：值，测试 **加粗**。\n  。保留行首缩进\n第 1 项、第 2 项）结束！"
+        );
+        assert_eq!(stats.whitespace_fixes, 6);
     }
 
     #[test]

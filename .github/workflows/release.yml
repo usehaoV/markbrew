@@ -109,6 +109,8 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -118,8 +120,35 @@ jobs:
         working-directory: dist
         run: sha256sum markbrew-* > SHA256SUMS.txt
 
+      - name: Extract release notes from CHANGELOG.md
+        id: changelog
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          version = tag.removeprefix("v")
+          changelog = pathlib.Path("CHANGELOG.md")
+          body_path = ""
+
+          if changelog.is_file():
+              text = changelog.read_text(encoding="utf-8")
+              pattern = rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## |\Z)"
+              match = re.search(pattern, text, re.MULTILINE | re.DOTALL)
+              if match and match.group(1).strip():
+                  pathlib.Path("release-notes.md").write_text(
+                      match.group(1).strip() + "\n", encoding="utf-8"
+                  )
+                  body_path = "release-notes.md"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"body_path={body_path}\n")
+          PY
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          body_path: ${{ steps.changelog.outputs.body_path }}
           generate_release_notes: true
           files: dist/*

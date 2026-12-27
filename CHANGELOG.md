@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-27
+
+### Fixed
+
+- `install.ps1`: Resolve `/releases/latest` via `HttpWebRequest` with `AllowAutoRedirect = $false` instead of `Invoke-WebRequest -MaximumRedirection 0`, fixing PowerShell 5.1 `PropertyNotFoundStrict` failures under `Set-StrictMode` and avoiding unauthenticated GitHub API rate limits; guard `Response`, `Headers`, and `tag_name` property lookups.
+- `cn_format`: Remove redundant ASCII spaces before closing CJK punctuation (`，。、；：！？）】》”’`) inside prose segments while preserving leading line indentation, newlines, and protected URL trailing spaces.
+- `strip_links`: Match same-length inline backtick spans instead of toggling a boolean flag, preventing unclosed backticks from locking the rest of the line and protecting double-backtick spans.
+- `pdf`: Conservatively drop high-confidence edge standalone page-number paragraphs (exact current page number, dashed variants, or explicit `第 X 页` / `Page X` / `X / Y` labels) on multi-page PDFs without touching mid-page code line numbers, and demote sentence-like misdetected headings ending with `。`, `；`, or `，`.
+
 ## [0.1.0] - 2026-12-27
 
 ### Added

@@ -4,7 +4,7 @@
 
 ## 当前阶段
 
-`v0.1.0` 预发布收口完成（本地已完成第一波体验缺口、全平台发行配置、安装脚本、社区文件与多格式脱敏夹具）；待验收并执行发布前 Release 构建后推送打 `v0.1.0` tag。
+`v0.1.0` 已正式发布，`v0.1.1` 补丁修复与发版准备已在本地就绪（待推送 `main` 与 tag `v0.1.1` 触发 Release）；后续按需推进 `v0.2.0` 与独立包管理器仓库。
 
 ## 进行中
 
@@ -12,8 +12,7 @@
 
 ## 待办
 
-- **`v0.2.0` 生态与格式扩展**：零重依赖长尾格式（`.epub` / `.odt` / `.json` / `.xml`、轻量 `.eml` 与基础 `.rtf`）、`markbrew inspect` / `completions` / `--preset`、独立 Homebrew Tap / Scoop Bucket 自动同步
-- **发布确认**：完成全量 Release 构建与二进制体积复测后，确认 `git push`、验证 GitHub Actions CI（含 `cargo-deny` 与 Linux / macOS symlink 逃逸断言）并打 `v0.1.0` tag 发布产物
+- **`v0.2.0` 生态与格式扩展**：零重依赖长尾格式（`.epub` / `.odt` / `.json` / `.xml`、轻量 `.eml` 与基础 `.rtf`）、HTML `<meta name="author">` 提取、清理 `cargo-deny` 重复依赖警告（`digest`/`sha2`、`miniz_oxide`）、`markbrew inspect` / `completions` / `--preset`、独立 Homebrew Tap / Scoop Bucket 自动同步
 
 ## 阻塞与待确认
 
@@ -21,6 +20,9 @@
 
 ## 最近完成
 
+- 2026-12-27 16:47：完成 `v0.1.1` 本地发版准备 -- 将 `Cargo.toml` / `Cargo.lock` 升至 `0.1.1`，同步 `CHANGELOG.md` `[0.1.1]` 条目与 `ROADMAP.md`（待推送与打 tag 发布）
+- 2026-12-27 16:46：修复 `install.ps1` 与 3 项解析净化缺陷（本地提交 `273180e`）-- `install.ps1` 改用 `HttpWebRequest` 禁跳转直读 `302 Location` 避开 PowerShell 5.1 严格模式报错与 API 限流；`cn_format.rs` 补全正文中文闭标点前去空格并保护行首缩进；`strip_links.rs` 改同长度反引号配对跳过；`pdf.rs` 增加首尾高置信页码保守去噪与陈述句误判标题降级
+- 2026-12-27 13:45：`v0.1.0` 正式发布上线 -- 推送 tag `v0.1.0`（`dca2d91`），`release.yml` 6 平台构建与 `Publish GitHub Release` 7/7 全绿（14m 40s），GitHub Releases 上线 15 项资产（默认/精简 12 个归档 + `SHA256SUMS.txt` + 2 份源码包，瘦身包 1.63--1.9 MB）
 - 2026-12-27 12:46：完成 `v0.1.0` 预发布收口（多格式回归夹具、社区文件与文档同步）-- 新增 `tests/fixtures/docs/` 6 份零敏感合成夹具及端到端测试；补齐 `CHANGELOG.md`、`CONTRIBUTING.md`、`SECURITY.md` 与 Issue 模板；同步更新 `README.md`、`README.en.md`、`docs/guides/mcp-setup.md`、`docs/architecture.md` 与 `ROADMAP.md`
 - 2026-12-27 12:44：完成全平台发行工作流、安全审计与安装脚本模板（本地提交 `cc91248`）-- `release.yml` 扩展至 6 个目标平台（含 Linux `musl`、`ubuntu-24.04-arm`、`macos-15-intel`），`ci.yml` 接入 `cargo-deny` 与 `deny.toml`，新增 `install.sh`、`install.ps1` 与 `packaging/` Homebrew/Scoop 模板
 - 2026-12-27 12:39：完成 JSONL 增量契约与 MCP 能力扩展（本地提交 `c5b85f4`）-- JSONL 补齐 `schema_version` / `chunk_id` / `sha256` / `doc_sha256`；MCP 新增 `list_files`、`pages` 与默认 `outline` 大纲返回
@@ -37,7 +39,9 @@
 
 ## 最近验证
 
-- 2026-12-27 12:57：`v0.1.0` 预发布双轨验收与 Release 体积复测通过 -- `cargo fmt --check` 与 `git diff --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 默认轨与瘦身轨（`--no-default-features`）均零警告；`cargo test --workspace` 默认轨 48/48 通过、瘦身轨 38/38 通过；默认版 Release 为 `21.68 MiB`（`22,736,896 bytes`，较 `21.49 MiB` `+0.19 MiB`），冒烟 `sample.docx` 正常输出 Frontmatter 并脱敏 `dev@example.com.`；瘦身版 Release 为 `3.53 MiB`（`3,699,200 bytes`，较 `3.26 MiB` `+0.27 MiB`），冒烟 `sample_gbk.txt` 自动解码无乱码；限制：本机未安装 `sh` 与 `cargo-deny`，`install.sh` 语法检查、`cargo-deny` 与 Linux / macOS symlink 断言待推送后由 GitHub Actions CI 验证
+- 2026-12-27 16:44：`v0.1.1` 修复双轨校验与 15 份真实 PDF 实测通过 -- `install.ps1` 在 Windows PowerShell 5.1 隔离实测默认/瘦身双版与非法参数报错 3/3 通过；`cargo fmt --check`、`git diff --check` 与正常版/瘦身版双轨 Clippy 零警告；正常版测试 51/51（`markbrew-core` 37 + `markbrew-cli` 14）与瘦身版测试 40/40（`markbrew-core` 30 + `cli` 9 + `mcp` 1）全过；15 份真实 PDF（约 `92 MiB`）在正常版新编 Release（`21.70 MiB`）下零报错，正文中文标点前多余空格由 `514` 降至单行内 `5` 处保护区边缘，首尾精确页码残留 `0`，讲义类误判陈述句标题逐行核验归 `0`；瘦身版 15/15 返回退出码 `3`、零脏输出并明确提示未启用 `pdf` 特性，非 PDF 夹具转换正常；限制：`target/release/markbrew.exe` 因运行中 MCP 进程占锁未覆盖，待重启 MCP 后重编；尚未推送与打 tag
+- 2026-12-27 13:49：`v0.1.0` 线上 Release Windows 包无侵入校验通过 -- 在 `.tmp/` 拉取 `SHA256SUMS.txt`（12 条）、`markbrew-v0.1.0-x86_64-pc-windows-msvc.zip`（SHA256 精确匹配 `e5b74f4d...3c9e`，`markbrew.exe` `21.69 MiB`）与 `markbrew-slim-v0.1.0-x86_64-pc-windows-msvc.zip`（SHA256 精确匹配 `c07ccb53...4f6b`，`markbrew.exe` `3.53 MiB`）；均含 `LICENSE` / `README.md` / `README.en.md`；默认版冒烟 `sample.docx --frontmatter --strip-links --clean-cn --redact --tokens` 正常输出 Frontmatter、脱敏 `[REDACTED:EMAIL].` 并计量 `137` tokens，瘦身版冒烟 `sample_gbk.txt` 自动解码无乱码；限制：未实测 `install.ps1` 写入 PATH 与非 Windows 平台下载运行
+- 2026-12-27 12:57：`v0.1.0` 预发布双轨验收与 Release 体积复测通过 -- `cargo fmt --check` 与 `git diff --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 默认轨与瘦身轨（`--no-default-features`）均零警告；`cargo test --workspace` 默认轨 48/48 通过、瘦身轨 38/38 通过；默认版 Release 为 `21.68 MiB`（`22,736,896 bytes`，较 `21.49 MiB` `+0.19 MiB`），冒烟 `sample.docx` 正常输出 Frontmatter 并脱敏 `dev@example.com.`；瘦身版 Release 为 `3.53 MiB`（`3,699,200 bytes`，较 `3.26 MiB` `+0.27 MiB`），冒烟 `sample_gbk.txt` 自动解码无乱码；限制：后续 CI run #3（`59f155c`）已 5/5 全绿通过 `cargo-deny` 与 Linux / macOS symlink 断言
 
 - 2026-12-27 11:06：全量双轨验收与 Release 冒烟通过 -- `cargo fmt --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 默认轨与瘦身轨（`--no-default-features`）均零警告；`cargo test --workspace` 默认轨 42/42 通过、瘦身轨 33/33 通过；新版 `markbrew.exe`（`21.49 MiB`）转换 `03_cn_en_mixed.pdf --clean-cn --redact` 验证句号前空格已消除且脱敏命中 3 项；`bench/run_bench.py` 14 样本实测落盘 `bench/BENCHMARK.md`；限制：Windows 非管理员 symlink 逃逸断言待 Linux / macOS CI 首次触发验证
 - 2026-12-27 10:02：Antigravity 客户端内 `/mcp` 实机验收通过 -- 3 个工具注册成功；`analyze_markdown` 返回 315 字符 / 148 tokens（`o200k_base`）/ 3 处脱敏命中（零原文回显）；`convert_file` 与 `convert_text` 正常脱敏输出；绝对越权路径与相对穿越路径均被拦截；限制：未做 Cursor 联调，symlink 逃逸断言待 Linux / macOS CI 执行

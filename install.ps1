@@ -16,13 +16,28 @@ function Resolve-Tag {
         return "v$Version"
     }
 
+    $loc = $null
+    $resp = $null
     try {
-        $resp = Invoke-WebRequest -Uri "https://github.com/$Repo/releases/latest" -Method Head -MaximumRedirection 0 -UseBasicParsing -ErrorAction Stop
+        $req = [System.Net.HttpWebRequest]::Create("https://github.com/$Repo/releases/latest")
+        $req.Method = 'HEAD'
+        $req.AllowAutoRedirect = $false
+        $req.UserAgent = 'markbrew-install'
+        $req.Timeout = 15000
+        $resp = $req.GetResponse()
         $loc = $resp.Headers['Location']
     } catch {
-        $loc = $null
-        if ($_.Exception.Response -and $_.Exception.Response.Headers) {
-            $loc = $_.Exception.Response.Headers['Location']
+        $respProp = $_.Exception.PSObject.Properties['Response']
+        if ($respProp -and $respProp.Value) {
+            $resp = $respProp.Value
+            $hdrProp = $resp.PSObject.Properties['Headers']
+            if ($hdrProp -and $hdrProp.Value) {
+                $loc = $hdrProp.Value['Location']
+            }
+        }
+    } finally {
+        if ($resp) {
+            $resp.Close()
         }
     }
 
@@ -32,10 +47,11 @@ function Resolve-Tag {
     }
 
     $api = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -UseBasicParsing
-    if (-not $api.tag_name) {
+    $tagProp = $api.PSObject.Properties['tag_name']
+    if (-not $tagProp -or -not $tagProp.Value) {
         throw 'Failed to resolve latest release tag from GitHub.'
     }
-    return [string]$api.tag_name
+    return [string]$tagProp.Value
 }
 
 switch ($Variant) {

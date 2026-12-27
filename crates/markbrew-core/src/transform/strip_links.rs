@@ -77,19 +77,21 @@ fn strip_links_in_line(line: &str) -> (String, usize) {
     let len = bytes.len();
     let mut out = String::with_capacity(len);
     let mut i = 0usize;
-    let mut in_code = false;
     let mut count = 0usize;
 
     while i < len {
         if bytes[i] == b'`' {
-            in_code = !in_code;
-            out.push('`');
-            i += 1;
+            let tick_count = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            if let Some(end) = find_closing_ticks_in_line(bytes, i + tick_count, tick_count) {
+                out.push_str(&line[i..end]);
+                i = end;
+                continue;
+            }
+            out.push_str(&line[i..i + tick_count]);
+            i += tick_count;
             continue;
         }
-        if !in_code
-            && (bytes[i] == b'[' || (bytes[i] == b'!' && i + 1 < len && bytes[i + 1] == b'['))
-        {
+        if bytes[i] == b'[' || (bytes[i] == b'!' && i + 1 < len && bytes[i + 1] == b'[') {
             let is_image = bytes[i] == b'!';
             let bracket_start = if is_image { i + 1 } else { i };
             if let Some((label, after_paren)) = parse_inline_md_link(line, bracket_start) {
@@ -110,6 +112,22 @@ fn strip_links_in_line(line: &str) -> (String, usize) {
     }
 
     (out, count)
+}
+
+fn find_closing_ticks_in_line(bytes: &[u8], start: usize, tick_count: usize) -> Option<usize> {
+    let mut pos = start;
+    while pos < bytes.len() {
+        if bytes[pos] == b'`' {
+            let run = bytes[pos..].iter().take_while(|&&b| b == b'`').count();
+            if run == tick_count {
+                return Some(pos + run);
+            }
+            pos += run;
+            continue;
+        }
+        pos += 1;
+    }
+    None
 }
 
 fn parse_inline_md_link(line: &str, bracket_start: usize) -> Option<(&str, usize)> {
@@ -136,5 +154,16 @@ mod tests {
         assert_eq!(count, 1);
         assert!(cleaned.contains("访问 markbrew 并保留 `[a](b)`。"));
         assert!(cleaned.contains("[keep](https://example.com)"));
+    }
+
+    #[test]
+    fn handles_unclosed_and_double_backticks_without_locking_line() {
+        let input = "异常反引号` 后仍应剥离 [文档](https://example.com)，但保护 ``[keep](https://example.org)``。";
+        let (cleaned, count) = strip_markdown_links(input);
+        assert_eq!(count, 1);
+        assert_eq!(
+            cleaned,
+            "异常反引号` 后仍应剥离 文档，但保护 ``[keep](https://example.org)``。"
+        );
     }
 }
