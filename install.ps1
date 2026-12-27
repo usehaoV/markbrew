@@ -54,6 +54,67 @@ function Resolve-Tag {
     return [string]$tagProp.Value
 }
 
+function Remove-StaleBackups {
+    param([string]$Dir)
+    $backups = Get-ChildItem -Path $Dir -Filter 'markbrew*.bak' -File -ErrorAction SilentlyContinue
+    if (-not $backups) { return }
+    foreach ($file in $backups) {
+        try {
+            Remove-Item -Path $file.FullName -Force -ErrorAction Stop
+        } catch {
+            # Still locked by a running process; skip silently.
+        }
+    }
+}
+
+function Install-BinaryWithHotSwap {
+    param(
+        [string]$SourcePath,
+        [string]$DestDir,
+        [string]$BinaryName
+    )
+    $destPath = Join-Path $DestDir $BinaryName
+    $stagedPath = Join-Path $DestDir ("$BinaryName.new." + [Guid]::NewGuid().ToString('N'))
+    $backupPath = $null
+
+    try {
+        Copy-Item -Path $SourcePath -Destination $stagedPath -Force
+
+        if (-not (Test-Path -LiteralPath $destPath)) {
+            Move-Item -Path $stagedPath -Destination $destPath -Force
+            return $null
+        }
+
+        try {
+            Move-Item -Path $stagedPath -Destination $destPath -Force -ErrorAction Stop
+            return $null
+        } catch [System.IO.IOException], [System.UnauthorizedAccessException] {
+            $stamp = Get-Date -Format 'yyyyMMddHHmmss'
+            $backupName = "markbrew.old.$stamp.bak"
+            $backupPath = Join-Path $DestDir $backupName
+            if (Test-Path -LiteralPath $backupPath) {
+                $backupName = "markbrew.old.$stamp." + [Guid]::NewGuid().ToString('N').Substring(0, 6) + '.bak'
+                $backupPath = Join-Path $DestDir $backupName
+            }
+            Move-Item -Path $destPath -Destination $backupPath -Force -ErrorAction Stop
+            try {
+                Move-Item -Path $stagedPath -Destination $destPath -Force -ErrorAction Stop
+            } catch {
+                # Roll back the renamed original if placing the new binary fails.
+                if (Test-Path -LiteralPath $backupPath) {
+                    Move-Item -Path $backupPath -Destination $destPath -Force -ErrorAction SilentlyContinue
+                }
+                throw
+            }
+            return $backupName
+        }
+    } finally {
+        if (Test-Path -LiteralPath $stagedPath) {
+            Remove-Item -Path $stagedPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 switch ($Variant) {
     'default' { $Prefix = 'markbrew' }
     'slim'    { $Prefix = 'markbrew-slim' }
@@ -109,9 +170,14 @@ try {
     }
 
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-    Copy-Item -Path $SrcBin -Destination (Join-Path $InstallDir $BinName) -Force
+    Remove-StaleBackups -Dir $InstallDir
+    $BackupName = Install-BinaryWithHotSwap -SourcePath $SrcBin -DestDir $InstallDir -BinaryName $BinName
 
     Write-Host "Installed markbrew $Tag ($Variant, $Target) to $(Join-Path $InstallDir $BinName)"
+    if ($BackupName) {
+        Write-Host "Note: existing $BinName is in use; moved to $BackupName and replaced in place."
+        Write-Host 'Restart running MCP clients to switch; the next install will remove unlocked .bak files automatically.'
+    }
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     if (-not $userPath -or -not ($userPath -split ';' | Where-Object { $_.TrimEnd('\') -ieq $InstallDir.TrimEnd('\') })) {
         Write-Host "Note: add $InstallDir to your user PATH to run 'markbrew' directly."

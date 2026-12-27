@@ -40,7 +40,7 @@ flowchart LR
 | 对比项 | 默认版（`default`） | 瘦身版（`slim` / `--no-default-features`） |
 | :--- | :--- | :--- |
 | 包含 Cargo features | `tokens` + `pdf` + `mcp` | 全部关闭 |
-| Windows x64 体积（`v0.2.0` 实测） | `21.83 MiB` | `3.73 MiB` |
+| Windows x64 体积（`v0.2.1` 实测） | `22.02 MiB` | `3.95 MiB` |
 | 支持格式 | 13 种（含纯文本层 `.pdf`） | 12 种（不含 `.pdf`，遇 PDF 返回退出码 `3`） |
 | 净化管道（去链 / 中文排版 / 脱敏 / Frontmatter） | 全支持 | 全支持 |
 | `--preset` / `inspect` / `completions` | 全支持 | 全支持（PDF `inspect` 返回 `0` 并标 `feature_enabled: false`） |
@@ -68,6 +68,8 @@ irm https://raw.githubusercontent.com/usehaoV/markbrew/main/install.ps1 | iex
 # 如需安装瘦身版，先设置环境变量 MARKBREW_VARIANT
 $env:MARKBREW_VARIANT = 'slim'; irm https://raw.githubusercontent.com/usehaoV/markbrew/main/install.ps1 | iex
 ```
+
+> Windows 原地升级提示：若运行中的 MCP 客户端正在占用 `markbrew.exe`，`install.ps1` 会自动把旧文件改名为 `markbrew.old.<时间戳>.bak` 并换入新版（不中断当前会话）；重启客户端后，下次运行 `install.ps1` 会静默清理已解锁的 `.bak`。
 
 ### 2. 三条高频命令
 
@@ -102,8 +104,8 @@ markbrew mcp --allow-root ./docs
 ```powershell
 cargo test --workspace                        # 默认全功能轨（含 tokens + pdf + mcp）
 cargo test --workspace --no-default-features  # 精简瘦身轨（零重体积依赖）
-cargo build --release                         # 默认版（v0.2.0 Windows x64 实测 21.83 MiB）
-cargo build --release --no-default-features -p markbrew-cli  # 瘦身版（3.73 MiB）
+cargo build --release                         # 默认版（v0.2.1 Windows x64 实测 22.02 MiB）
+cargo build --release --no-default-features -p markbrew-cli  # 瘦身版（3.95 MiB）
 ```
 
 ## 实测基准摘要（vs Python `markitdown 0.1.10`）
@@ -118,7 +120,7 @@ Windows 10 x64（8 核）、14 份零敏感样本（8 PDF + DOCX/XLSX/PPTX/HTML/
 | 14 文件批处理（含启动墙钟） | `116.59 ms` | `7,006.48 ms`（慢约 **60.1×**） |
 | 14 文件批处理峰值内存（RSS） | `27.76 MiB` | `139.88 MiB`（高约 **5.0×**） |
 
-> 注：表格为基准采集快照（`01c18ef`）；`v0.2.0` 线上 Windows x64 Release 实测默认版 `21.83 MiB` / 瘦身版 `3.73 MiB`。瘦身版不含 `.pdf`，因此未单独计入上述 14 份含 PDF 样本的耗时与内存对比。
+> 注：表格为基准采集快照（`01c18ef`）；`v0.2.1` 线上 Windows x64 Release 实测默认版 `22.02 MiB` / 瘦身版 `3.95 MiB`。瘦身版不含 `.pdf`，因此未单独计入上述 14 份含 PDF 样本的耗时与内存对比。
 
 ## 退出码契约
 

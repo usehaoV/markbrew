@@ -4,7 +4,7 @@
 
 ## 当前阶段
 
-`v0.2.1` 本地发版准备已完成（待确认推送 `main` 与 tag `v0.2.1`）；线上最新已发布版本仍为 `v0.2.0`（tag `v0.2.0`，提交 `e91f16d`），支持 13 种纯离线格式，本机 `~/.local/bin/markbrew.exe` 当前为 `0.2.0`。
+`v0.2.1` 已正式发布上线（tag `v0.2.1`，提交 `e2f238c`），支持 13 种纯离线格式；本机 `~/.local/bin/markbrew.exe` 已升级为 `0.2.1` 默认版（运行中 3 个旧 MCP 进程仍持有已改名的 `markbrew.v0.2.0.bak`，待重启客户端后切换并清理）。
 
 ## 进行中
 
@@ -21,6 +21,8 @@
 
 ## 最近完成
 
+- 2026-12-27 21:19：增强 `install.ps1` 支持 Windows 原地热替换与 `.bak` 静默清理 -- 新增 `Remove-StaleBackups`（下次安装时静默删除已解锁 `markbrew*.bak`，锁定文件跳过不报错）与 `Install-BinaryWithHotSwap`（同目录暂存 `.new.<guid>`，遇进程占用自动将旧 exe 改名为 `markbrew.old.<时间戳>.bak` 并换入新版，换入失败自动回滚）；同步更新 `README.md`、`README.en.md`、`CHANGELOG.md` `[Unreleased]` 与 `ROADMAP.md`
+- 2026-12-27 21:15：`v0.2.1` 正式发布上线 -- 推送 `main` 与 tag `v0.2.1`（`e2f238c`），`CI`（`52111587884`，5/5，2m 27s，含 `clap_complete` 的 `cargo-deny` 审计）与 `Release`（`52111623259`，7/7，约 17m）全绿；GitHub Releases 上线 13 项资产（6 平台默认/瘦身 12 个归档 + `SHA256SUMS.txt`）并自动提取 `CHANGELOG.md` `[0.2.1]` 说明；本机通过将占用中的 `v0.2.0` 重命名为 `markbrew.v0.2.0.bak` 后运行 `install.ps1` 完成 `v0.2.1` 默认版安装（待重启客户端切换 MCP 进程并清理 `.bak`）；同步更新 `README.md` 与 `README.en.md` 体积数字为 `v0.2.1` 实测值（`22.02 MiB` / `3.95 MiB`）
 - 2026-12-27 20:53：完成 `v0.2.1` 本地发版准备（`--dry-run`、补全启用提示与升版）-- 新增目录批处理 `--dry-run`（不创建输出目录、不写盘，单文件使用返回退出码 `2`）；为 `completions --help` 与双语 README 补齐 PowerShell / Zsh / Bash / Fish 一行启用示例；`Cargo.toml` / `Cargo.lock` 升至 `0.2.1`，补齐英文 `CHANGELOG.md` `[0.2.1]` 条目并同步 `README.md`、`README.en.md`、`docs/architecture.md` 与 `ROADMAP.md`
 - 2026-12-27 20:40：完成 `markbrew inspect` / `completions` / `--preset` 三件套与 README 双版选型说明（暂不升版本号）-- 引入 `clap_complete` 新增 `completions`（`bash` / `elvish` / `fish` / `powershell` / `zsh`，默认版与瘦身版一致可用）；新增 `--preset`（`llm` / `rag` 512/64 / `safe`，正向叠加且显式覆盖 `--chunk-tokens` 时不强行带出预设 `64` 重叠）；在 `markbrew-core` 新增 `inspect.rs` 与 `markbrew-cli` 子命令 `inspect`（默认轻量体检格式、体积、`sha256`、ZIP 安全、PDF 页数与文本层抽样，可选 `--deep` / `--redact` 不回显原文，支持 text/json 且诊断成功固定退出码 `0`），并将 `serde_json` 改为 CLI 常驻依赖；更新 `README.md` / `README.en.md` 重点说明默认版与瘦身版区别及精简 3 列基准摘要
 - 2026-12-27 20:26：完成 PDF 独立页码围栏清理与 RTF `\tab` / 表格语义拆分（暂不升版本号）-- `pdf.rs` 扩展 `strip_edge_page_number_blocks` 仅剥离首尾无语言且严格匹配当前物理页码的 `Block::CodeBlock`，新增零分配 `strip_trailing_glued_page_number_fence` 清理正文末尾加粗标记与页码开围栏黏连的残留（经真实 PDF 实测回退 `pdf_oxide` 页眉过滤开关避免误删）；`rtf.rs` 将 `\tab` 与正文字面 `\t` 折叠为普通空格，支持 `\trowd` / `\intbl` / `\cell` / `\row` 单遍产出 `Block::Table` 并遵循表格上限，孤立 `\cell` 退化为空格；新增脱敏合成夹具 `tests/fixtures/pdf/11_slide_deck_cn.pdf` 并更新 `generate_fixtures.py` 与 `cli.rs` 回归断言
@@ -40,12 +42,10 @@
 - 2026-12-27 12:39：完成 JSONL 增量契约与 MCP 能力扩展（本地提交 `c5b85f4`）-- JSONL 补齐 `schema_version` / `chunk_id` / `sha256` / `doc_sha256`；MCP 新增 `list_files`、`pages` 与默认 `outline` 大纲返回
 - 2026-12-27 12:30：完成中文编码自动检测、PDF `--pages`、原生元数据与可选 `--frontmatter`（本地提交 `dc761e0`）-- 接入 `encoding_rs` + `chardetng` 自动解码 GBK / GB18030 / Big5，支持 PDF 按页提取与全格式元数据提取
 
-- 2026-12-27 11:45：完成公开文档整理与提交基线收口 -- 将 PDF 双库选型报告迁入 `bench/PDF-BENCHMARK.md` 并同步最新瘦身口径（`3.26 MiB`）；移除内部施工草稿与空目录，统一清理 `README.md`、`README.en.md`、`docs/architecture.md`、`docs/guides/mcp-setup.md`、`docs/README.md`、`ROADMAP.md` 与 `AGENTS.md` 中的内部过程表述及过期状态
-- 2026-12-27 11:06：完成 `v0.1.0` 体积瘦身、基准与 CI/CD 基线 -- 完成 feature 体积拆解（`slim 4.28` / `mcp +3.06` / `tokens +5.95` / `pdf +14.17 MiB`）并启用 `panic = "abort"` 将默认版压至 `21.49 MiB`（`-20.0%`）、瘦身版压至 `3.26 MiB`（`-23.8%`）；修复 `cn_format.rs` 中 Markdown 链接后紧跟中文标点的多余空格；新增 `bench/run_bench.py` 与 `bench/BENCHMARK.md` 完成 14 样本对标 Python `markitdown 0.1.10` 实测（冷启动快 `222×`、热启动批处理快 `33.4×`、峰值内存省 `5.0×`、体积小 `13×`--`85×`）；新增 `.github/workflows/ci.yml` 与 `release.yml` 与中英双语 README
-- 2026-12-27 10:02：完成 `markbrew mcp` 实机联调 -- 在 Antigravity 会话验证 `/mcp` 已加载 `analyze_markdown`、`convert_file`、`convert_text` 3 个只读工具，真实 PDF 转换净化脱敏及绝对／相对越权路径拦截均通过
-
 ## 最近验证
 
+- 2026-12-27 21:19：`install.ps1` Windows 热替换隔离实测 7/7 通过 -- 临时目录 `.tmp/hot-swap-test/` 启动两个真实 `markbrew.exe mcp` 进程制造文件锁，验证语法解析、已解锁 `.bak` 删除、锁定 `.bak` 静默跳过、运行中 `.exe` 自动改名热替换并可执行 `0.2.1`、无暂存文件残留、进程退出后清空全部 `.bak`、普通覆盖与全新安装均通过；`git diff --check` 通过；限制：仅实测 PowerShell 5.1 本地函数提取调用，尚未走线上 `irm ... | iex` 实跑（待推送 `main` 后按需验证）
+- 2026-12-27 21:15：`v0.2.1` 线上 Release Windows 双版校验、冒烟与 `install.ps1` 升级通过 -- 默认版 `markbrew-v0.2.1-x86_64-pc-windows-msvc.zip`（`10,503,131 bytes`，`sha256:389e8351f568eab9e4678e9841e53497ff8ea72edee44e6f6acbde1ecc63a4d9`，解压 `23,093,760 bytes` / `22.02 MiB`）与瘦身版 `markbrew-slim-v0.2.1-x86_64-pc-windows-msvc.zip`（`1,963,951 bytes`，`sha256:c98e44a3100e413e11287856e4d9fdf21c66c1b603459bb27a9ccd8e89892402`，解压 `4,144,128 bytes` / `3.95 MiB`）校验匹配；默认版 `--version` / `inspect` PDF / `--dry-run`（未创建输出目录）/ `--preset rag --chunk-tokens 256`（`overlap=0`）均通过，瘦身版 `--version` / `inspect --format json`（`feature_enabled: false`）/ `completions powershell` 均通过；`install.ps1` 解析 `latest -> v0.2.1` 并通过 SHA-256 校验装入 `~/.local/bin/markbrew.exe`（`0.2.1`）；限制：本机 3 个运行中 MCP 进程仍持有 `markbrew.v0.2.0.bak`，待重启客户端后切换并清理
 - 2026-12-27 20:53：`v0.2.1` 双轨全量验收与双版 Release 实测通过 -- `cargo fmt --check`、`git diff --check` 与文档占位符检查全过；默认轨与瘦身轨 Clippy 零警告；默认轨测试 79/79（`markbrew-core` 60 + `cli unit` 4 + `cli` 13 + `mcp` 2）全过，瘦身轨测试 65/65（`markbrew-core` 50 + `cli unit` 1 + `cli` 13 + `mcp` 1）全过；Windows x64 Release 默认版 `23,088,640 bytes`（`22.02 MiB`，较 `v0.2.0` `+0.19 MiB`），冒烟 `--version` / `inspect` PDF / `--dry-run` 均通过；瘦身版 `4,142,080 bytes`（`3.95 MiB`，较 `v0.2.0` `+0.22 MiB`），冒烟 `inspect` PDF JSON（返回 `0` 且 `feature_enabled: false`）与 DOCX 均通过；限制：本机未安装 `cargo-deny`，`clap_complete` 许可审计待推送 CI 实跑核验，尚未推送与打 tag
 - 2026-12-27 20:40：`inspect` / `completions` / `--preset` 双轨测试与 Clippy 验收通过 -- `cargo fmt --check`、`git diff --check` 与文档占位符检查全过；默认轨 Clippy 与瘦身轨（`--no-default-features`）Clippy 均零警告；默认轨全量测试 78/78（`markbrew-core` 60 + `cli unit` 4 + `cli` 12 + `mcp` 2）全过，瘦身轨全量测试 64/64（`markbrew-core` 50 + `cli unit` 1 + `cli` 12 + `mcp` 1）全过，清理 warning / Clippy 后复测 `inspect::tests` 默认轨 3/3、瘦身轨 2/2 全过；限制：尚未升版本号至 `0.2.1`、未重编 `release` 二进制，亦未在无 `cargo-deny` CLI 的本机复跑许可检查（CI 推送后核验）
 - 2026-12-27 20:26：PDF 页码围栏与 RTF 表格修复双轨验收及 15 份真实 PDF 对照通过 -- `cargo fmt --check`、`git diff --check` 与默认轨/瘦身轨 Clippy 均零警告；默认轨测试 71/71（`markbrew-core` 57 + `cli unit` 3 + `cli` 9 + `mcp` 2）全过，瘦身轨测试 58/58（`markbrew-core` 48 + `cli` 9 + `mcp` 1）全过；2 个本地目录共 15 份真实中文 PDF（约 94 MiB，含 4 份幻灯片式课件、1 份 13.76 MiB 长手册与 10 份教程）对照 `v0.2.0` 实测：4 份课件真实页码代码块 136/136 归零（仅保留 3 处正文卡片徽章）、零意外增删，其余 11 份长手册与教程字节级完全一致；限制：尚未升版本号与重编 `release` 二进制，PPT 无边框卡片误吞问题留作已知限制

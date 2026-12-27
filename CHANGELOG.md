@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Improved
+
+- `install.ps1`: Added Windows hot-swap replacement (`Install-BinaryWithHotSwap`) when `markbrew.exe` is locked by running MCP clients (staging in the same directory, renaming the in-use binary to `markbrew.old.<timestamp>.bak`, placing the new binary with rollback on failure, and printing a restart hint) plus silent cleanup (`Remove-StaleBackups`) of unlocked `markbrew*.bak` files on each run.
+
 ## [0.2.1] - 2026-12-27
 
 ### Added
