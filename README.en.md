@@ -6,7 +6,7 @@ Pour in messy docs. Brew pure Markdown for LLMs.
 
 `markbrew` is a pure-Rust, single-binary document-to-Markdown CLI and `stdio` MCP Server with **zero Python** and **zero ONNX** dependencies. It converts office documents, PDFs, web pages, emails, and structured text offline into clean, redacted, token-efficient Markdown, JSON, or JSONL.
 
-> Status: `v0.2.0` -- **13 offline formats** supported (`.docx`, `.xlsx`, `.pptx`, `.epub`, `.odt`, `.pdf`, `.csv`, `.html`, `.json`, `.xml`, `.eml`, `.rtf`, `.txt`).
+> Status: `v0.2.1` -- **13 offline formats** supported (`.docx`, `.xlsx`, `.pptx`, `.epub`, `.odt`, `.pdf`, `.csv`, `.html`, `.json`, `.xml`, `.eml`, `.rtf`, `.txt`).
 
 ## Pipeline at a Glance
 
@@ -33,25 +33,47 @@ flowchart LR
 | Tables & Web | `.csv` (`.tsv`) / `.html` (`.htm`) | Delimiter detection, script/style stripping, `title` / `author` metadata extraction |
 | Structured & Text | `.json` / `.xml` / `.eml` / `.rtf` / `.txt` (`.md`) | Flat JSON arrays to tables, comment-stripped XML code blocks, EML folding/MIME/attachments, RTF GBK/`\uN`, GBK/GB18030/Big5 auto-decode |
 
+## Which Edition: Default vs Slim
+
+If unsure, **pick the default build**. Choose the slim build only when binary size matters most and you do not need PDF parsing, exact BPE metering, or MCP.
+
+| Feature | Default (`default`) | Slim (`slim` / `--no-default-features`) |
+| :--- | :--- | :--- |
+| Cargo features enabled | `tokens` + `pdf` + `mcp` | None |
+| Windows x64 binary (`v0.2.0`) | `21.83 MiB` | `3.73 MiB` |
+| Formats | 13 (incl. text-layer `.pdf`) | 12 (no `.pdf`; PDF exits with code `3`) |
+| Transform passes (strip-links / clean-cn / redact / frontmatter) | All included | All included |
+| `--preset` / `inspect` / `completions` | All included | All included (`inspect` on PDF exits `0` with `feature_enabled: false`) |
+| `--chunk-tokens` semantic chunking | Exact BPE counts | Deterministic estimate (1 CJK char ≈ 1 tok, 4 non-CJK chars ≈ 1 tok) |
+| `--tokens` exact BPE & cost estimates | `o200k_base` / `cl100k_base` | Disabled (exits `2`; `inspect --deep` omits `tokens`) |
+| `markbrew mcp` stdio MCP Server | Included (4 read-only tools) | Disabled (exits `2`) |
+| Best for | Daily desktop use, Agent / MCP integration, PDF & RAG pipelines | Containers / CI / constrained hosts, lightweight Office/HTML/text batching |
+
 ## Quick Start
 
 ### 1. Install Prebuilt Binary
 
 ```sh
-# macOS / Linux (installs to ~/.local/bin with SHA-256 verification)
+# macOS / Linux (installs default build to ~/.local/bin with SHA-256 verification)
 curl -fsSL https://raw.githubusercontent.com/usehaoV/markbrew/main/install.sh | sh
+
+# Install slim build instead:
+curl -fsSL https://raw.githubusercontent.com/usehaoV/markbrew/main/install.sh | MARKBREW_VARIANT=slim sh
 ```
 
 ```powershell
-# Windows x64 (installs to ~\.local\bin with SHA-256 verification)
+# Windows x64 (installs default build to ~\.local\bin with SHA-256 verification)
 irm https://raw.githubusercontent.com/usehaoV/markbrew/main/install.ps1 | iex
+
+# Install slim build instead:
+$env:MARKBREW_VARIANT = 'slim'; irm https://raw.githubusercontent.com/usehaoV/markbrew/main/install.ps1 | iex
 ```
 
 ### 2. Three Core Commands
 
 ```powershell
-# 1) Single file + YAML Frontmatter + cleanup + redaction + BPE token report
-markbrew spec.docx --frontmatter --strip-links --clean-cn --redact --tokens -o spec.md
+# 1) Single file using a preset (llm / rag / safe) + optional extra flags
+markbrew spec.docx --preset safe --frontmatter --tokens -o spec.md
 
 # 2) Concurrent directory batching to streaming RAG chunk JSONL (honors .gitignore)
 markbrew ./docs --glob "*.pdf" --format jsonl --chunk-tokens 512 --chunk-overlap 64
@@ -60,8 +82,12 @@ markbrew ./docs --glob "*.pdf" --format jsonl --chunk-tokens 512 --chunk-overlap
 markbrew mcp --allow-root ./docs
 ```
 
-### 3. More Useful Recipes
+### 3. More Useful Recipes & Subcommands
 
+- `markbrew spec.docx --preset llm` / `--preset rag` / `--preset safe` — `llm` (strip-links + clean-cn), `rag` (`llm` + frontmatter + `512/64` chunking), `safe` (`llm` + redaction). Flags compose additively; overriding `--chunk-tokens` skips the preset `64` overlap unless `--chunk-overlap` is passed explicitly.
+- `markbrew inspect report.pdf` — offline preflight (format, size, `sha256`, ZIP safety counts, PDF page count & text-layer sampling). Add `--deep` for full parse & outline (`--redact` reports counts only, never raw text) and `--format json` for scripts. Always exits `0` when inspection completes.
+- `markbrew completions bash` — generate shell completion scripts (`bash`, `elvish`, `fish`, `powershell`, `zsh`). One-line setup: `powershell | Out-String | Invoke-Expression`, `zsh > "${fpath[1]}/_markbrew"`, `bash > ~/.local/share/bash-completion/completions/markbrew`, `fish > ~/.config/fish/completions/markbrew.fish`.
+- `markbrew ./docs --output-dir ./out-md --dry-run` — preview planned batch conversions without creating `--output-dir` or writing files.
 - `markbrew report.pdf --pages 1,3-5 --clean-cn` — extract selected PDF pages only.
 - `Get-Content page.html | markbrew - --clean-cn --redact` — convert from `stdin` (pass `--from <fmt>` when unhinted).
 - `markbrew ./docs --output-dir ./out-md --clean-cn --redact` — mirror folder structure safely without self-scanning.
@@ -76,23 +102,23 @@ Prerequisite: Rust toolchain (`edition = "2024"`, `rustc >= 1.85`).
 ```powershell
 cargo test --workspace                        # Default build (tokens + pdf + mcp)
 cargo test --workspace --no-default-features  # Slim build (zero heavy optional deps)
-cargo build --release                         # Default (21.70 MiB on Windows x64 v0.1.1)
-cargo build --release --no-default-features -p markbrew-cli  # Slim (3.53 MiB)
+cargo build --release                         # Default (21.83 MiB on Windows x64 v0.2.0)
+cargo build --release --no-default-features -p markbrew-cli  # Slim (3.73 MiB)
 ```
 
 ## Benchmark Summary (vs Python `markitdown 0.1.10`)
 
 Windows 10 x64 (8 logical CPUs), 14 zero-PII samples (8 PDFs + DOCX/XLSX/PPTX/HTML/CSV/TXT). Full report: [bench/BENCHMARK.md](bench/BENCHMARK.md).
 
-| Metric | `markbrew` default | `markbrew` slim | `markitdown 0.1.10` |
-| :--- | ---: | ---: | ---: |
-| Binary / `site-packages` size | `21.49 MiB` | `3.26 MiB` | `278.42 MiB` (excl. Python runtime) |
-| CLI cold start (`--help` median) | `15.27 ms` | — | `3,387.05 ms` (~**222x** slower) |
-| 14-file batch (warm internal time) | `116.59 ms` | — | `3,897.06 ms` (~**33.4x** slower) |
-| 14-file batch (with process startup) | `116.59 ms` | — | `7,006.48 ms` (~**60.1x** slower) |
-| 14-file batch peak RSS | `27.76 MiB` | — | `139.88 MiB` (**5.0x** higher) |
+| Metric | `markbrew` default | `markitdown 0.1.10` |
+| :--- | ---: | ---: |
+| Binary / `site-packages` size | `21.49 MiB` (slim `3.26 MiB`) | `278.42 MiB` (excl. Python runtime) |
+| CLI cold start (`--help` median) | `15.27 ms` | `3,387.05 ms` (~**222x** slower) |
+| 14-file batch (warm internal time) | `116.59 ms` | `3,897.06 ms` (~**33.4x** slower) |
+| 14-file batch (with process startup) | `116.59 ms` | `7,006.48 ms` (~**60.1x** slower) |
+| 14-file batch peak RSS | `27.76 MiB` | `139.88 MiB` (**5.0x** higher) |
 
-> Note: Benchmark table reflects commit `01c18ef`. `v0.1.1` Windows x64 Release sizes are `21.70 MiB` (default) and `3.53 MiB` (slim).
+> Note: Benchmark table reflects commit `01c18ef`. `v0.2.0` Windows x64 Release sizes are `21.83 MiB` (default) and `3.73 MiB` (slim). Because the slim build excludes `.pdf`, it was not included in the 14-file PDF-inclusive timing and RSS runs above.
 
 ## Exit Codes
 

@@ -1,6 +1,7 @@
 pub mod chunker;
 pub mod emitter;
 pub mod error;
+pub mod inspect;
 pub mod ir;
 pub mod limits;
 pub mod parser;
@@ -16,6 +17,10 @@ pub use emitter::json::JsonEmitter;
 pub use emitter::jsonl::JsonlEmitter;
 pub use emitter::markdown::MarkdownEmitter;
 pub use error::CoreError;
+pub use inspect::{
+    InspectDeepInfo, InspectOptions, InspectReport, OutlineEntry, PdfInspectInfo, ZipInspectInfo,
+    inspect_bytes, inspect_file,
+};
 pub use ir::{
     Block, Chunk, CnFormatStats, DocMeta, Document, FormatKind, ModelEstimate, PipelineReport,
     RedactionFinding, RedactionReport, TokenReport,

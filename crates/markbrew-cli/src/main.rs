@@ -1,4 +1,5 @@
 mod batch;
+mod inspect_cmd;
 #[cfg(feature = "mcp")]
 mod mcp;
 
@@ -8,13 +9,18 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use clap_complete::Shell;
 use markbrew_core::{
     CoreError, FormatKind, Limits, PipelineOptions, PipelineOutput, TokenEncoding, convert_bytes,
     convert_file,
 };
 
 use crate::batch::{render_output, run_directory_batch, write_all_stdout_safe};
+use crate::inspect_cmd::{InspectArgs, run_inspect};
+
+const RAG_PRESET_CHUNK_TOKENS: usize = 512;
+const RAG_PRESET_CHUNK_OVERLAP: usize = 64;
 
 const EXIT_OK: u8 = 0;
 const EXIT_RUNTIME_ERROR: u8 = 1;
@@ -32,6 +38,69 @@ impl std::fmt::Display for CliUsageError {
 }
 
 impl std::error::Error for CliUsageError {}
+
+/// 内置场景净化与切块预设。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum Preset {
+    /// 通用 LLM 阅读：剥离超链接并开启中文排版净化
+    Llm,
+    /// RAG 知识库切块：在 llm 基础上启用 YAML Frontmatter 与 512/64 语义切块
+    Rag,
+    /// 安全分享/外部喂料：在 llm 基础上启用 6 类零正则离线脱敏
+    Safe,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResolvedPipelineFlags {
+    frontmatter: bool,
+    strip_links: bool,
+    clean_cn: bool,
+    redact: bool,
+    chunk_tokens: Option<usize>,
+    chunk_overlap: usize,
+}
+
+fn resolve_preset_flags(
+    preset: Option<Preset>,
+    frontmatter: bool,
+    strip_links: bool,
+    clean_cn: bool,
+    redact: bool,
+    chunk_tokens: Option<usize>,
+    chunk_overlap: Option<usize>,
+) -> ResolvedPipelineFlags {
+    let (p_frontmatter, p_strip_links, p_clean_cn, p_redact, p_chunk_tokens, p_chunk_overlap) =
+        match preset {
+            None => (false, false, false, false, None, None),
+            Some(Preset::Llm) => (false, true, true, false, None, None),
+            Some(Preset::Rag) => (
+                true,
+                true,
+                true,
+                false,
+                Some(RAG_PRESET_CHUNK_TOKENS),
+                Some(RAG_PRESET_CHUNK_OVERLAP),
+            ),
+            Some(Preset::Safe) => (false, true, true, true, None, None),
+        };
+
+    let effective_chunk_tokens = chunk_tokens.or(p_chunk_tokens);
+    // 仅在用户未显式覆盖 `--chunk-tokens` 时才自动带出预设的 overlap，避免手动调小上限时冲突报错。
+    let effective_chunk_overlap = match (chunk_overlap, chunk_tokens, p_chunk_overlap) {
+        (Some(ov), _, _) => ov,
+        (None, None, Some(ov)) => ov,
+        _ => 0,
+    };
+
+    ResolvedPipelineFlags {
+        frontmatter: frontmatter || p_frontmatter,
+        strip_links: strip_links || p_strip_links,
+        clean_cn: clean_cn || p_clean_cn,
+        redact: redact || p_redact,
+        chunk_tokens: effective_chunk_tokens,
+        chunk_overlap: effective_chunk_overlap,
+    }
+}
 
 /// 支持的输出格式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -87,6 +156,10 @@ pub(crate) struct Cli {
     #[arg(long, value_name = "RANGE")]
     pages: Option<String>,
 
+    /// 场景预设：llm（去链 + 中文净化）/ rag（llm + frontmatter + 512/64 切块）/ safe（llm + 脱敏）
+    #[arg(long, value_enum)]
+    preset: Option<Preset>,
+
     /// 在 Markdown 输出顶部附加 YAML Frontmatter 元数据块（默认关闭，JSON / JSONL 始终携带元数据）
     #[arg(long)]
     frontmatter: bool,
@@ -95,9 +168,9 @@ pub(crate) struct Cli {
     #[arg(long, value_name = "TOKENS")]
     chunk_tokens: Option<usize>,
 
-    /// 相邻切块之间保留的安全文本重叠 Token 数（需配合 `--chunk-tokens` 使用）
-    #[arg(long, default_value_t = 0, value_name = "TOKENS")]
-    chunk_overlap: usize,
+    /// 相邻切块之间保留的安全文本重叠 Token 数（需配合 `--chunk-tokens` 或 `--preset rag` 使用）
+    #[arg(long, value_name = "TOKENS")]
+    chunk_overlap: Option<usize>,
 
     /// 目录批处理文件匹配规则，可重复传入（如 `--glob '*.pdf' --glob '!draft/*'`）
     #[arg(long, value_name = "PATTERN")]
@@ -110,6 +183,10 @@ pub(crate) struct Cli {
     /// 目录批处理遇到首个解析或 IO 错误时立即中止
     #[arg(long)]
     fail_fast: bool,
+
+    /// 目录批处理模式下仅预览将要转换的文件与目标路径，不写盘、不创建输出目录
+    #[arg(long)]
+    dry_run: bool,
 
     /// 剥离 Markdown 超链接，仅保留可读文本
     #[arg(long)]
@@ -148,6 +225,20 @@ pub(crate) struct Cli {
 pub(crate) enum Commands {
     /// 启动 stdio 模式 MCP Server，供 AI Agent 客户端安全读取与分析文档
     Mcp(McpArgs),
+    /// 离线轻量体检单文件或标准输入（格式、体量、ZIP 安全、PDF 文本层抽样与可选 `--deep` 统计）
+    Inspect(InspectArgs),
+    /// 生成主流 Shell 的命令行自动补全脚本（输出至 stdout）
+    Completions(CompletionsArgs),
+}
+
+#[derive(Debug, Args)]
+#[command(
+    after_help = "快速启用示例：\n  PowerShell:  markbrew completions powershell | Out-String | Invoke-Expression\n  Zsh:         markbrew completions zsh > \"${fpath[1]}/_markbrew\"\n  Bash:        markbrew completions bash > ~/.local/share/bash-completion/completions/markbrew\n  Fish:        markbrew completions fish > ~/.config/fish/completions/markbrew.fish"
+)]
+pub(crate) struct CompletionsArgs {
+    /// 目标 Shell 类型（bash / elvish / fish / powershell / zsh）
+    #[arg(value_enum, value_name = "SHELL")]
+    shell: Shell,
 }
 
 #[derive(Debug, Args)]
@@ -195,9 +286,22 @@ fn map_exit_code(err: &anyhow::Error) -> u8 {
 }
 
 fn run(cli: &Cli) -> Result<()> {
-    if let Some(Commands::Mcp(mcp_args)) = &cli.command {
-        return run_mcp(mcp_args);
+    match &cli.command {
+        Some(Commands::Mcp(mcp_args)) => return run_mcp(mcp_args),
+        Some(Commands::Inspect(inspect_args)) => return run_inspect(inspect_args),
+        Some(Commands::Completions(comp_args)) => return run_completions(comp_args),
+        None => {}
     }
+
+    let resolved = resolve_preset_flags(
+        cli.preset,
+        cli.frontmatter,
+        cli.strip_links,
+        cli.clean_cn,
+        cli.redact,
+        cli.chunk_tokens,
+        cli.chunk_overlap,
+    );
 
     let format_override = match cli.from.as_deref() {
         Some(raw) => {
@@ -218,21 +322,21 @@ fn run(cli: &Cli) -> Result<()> {
         .filter(|&n| n > 0)
         .ok_or_else(|| CliUsageError(String::from("--max-input-mb 必须为正整数且不能溢出。")))?;
 
-    if cli.chunk_tokens == Some(0) {
+    if resolved.chunk_tokens == Some(0) {
         return Err(CliUsageError(String::from("--chunk-tokens 必须为大于 0 的正整数。")).into());
     }
-    if cli.chunk_overlap > 0 && cli.chunk_tokens.is_none() {
+    if resolved.chunk_overlap > 0 && resolved.chunk_tokens.is_none() {
         return Err(CliUsageError(String::from(
             "使用 --chunk-overlap 时必须同时指定 --chunk-tokens。",
         ))
         .into());
     }
-    if let Some(max_tokens) = cli.chunk_tokens
-        && cli.chunk_overlap >= max_tokens
+    if let Some(max_tokens) = resolved.chunk_tokens
+        && resolved.chunk_overlap >= max_tokens
     {
         return Err(CliUsageError(format!(
             "--chunk-overlap ({}) 必须小于 --chunk-tokens ({max_tokens})。",
-            cli.chunk_overlap
+            resolved.chunk_overlap
         ))
         .into());
     }
@@ -240,15 +344,15 @@ fn run(cli: &Cli) -> Result<()> {
     let opts = PipelineOptions {
         format_override,
         pages: cli.pages.clone(),
-        frontmatter: cli.frontmatter,
-        strip_links: cli.strip_links,
-        clean_cn: cli.clean_cn,
-        redact: cli.redact,
+        frontmatter: resolved.frontmatter,
+        strip_links: resolved.strip_links,
+        clean_cn: resolved.clean_cn,
+        redact: resolved.redact,
         preserve_tables: !cli.no_tables,
         count_tokens: cli.tokens,
         token_encoding,
-        chunk_tokens: cli.chunk_tokens,
-        chunk_overlap: cli.chunk_overlap,
+        chunk_tokens: resolved.chunk_tokens,
+        chunk_overlap: resolved.chunk_overlap,
         limits: Limits {
             max_input_bytes,
             ..Limits::default()
@@ -263,6 +367,10 @@ fn run(cli: &Cli) -> Result<()> {
         if input_path.is_dir() {
             return run_directory_batch(cli, &input_path, &opts);
         }
+    }
+
+    if cli.dry_run {
+        return Err(CliUsageError(String::from("`--dry-run` 仅适用于目录批处理模式。")).into());
     }
 
     if cli.output_dir.is_some() {
@@ -296,7 +404,15 @@ fn run(cli: &Cli) -> Result<()> {
 
     let rendered = render_output(cli.format, &output, !cli.no_tables)?;
     write_rendered(cli.output.as_deref(), &rendered)?;
-    print_diagnostics(cli, &output);
+    print_diagnostics(cli, &resolved, &output);
+    Ok(())
+}
+
+fn run_completions(args: &CompletionsArgs) -> Result<()> {
+    let mut cmd = Cli::command();
+    let mut buf = Vec::new();
+    clap_complete::generate(args.shell, &mut cmd, "markbrew", &mut buf);
+    let _ = write_all_stdout_safe(&buf)?;
     Ok(())
 }
 
@@ -368,7 +484,7 @@ pub(crate) fn write_stdout_line_safe(line: &str) -> Result<bool> {
     write_all_stdout_safe(content.as_bytes())
 }
 
-fn print_diagnostics(cli: &Cli, output: &PipelineOutput) {
+fn print_diagnostics(cli: &Cli, resolved: &ResolvedPipelineFlags, output: &PipelineOutput) {
     if !cli.quiet {
         for warning in &output.document.meta.warnings {
             eprintln!("warning: {warning}");
@@ -381,8 +497,8 @@ fn print_diagnostics(cli: &Cli, output: &PipelineOutput) {
         eprintln!(
             "[markbrew] chunked into {} chunk(s) (max={} overlap={})",
             chunks.len(),
-            cli.chunk_tokens.unwrap_or(0),
-            cli.chunk_overlap
+            resolved.chunk_tokens.unwrap_or(0),
+            resolved.chunk_overlap
         );
     }
 
@@ -419,5 +535,50 @@ fn print_diagnostics(cli: &Cli, output: &PipelineOutput) {
             "[markbrew] redacted {} item(s): {summary}",
             redaction.total_redactions
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_presets_and_explicit_overrides() {
+        let llm = resolve_preset_flags(Some(Preset::Llm), false, false, false, false, None, None);
+        assert!(llm.strip_links && llm.clean_cn && !llm.frontmatter && !llm.redact);
+        assert_eq!(llm.chunk_tokens, None);
+        assert_eq!(llm.chunk_overlap, 0);
+
+        let safe = resolve_preset_flags(Some(Preset::Safe), false, false, false, false, None, None);
+        assert!(safe.strip_links && safe.clean_cn && safe.redact && !safe.frontmatter);
+
+        let rag = resolve_preset_flags(Some(Preset::Rag), false, false, false, false, None, None);
+        assert!(rag.strip_links && rag.clean_cn && rag.frontmatter && !rag.redact);
+        assert_eq!(rag.chunk_tokens, Some(512));
+        assert_eq!(rag.chunk_overlap, 64);
+
+        // 显式覆盖 `--chunk-tokens` 且未指定 `--chunk-overlap` 时，不带出预设 64 避免小块冲突
+        let rag_small = resolve_preset_flags(
+            Some(Preset::Rag),
+            false,
+            false,
+            false,
+            false,
+            Some(32),
+            None,
+        );
+        assert_eq!(rag_small.chunk_tokens, Some(32));
+        assert_eq!(rag_small.chunk_overlap, 0);
+
+        // 显式指定 `--chunk-overlap 0` 可关闭预设重叠
+        let rag_no_overlap =
+            resolve_preset_flags(Some(Preset::Rag), false, false, false, false, None, Some(0));
+        assert_eq!(rag_no_overlap.chunk_tokens, Some(512));
+        assert_eq!(rag_no_overlap.chunk_overlap, 0);
+
+        // 正向叠加 `--redact`
+        let rag_safe =
+            resolve_preset_flags(Some(Preset::Rag), false, false, false, true, None, None);
+        assert!(rag_safe.redact && rag_safe.frontmatter);
     }
 }

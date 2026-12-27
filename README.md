@@ -6,7 +6,7 @@ Pour in messy docs. Brew pure Markdown for LLMs.
 
 `markbrew` 是零 Python、零 ONNX 依赖的纯 Rust 单二进制文档转 Markdown CLI 与 `stdio` MCP Server。把办公文档、PDF、网页、邮件与结构化文本离线萃取出干净、脱敏、省 Token 的 Markdown、JSON 或 JSONL。
 
-> 当前版本：`v0.2.0` -- 支持 **13 种纯离线格式**（`.docx` / `.xlsx` / `.pptx` / `.epub` / `.odt` / `.pdf` / `.csv` / `.html` / `.json` / `.xml` / `.eml` / `.rtf` / `.txt`）。
+> 当前版本：`v0.2.1` -- 支持 **13 种纯离线格式**（`.docx` / `.xlsx` / `.pptx` / `.epub` / `.odt` / `.pdf` / `.csv` / `.html` / `.json` / `.xml` / `.eml` / `.rtf` / `.txt`）。
 
 ## 一眼看懂工作流
 
@@ -33,25 +33,47 @@ flowchart LR
 | 表格与网页 | `.csv`（`.tsv`）/ `.html`（`.htm`） | 自动识别分隔符、HTML 去脚本样式并提取 `title` / `author` |
 | 结构化与长尾 | `.json` / `.xml` / `.eml` / `.rtf` / `.txt`（`.md`） | JSON 扁平数组转表、XML 去注释保真代码块、EML 折叠头与附件清单、RTF GBK/`\uN` 解码、GBK/GB18030/Big5 自动转码 |
 
+## 版本选型：默认版 vs 瘦身版
+
+不知道选哪个版本时，**优先选默认版**；仅在需要极小体积、只处理 Office / 网页 / 文本且不需要 PDF / 精确 BPE / MCP 时选瘦身版。
+
+| 对比项 | 默认版（`default`） | 瘦身版（`slim` / `--no-default-features`） |
+| :--- | :--- | :--- |
+| 包含 Cargo features | `tokens` + `pdf` + `mcp` | 全部关闭 |
+| Windows x64 体积（`v0.2.0` 实测） | `21.83 MiB` | `3.73 MiB` |
+| 支持格式 | 13 种（含纯文本层 `.pdf`） | 12 种（不含 `.pdf`，遇 PDF 返回退出码 `3`） |
+| 净化管道（去链 / 中文排版 / 脱敏 / Frontmatter） | 全支持 | 全支持 |
+| `--preset` / `inspect` / `completions` | 全支持 | 全支持（PDF `inspect` 返回 `0` 并标 `feature_enabled: false`） |
+| `--chunk-tokens` 语义切块 | 支持（精确 BPE 计数） | 支持（确定性估算：中文 1 字约 1 tok，其余 4 字符约 1 tok） |
+| `--tokens` 精确 BPE 计量与模型费用估算 | 支持（`o200k_base` / `cl100k_base`） | 不支持（调用返回退出码 `2`；`inspect --deep` 省略 `tokens`） |
+| `markbrew mcp` stdio MCP Server | 支持（4 个只读工具） | 不支持（调用返回退出码 `2`） |
+| 推荐场景 | 本地主力机、Agent / MCP 接入、PDF 与 RAG 流水线 | 容器/CI/受限环境、无 PDF 轻量化批处理、纯文本与 Office 转换 |
+
 ## 最短路径速查
 
 ### 1. 一键安装（推荐）
 
 ```sh
-# macOS / Linux（默认安装至 ~/.local/bin，自动校验 SHA-256）
+# macOS / Linux（默认安装默认版至 ~/.local/bin，自动校验 SHA-256）
 curl -fsSL https://raw.githubusercontent.com/usehaoV/markbrew/main/install.sh | sh
+
+# 如需安装瘦身版，传入 MARKBREW_VARIANT=slim
+curl -fsSL https://raw.githubusercontent.com/usehaoV/markbrew/main/install.sh | MARKBREW_VARIANT=slim sh
 ```
 
 ```powershell
-# Windows x64（默认安装至 ~\.local\bin，自动校验 SHA-256）
+# Windows x64（默认安装默认版至 ~\.local\bin，自动校验 SHA-256）
 irm https://raw.githubusercontent.com/usehaoV/markbrew/main/install.ps1 | iex
+
+# 如需安装瘦身版，先设置环境变量 MARKBREW_VARIANT
+$env:MARKBREW_VARIANT = 'slim'; irm https://raw.githubusercontent.com/usehaoV/markbrew/main/install.ps1 | iex
 ```
 
 ### 2. 三条高频命令
 
 ```powershell
-# 1) 单文件净化 + YAML 元数据头 + BPE Token 统计
-markbrew spec.docx --frontmatter --strip-links --clean-cn --redact --tokens -o spec.md
+# 1) 单文件场景预设净化（llm / rag / safe），可再叠加 --frontmatter / --tokens / -o
+markbrew spec.docx --preset safe --frontmatter --tokens -o spec.md
 
 # 2) 目录并发批处理并流式输出 RAG 切块 JSONL（遵循 .gitignore）
 markbrew ./docs --glob "*.pdf" --format jsonl --chunk-tokens 512 --chunk-overlap 64
@@ -60,8 +82,12 @@ markbrew ./docs --glob "*.pdf" --format jsonl --chunk-tokens 512 --chunk-overlap
 markbrew mcp --allow-root ./docs
 ```
 
-### 3. 常用扩展参数
+### 3. 常用扩展参数与子命令
 
+- `markbrew spec.docx --preset llm` / `--preset rag` / `--preset safe`：`llm` = 去链 + 中文排版；`rag` = `llm` + Frontmatter + `512/64` 切块；`safe` = `llm` + 脱敏。正向叠加，显式传 `--chunk-tokens` 时不会强行带出预设 `64` 重叠。
+- `markbrew inspect report.pdf`：离线轻量体检（格式、体积、`sha256`、ZIP 安全预检、PDF 页数与文本层抽样）；加 `--deep` 触发完整解析与大纲（加 `--redact` 仅输出脱敏计数、不回显原文）；支持 `--format json`，诊断成功固定返回 `0`。
+- `markbrew completions powershell`：生成 Shell 自动补全脚本（支持 `bash` / `elvish` / `fish` / `powershell` / `zsh`），一行启用：`powershell | Out-String | Invoke-Expression`、`zsh > "${fpath[1]}/_markbrew"`、`bash > ~/.local/share/bash-completion/completions/markbrew`、`fish > ~/.config/fish/completions/markbrew.fish`。
+- `markbrew ./docs --output-dir ./out-md --dry-run`：仅预览待转换文件与目标路径，不写盘、不创建输出目录。
 - `markbrew report.pdf --pages 1,3-5 --clean-cn`：仅提取指定 PDF 页码范围。
 - `Get-Content page.html | markbrew - --clean-cn --redact`：通过 `stdin` 管道转换（无后缀可加 `--from html`）。
 - `markbrew ./docs --output-dir ./out-md --clean-cn --redact`：镜像源目录结构落盘，防自扫描与同名覆盖。
@@ -76,23 +102,23 @@ markbrew mcp --allow-root ./docs
 ```powershell
 cargo test --workspace                        # 默认全功能轨（含 tokens + pdf + mcp）
 cargo test --workspace --no-default-features  # 精简瘦身轨（零重体积依赖）
-cargo build --release                         # 默认版（v0.1.1 Windows x64 实测 21.70 MiB）
-cargo build --release --no-default-features -p markbrew-cli  # 瘦身版（3.53 MiB）
+cargo build --release                         # 默认版（v0.2.0 Windows x64 实测 21.83 MiB）
+cargo build --release --no-default-features -p markbrew-cli  # 瘦身版（3.73 MiB）
 ```
 
 ## 实测基准摘要（vs Python `markitdown 0.1.10`）
 
 Windows 10 x64（8 核）、14 份零敏感样本（8 PDF + DOCX/XLSX/PPTX/HTML/CSV/TXT），完整方法与明细见 [bench/BENCHMARK.md](bench/BENCHMARK.md)。
 
-| 指标 | `markbrew` 默认版 | `markbrew` 瘦身版 | `markitdown 0.1.10` |
-| :--- | ---: | ---: | ---: |
-| 二进制 / `site-packages` 体积 | `21.49 MiB` | `3.26 MiB` | `278.42 MiB`（不含 Python 本体） |
-| CLI 冷启动（`--help` 中位数） | `15.27 ms` | -- | `3,387.05 ms`（慢约 **222×**） |
-| 14 文件批处理（热启动内部耗时） | `116.59 ms` | -- | `3,897.06 ms`（慢约 **33.4×**） |
-| 14 文件批处理（含启动墙钟） | `116.59 ms` | -- | `7,006.48 ms`（慢约 **60.1×**） |
-| 14 文件批处理峰值内存（RSS） | `27.76 MiB` | -- | `139.88 MiB`（高约 **5.0×**） |
+| 指标 | `markbrew` 默认版 | `markitdown 0.1.10` |
+| :--- | ---: | ---: |
+| 二进制 / `site-packages` 体积 | `21.49 MiB`（瘦身版 `3.26 MiB`） | `278.42 MiB`（不含 Python 本体） |
+| CLI 冷启动（`--help` 中位数） | `15.27 ms` | `3,387.05 ms`（慢约 **222×**） |
+| 14 文件批处理（热启动内部耗时） | `116.59 ms` | `3,897.06 ms`（慢约 **33.4×**） |
+| 14 文件批处理（含启动墙钟） | `116.59 ms` | `7,006.48 ms`（慢约 **60.1×**） |
+| 14 文件批处理峰值内存（RSS） | `27.76 MiB` | `139.88 MiB`（高约 **5.0×**） |
 
-> 注：表格为基准采集快照（`01c18ef`）；`v0.1.1` 线上 Windows x64 Release 实测默认版 `21.70 MiB` / 瘦身版 `3.53 MiB`。
+> 注：表格为基准采集快照（`01c18ef`）；`v0.2.0` 线上 Windows x64 Release 实测默认版 `21.83 MiB` / 瘦身版 `3.73 MiB`。瘦身版不含 `.pdf`，因此未单独计入上述 14 份含 PDF 样本的耗时与内存对比。
 
 ## 退出码契约
 

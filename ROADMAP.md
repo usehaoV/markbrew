@@ -4,7 +4,7 @@
 
 ## 当前阶段
 
-`main`（`6685ddd`）已通过 CI `52099630377`（5/5 全绿且零 Node.js 20 弃用告警）；本地已完成 `v0.2.0` 发版准备（待确认提交、推送并打 tag 发布，独立 Homebrew Tap / Scoop Bucket 与 CLI 体验项留至后续版本）。
+`v0.2.1` 本地发版准备已完成（待确认推送 `main` 与 tag `v0.2.1`）；线上最新已发布版本仍为 `v0.2.0`（tag `v0.2.0`，提交 `e91f16d`），支持 13 种纯离线格式，本机 `~/.local/bin/markbrew.exe` 当前为 `0.2.0`。
 
 ## 进行中
 
@@ -12,7 +12,8 @@
 
 ## 待办
 
-- **`v0.2.1` / `v0.3.0` 体验与分发项**：`markbrew inspect` / `completions` / `--preset`、独立 Homebrew Tap / Scoop Bucket（上游 `quick-xml` / `miniz_oxide` / `base64` / `syn` / `windows-sys` 传递重复依赖随上游跟进）
+- **`v0.2.1` / `v0.3.0` 分发与上游跟进项**：独立 Homebrew Tap / Scoop Bucket（上游 `quick-xml` / `miniz_oxide` / `base64` / `syn` / `windows-sys` 传递重复依赖随上游跟进）
+- **已知限制（受限于上游 `pdf_oxide 0.3.82`，不做 ML 版面识别或脆弱坐标启发式，已移出高频待办）**：PPT 风格 PDF 的多栏卡片页可能被 `TableMode::Full` 误吞为无竖线表格或出现标题错序；`pdf_oxide` 内置 `strip_running_headers_footers: true` + `include_artifacts: false` 在真实长手册与课件上会误删正文行、子标题并拆碎目录页（已保持默认 `&Default::default()`，后续随上游升级按需复测）
 
 ## 阻塞与待确认
 
@@ -20,6 +21,10 @@
 
 ## 最近完成
 
+- 2026-12-27 20:53：完成 `v0.2.1` 本地发版准备（`--dry-run`、补全启用提示与升版）-- 新增目录批处理 `--dry-run`（不创建输出目录、不写盘，单文件使用返回退出码 `2`）；为 `completions --help` 与双语 README 补齐 PowerShell / Zsh / Bash / Fish 一行启用示例；`Cargo.toml` / `Cargo.lock` 升至 `0.2.1`，补齐英文 `CHANGELOG.md` `[0.2.1]` 条目并同步 `README.md`、`README.en.md`、`docs/architecture.md` 与 `ROADMAP.md`
+- 2026-12-27 20:40：完成 `markbrew inspect` / `completions` / `--preset` 三件套与 README 双版选型说明（暂不升版本号）-- 引入 `clap_complete` 新增 `completions`（`bash` / `elvish` / `fish` / `powershell` / `zsh`，默认版与瘦身版一致可用）；新增 `--preset`（`llm` / `rag` 512/64 / `safe`，正向叠加且显式覆盖 `--chunk-tokens` 时不强行带出预设 `64` 重叠）；在 `markbrew-core` 新增 `inspect.rs` 与 `markbrew-cli` 子命令 `inspect`（默认轻量体检格式、体积、`sha256`、ZIP 安全、PDF 页数与文本层抽样，可选 `--deep` / `--redact` 不回显原文，支持 text/json 且诊断成功固定退出码 `0`），并将 `serde_json` 改为 CLI 常驻依赖；更新 `README.md` / `README.en.md` 重点说明默认版与瘦身版区别及精简 3 列基准摘要
+- 2026-12-27 20:26：完成 PDF 独立页码围栏清理与 RTF `\tab` / 表格语义拆分（暂不升版本号）-- `pdf.rs` 扩展 `strip_edge_page_number_blocks` 仅剥离首尾无语言且严格匹配当前物理页码的 `Block::CodeBlock`，新增零分配 `strip_trailing_glued_page_number_fence` 清理正文末尾加粗标记与页码开围栏黏连的残留（经真实 PDF 实测回退 `pdf_oxide` 页眉过滤开关避免误删）；`rtf.rs` 将 `\tab` 与正文字面 `\t` 折叠为普通空格，支持 `\trowd` / `\intbl` / `\cell` / `\row` 单遍产出 `Block::Table` 并遵循表格上限，孤立 `\cell` 退化为空格；新增脱敏合成夹具 `tests/fixtures/pdf/11_slide_deck_cn.pdf` 并更新 `generate_fixtures.py` 与 `cli.rs` 回归断言
+- 2026-12-27 19:36：`v0.2.0` 正式发布上线 -- 推送 `main` 与 tag `v0.2.0`（`e91f16d`），`CI`（`52100227599`，5/5）与 `Release`（`52100227953`，7/7，约 19m）全绿且零 Node.js 20 弃用告警；GitHub Releases 上线 13 项资产（6 平台默认/瘦身 12 个归档 + `SHA256SUMS.txt`）并自动提取 `CHANGELOG.md` `[0.2.0]` 说明；本机通过将占用中的旧版 `v0.1.1` 重命名为 `markbrew.v0.1.1.bak` 后运行 `install.ps1` 完成 `v0.2.0` 默认版安装（待重启 `agy` 后清理 `.bak` 并切换运行中 MCP 进程）
 - 2026-12-27 19:14：完成 `v0.2.0` 本地发版准备 -- `Cargo.toml` / `Cargo.lock` 升至 `0.2.0`，补齐英文 `CHANGELOG.md` `[0.2.0]` 条目，同步 `README.md`、`README.en.md`、`docs/architecture.md`、`docs/guides/mcp-setup.md` 与 `ROADMAP.md` 版本状态
 - 2026-12-27 19:08：完成文档与 Agent 速读流程图升级 -- 更新 `README.md`、`README.en.md`、`docs/architecture.md`、`docs/guides/mcp-setup.md`、`docs/README.md` 与 `AGENTS.md`，顶部补齐 Mermaid 工作流/分层/退出码决策/批处理/MCP 调用时序图与最短路径速查，同步 13 种离线格式与 4 个只读工具，移除 `AGENTS.md` 中过时的「MVP / 2--4 周可交付边界」表述
 - 2026-12-27 19:07：完成工程收口（`sha2 0.11` 与 Actions `node24` 升级）-- 根 `Cargo.toml` 升级 `sha2` 至 `0.11` 与 `pdf_oxide` 对齐，一次消除 `sha2` / `digest` / `block-buffer` / `cpufeatures` / `crypto-common` 共 5 个重复依赖；`ci.yml` 与 `release.yml` 升级至 `actions/checkout@v7`、`upload-artifact@v7`、`download-artifact@v8`、`softprops/action-gh-release@v3`（均实证 `using: node24`）
@@ -38,14 +43,15 @@
 - 2026-12-27 11:45：完成公开文档整理与提交基线收口 -- 将 PDF 双库选型报告迁入 `bench/PDF-BENCHMARK.md` 并同步最新瘦身口径（`3.26 MiB`）；移除内部施工草稿与空目录，统一清理 `README.md`、`README.en.md`、`docs/architecture.md`、`docs/guides/mcp-setup.md`、`docs/README.md`、`ROADMAP.md` 与 `AGENTS.md` 中的内部过程表述及过期状态
 - 2026-12-27 11:06：完成 `v0.1.0` 体积瘦身、基准与 CI/CD 基线 -- 完成 feature 体积拆解（`slim 4.28` / `mcp +3.06` / `tokens +5.95` / `pdf +14.17 MiB`）并启用 `panic = "abort"` 将默认版压至 `21.49 MiB`（`-20.0%`）、瘦身版压至 `3.26 MiB`（`-23.8%`）；修复 `cn_format.rs` 中 Markdown 链接后紧跟中文标点的多余空格；新增 `bench/run_bench.py` 与 `bench/BENCHMARK.md` 完成 14 样本对标 Python `markitdown 0.1.10` 实测（冷启动快 `222×`、热启动批处理快 `33.4×`、峰值内存省 `5.0×`、体积小 `13×`--`85×`）；新增 `.github/workflows/ci.yml` 与 `release.yml` 与中英双语 README
 - 2026-12-27 10:02：完成 `markbrew mcp` 实机联调 -- 在 Antigravity 会话验证 `/mcp` 已加载 `analyze_markdown`、`convert_file`、`convert_text` 3 个只读工具，真实 PDF 转换净化脱敏及绝对／相对越权路径拦截均通过
-- 2026-12-27 09:56：落地 `rmcp` `stdio` MCP Server -- 在 `markbrew-cli` 新增默认开启且可裁剪的 `mcp` feature、`RootGuard` 白名单与跨平台路径归一化、3 个只读工具、`tests/mcp.rs` 集成测试及 `docs/guides/mcp-setup.md`
-- 2026-12-26 18:45：落地标题感知语义切块、JSON / JSONL 输出与并发目录批处理 -- 新增 `chunker.rs`、`JsonEmitter`、`JsonlEmitter` 与基于 `ignore` + `rayon` 的 `batch.rs`
-- 2026-12-26 18:32：落地纯 Rust `PdfParser` 与脱敏 PDF 样本集 -- 生成 10 份零敏感中英文 PDF 夹具（约 526 KB），完成 `pdf_oxide 0.3.82` vs `pdf-extract 0.12.1` 实测并接入默认可裁剪的 `pdf` feature
-- 2026-12-26 15:12：补齐 `.pptx` 离线解析器并刷新架构文档 -- 复用 `zip` + `quick-xml`，支持放映顺序、占位符降噪、多级列表、外链、表格与演讲者备注
-- 2026-12-26 15:02：建立 2-crate Cargo workspace 与核心管线 -- 落地 `Document IR`、三组 Trait、`Limits`、`CoreError`、DOCX/XLSX/CSV/HTML/TXT 解析、外链剥离、中文排版净化、6 类 O(N) 脱敏、BPE Token 计量与最小 CLI
 
 ## 最近验证
 
+- 2026-12-27 20:53：`v0.2.1` 双轨全量验收与双版 Release 实测通过 -- `cargo fmt --check`、`git diff --check` 与文档占位符检查全过；默认轨与瘦身轨 Clippy 零警告；默认轨测试 79/79（`markbrew-core` 60 + `cli unit` 4 + `cli` 13 + `mcp` 2）全过，瘦身轨测试 65/65（`markbrew-core` 50 + `cli unit` 1 + `cli` 13 + `mcp` 1）全过；Windows x64 Release 默认版 `23,088,640 bytes`（`22.02 MiB`，较 `v0.2.0` `+0.19 MiB`），冒烟 `--version` / `inspect` PDF / `--dry-run` 均通过；瘦身版 `4,142,080 bytes`（`3.95 MiB`，较 `v0.2.0` `+0.22 MiB`），冒烟 `inspect` PDF JSON（返回 `0` 且 `feature_enabled: false`）与 DOCX 均通过；限制：本机未安装 `cargo-deny`，`clap_complete` 许可审计待推送 CI 实跑核验，尚未推送与打 tag
+- 2026-12-27 20:40：`inspect` / `completions` / `--preset` 双轨测试与 Clippy 验收通过 -- `cargo fmt --check`、`git diff --check` 与文档占位符检查全过；默认轨 Clippy 与瘦身轨（`--no-default-features`）Clippy 均零警告；默认轨全量测试 78/78（`markbrew-core` 60 + `cli unit` 4 + `cli` 12 + `mcp` 2）全过，瘦身轨全量测试 64/64（`markbrew-core` 50 + `cli unit` 1 + `cli` 12 + `mcp` 1）全过，清理 warning / Clippy 后复测 `inspect::tests` 默认轨 3/3、瘦身轨 2/2 全过；限制：尚未升版本号至 `0.2.1`、未重编 `release` 二进制，亦未在无 `cargo-deny` CLI 的本机复跑许可检查（CI 推送后核验）
+- 2026-12-27 20:26：PDF 页码围栏与 RTF 表格修复双轨验收及 15 份真实 PDF 对照通过 -- `cargo fmt --check`、`git diff --check` 与默认轨/瘦身轨 Clippy 均零警告；默认轨测试 71/71（`markbrew-core` 57 + `cli unit` 3 + `cli` 9 + `mcp` 2）全过，瘦身轨测试 58/58（`markbrew-core` 48 + `cli` 9 + `mcp` 1）全过；2 个本地目录共 15 份真实中文 PDF（约 94 MiB，含 4 份幻灯片式课件、1 份 13.76 MiB 长手册与 10 份教程）对照 `v0.2.0` 实测：4 份课件真实页码代码块 136/136 归零（仅保留 3 处正文卡片徽章）、零意外增删，其余 11 份长手册与教程字节级完全一致；限制：尚未升版本号与重编 `release` 二进制，PPT 无边框卡片误吞问题留作已知限制
+
+- 2026-12-27 19:55：`v0.2.0` MCP 重启核查、旧备份清理与 4 份中文课件 PDF 实战转换通过 -- 重启 `agy` 后 `list_files`（白名单返回 22 份样本，覆盖 13 种扩展名）、`convert_text`（`json`）、`analyze_markdown`（`o200k_base` 统计、大纲与脱敏计数不回显原文）及 `convert_file`（`epub` / `eml` / `odt` / `rtf` / `xml`）均实测正常，并删除旧备份 `markbrew.v0.1.1.bak`；另用 CLI 默认参数转换 4 份 2.2--3.7 MB 幻灯片式中文 PDF（总计约 5.3s，0 报错 0 告警）；发现限制：PDF 独立页码被包裹为代码块、少数多栏卡片标题/序号错序拆格及表格末行溢出、`sample.rtf` 保留原始 `\t`，已记入 `v0.2.1` 待办待合成夹具复现
+- 2026-12-27 19:36：`v0.2.0` 线上 Release Windows 双版校验、6 新格式冒烟与 `install.ps1` 升级通过 -- 默认版 `markbrew-v0.2.0-x86_64-pc-windows-msvc.zip`（`10,417,662 bytes`，`sha256:5279e143f68572f9e99bcf0a4a518438898cb3ebfe06ba909090c095d3575915`，解压 `21.83 MiB`）与瘦身版 `markbrew-slim-v0.2.0-x86_64-pc-windows-msvc.zip`（`1,866,223 bytes`，`sha256:578f3f96964a60d537d18637581d3c35766840dcce3e1c3bc3633e428446dec1`，解压 `3.73 MiB`）校验匹配；实测 `.eml` / `.rtf` / `.epub` / `.odt` / `.json` / `.xml` 6 种新格式转换正常（注：`sample.eml` `--redact` 脱敏正文 3 处邮箱，YAML Frontmatter `author` 原样保留元数据）；`install.ps1` 实测 `latest -> v0.2.0` 解析与 SHA-256 校验安装通过；限制：运行中 2 个 `markbrew.exe` 进程仍持有已改名的 `markbrew.v0.1.1.bak`，需重启 `agy` 后生效
 - 2026-12-27 19:13：远端 CI `52099630377`（`6685ddd`）全绿通过 -- `Security & License Audit`（含 `cargo-deny`，25s）、`Format check`（23s）与 3 平台 `Lint & Test`（macOS 1m9s / Ubuntu 50s / Windows 1m56s）5/5 通过，且零 Node.js 20 弃用告警（仅 macOS arm64 runner 队列容量提示）
 - 2026-12-27 19:08：工程收口与文档升级验收通过 -- `cargo tree --workspace --all-features -d` 确认 5 个加密系重复 crate 已清零；`sha2 0.11` 下双轨测试通过（默认轨 67/67、瘦身轨 56/56），双轨 Clippy 零警告；`rg` 模板占位符零残留、`git diff --check` 通过；限制：本机未安装 `cargo-deny` CLI，Actions `node24` 消除弃用提示待首次推送 CI 实跑确认，尚未重编 `release` 二进制
 - 2026-12-27 19:02：`v0.2.0` 第三刀（`.eml` / `.rtf`）双轨验收通过 -- `cargo fmt --check`、`git diff --check` 与默认轨/瘦身轨 Clippy 均零警告；默认轨测试 67/67（`markbrew-core` 53 + `cli` 9 + `mcp` 2 + `cli unit` 3）全过，瘦身轨测试 56/56（`markbrew-core` 46 + `cli` 9 + `mcp` 1）全过；限制：尚未重新编译 `release` 二进制，暂未推送远端

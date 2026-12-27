@@ -792,9 +792,281 @@ fn cli_converts_office_and_text_fixtures() {
     assert!(rtf_stdout.contains("format: RTF"));
     assert!(rtf_stdout.contains("title: \"RTF 样本\""));
     assert!(rtf_stdout.contains("author: \"markbrew-fixture\""));
-    assert!(rtf_stdout.contains("Markbrew RTF"));
+    assert!(rtf_stdout.contains("Markbrew RTF 离线测试"));
+    assert!(!rtf_stdout.contains('\t'));
     assert!(rtf_stdout.contains("中文测试"));
     assert!(rtf_stdout.contains("[REDACTED:EMAIL]"));
     assert!(!rtf_stdout.contains("SimSun"));
     assert!(!rtf_stdout.contains("IgnoreGen"));
+}
+
+#[test]
+fn cli_generates_shell_completions_for_supported_shells() {
+    for shell in ["bash", "elvish", "fish", "powershell", "zsh"] {
+        let out = Command::new(bin_path())
+            .args(["completions", shell])
+            .output()
+            .expect("run markbrew completions");
+        assert!(
+            out.status.success(),
+            "shell={shell} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("markbrew"),
+            "shell={shell} missing bin name"
+        );
+    }
+}
+
+#[test]
+fn cli_applies_presets_with_additive_flags_and_chunk_override() {
+    let html = "<h1>标题</h1><p>用Rust访问<a href=\"https://example.com\">文档</a>, 邮箱dev@example.com即可!</p>";
+
+    // 1. llm 预设：剥离外链 + 中文净化（不脱敏、不加 frontmatter）
+    let mut llm_child = Command::new(bin_path())
+        .args(["-", "--preset", "llm"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn llm preset");
+    llm_child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(html.as_bytes())
+        .expect("write");
+    let llm_out = llm_child.wait_with_output().expect("wait llm");
+    assert!(llm_out.status.success());
+    let llm_stdout = String::from_utf8_lossy(&llm_out.stdout);
+    assert!(llm_stdout.contains("用 Rust 访问文档，邮箱 dev@example.com 即可！"));
+    assert!(!llm_stdout.contains("https://example.com"));
+    assert!(!llm_stdout.starts_with("---\n"));
+
+    // 2. safe 预设：在 llm 基础上自动脱敏
+    let mut safe_child = Command::new(bin_path())
+        .args(["-", "--preset", "safe"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn safe preset");
+    safe_child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(html.as_bytes())
+        .expect("write");
+    let safe_out = safe_child.wait_with_output().expect("wait safe");
+    assert!(safe_out.status.success());
+    let safe_stdout = String::from_utf8_lossy(&safe_out.stdout);
+    assert!(safe_stdout.contains("[REDACTED:EMAIL]"));
+
+    // 3. rag 预设：启用 frontmatter + 默认 512/64 切块；覆盖 `--chunk-tokens 32` 不触发 64>=32 冲突
+    let mut rag_child = Command::new(bin_path())
+        .args(["-", "--preset", "rag", "--format", "json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rag preset");
+    rag_child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(html.as_bytes())
+        .expect("write");
+    let rag_out = rag_child.wait_with_output().expect("wait rag");
+    assert!(
+        rag_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&rag_out.stderr)
+    );
+    let rag_stderr = String::from_utf8_lossy(&rag_out.stderr);
+    assert!(rag_stderr.contains("max=512 overlap=64"));
+    let rag_json: serde_json::Value = serde_json::from_slice(&rag_out.stdout).expect("valid json");
+    assert!(rag_json["chunks"].is_array());
+
+    let mut rag_small_child = Command::new(bin_path())
+        .args(["-", "--preset", "rag", "--chunk-tokens", "32", "--redact"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rag override");
+    rag_small_child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(html.as_bytes())
+        .expect("write");
+    let rag_small_out = rag_small_child.wait_with_output().expect("wait rag small");
+    assert!(
+        rag_small_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&rag_small_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&rag_small_out.stderr).contains("max=32 overlap=0"));
+    assert!(String::from_utf8_lossy(&rag_small_out.stdout).starts_with("---\n"));
+    assert!(String::from_utf8_lossy(&rag_small_out.stdout).contains("[REDACTED:EMAIL]"));
+}
+
+#[test]
+fn cli_inspect_handles_light_deep_json_and_error_guards() {
+    let docs_dir =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/docs");
+
+    // 1. 轻量检查 DOCX（文本输出）
+    let docx_out = Command::new(bin_path())
+        .args([
+            "inspect",
+            docs_dir.join("sample.docx").to_str().expect("utf8 path"),
+        ])
+        .output()
+        .expect("run inspect on docx");
+    assert!(
+        docx_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&docx_out.stderr)
+    );
+    let docx_stdout = String::from_utf8_lossy(&docx_out.stdout);
+    assert!(docx_stdout.contains("format: DOCX"));
+    assert!(docx_stdout.contains("supported: true"));
+    assert!(docx_stdout.contains("zip: entries="));
+
+    // 2. stdin --deep --redact --format json（不回显敏感原文）
+    let md = "# 主标题\n\n联系邮箱 dev@example.com。\n\n## 次级标题\n";
+    let mut deep_child = Command::new(bin_path())
+        .args(["inspect", "-", "--deep", "--redact", "--format", "json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn inspect deep");
+    deep_child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(md.as_bytes())
+        .expect("write");
+    let deep_out = deep_child.wait_with_output().expect("wait inspect deep");
+    assert!(
+        deep_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&deep_out.stderr)
+    );
+    let deep_raw = String::from_utf8_lossy(&deep_out.stdout);
+    assert!(!deep_raw.contains("dev@example.com"));
+    let deep_json: serde_json::Value = serde_json::from_str(&deep_raw).expect("valid inspect json");
+    assert_eq!(deep_json["supported"], true);
+    assert_eq!(
+        deep_json["deep"]["outline"].as_array().map(Vec::len),
+        Some(2)
+    );
+    assert_eq!(deep_json["deep"]["redaction"]["total_redactions"], 1);
+    if cfg!(feature = "tokens") {
+        assert!(
+            deep_json["deep"]["tokens"]["token_count"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0
+        );
+    } else {
+        assert!(deep_json["deep"].get("tokens").is_none());
+    }
+
+    // 3. 参数与目录护栏（退出码 2）
+    let bad_redact = Command::new(bin_path())
+        .args(["inspect", "-", "--redact"])
+        .output()
+        .expect("run inspect --redact without --deep");
+    assert_eq!(bad_redact.status.code(), Some(2));
+
+    let bad_dir = Command::new(bin_path())
+        .args(["inspect", docs_dir.to_str().expect("utf8 path")])
+        .output()
+        .expect("run inspect on directory");
+    assert_eq!(bad_dir.status.code(), Some(2));
+
+    // 4. PDF 诊断成功始终返回退出码 0
+    let scanned_pdf = pdf_fixture("09_scanned_image_only.pdf");
+    let pdf_out = Command::new(bin_path())
+        .args([
+            "inspect",
+            scanned_pdf.to_str().expect("utf8 path"),
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run inspect on scanned pdf");
+    assert_eq!(pdf_out.status.code(), Some(0));
+    let pdf_json: serde_json::Value = serde_json::from_slice(&pdf_out.stdout).expect("valid json");
+    if cfg!(feature = "pdf") {
+        assert_eq!(pdf_json["supported"], true);
+        assert_eq!(pdf_json["needs_ocr"], true);
+        assert_eq!(pdf_json["pdf"]["text_layer_detected"], false);
+    } else {
+        assert_eq!(pdf_json["feature_enabled"], false);
+        assert_eq!(pdf_json["supported"], false);
+    }
+}
+
+#[test]
+fn cli_batch_dry_run_previews_without_creating_output_dir_and_rejects_single_file() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let docs_dir = manifest_dir.join("../../tests/fixtures/docs");
+    let non_existent_out = manifest_dir
+        .join("../../.tmp")
+        .join(format!("dry-run-check-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&non_existent_out);
+
+    let out = Command::new(bin_path())
+        .args([
+            docs_dir.to_str().expect("utf8 path"),
+            "--output-dir",
+            non_existent_out.to_str().expect("utf8 path"),
+            "--glob",
+            "*.json",
+            "--dry-run",
+        ])
+        .output()
+        .expect("run batch dry-run");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !non_existent_out.exists(),
+        "dry-run must not create out dir"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stdout.contains("sample.json ->"));
+    assert!(stdout.contains("sample.md"));
+    assert!(stderr.contains("dry-run: planned=1"));
+
+    // 单文件使用 --dry-run 必须返回退出码 2
+    let single_err = Command::new(bin_path())
+        .args([
+            docs_dir.join("sample.json").to_str().expect("utf8 path"),
+            "--dry-run",
+        ])
+        .output()
+        .expect("run single-file dry-run");
+    assert_eq!(single_err.status.code(), Some(2));
+
+    // completions --help 包含各 Shell 启用示例
+    let comp_help = Command::new(bin_path())
+        .args(["completions", "--help"])
+        .output()
+        .expect("run completions --help");
+    assert!(comp_help.status.success());
+    let help_text = String::from_utf8_lossy(&comp_help.stdout);
+    assert!(help_text.contains("Invoke-Expression"));
+    assert!(help_text.contains("bash-completion"));
+    assert!(help_text.contains("fish/completions"));
+    assert!(help_text.contains("_markbrew"));
 }

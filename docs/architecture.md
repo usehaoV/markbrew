@@ -1,6 +1,6 @@
 # markbrew 架构设计文档
 
-> 状态：现行版（`v0.2.0`）。
+> 状态：现行版（`v0.2.1`）。
 > 面向人类开发者与 AI Agent：**先看第 1 节流程图与分层表，30 秒摸清全局**；细节见后续章节。
 
 ## 1. 一页看懂（Agent 速读）
@@ -158,4 +158,5 @@ markbrew/
 ## 6. 版本演进
 
 - **`v0.1.0`--`v0.1.1`（已发布）**：7 类核心格式、LLM 净化切块流水线、并发批处理、4 工具 `stdio` MCP、GBK/GB18030/Big5 自动解码、PDF `--pages`、YAML Frontmatter、JSONL 增量指纹、6 平台 Release 与 `install.sh`/`install.ps1`。
-- **`v0.2.0`（待发布收口）**：完成 HTML `author` 提取、`json` 截断一致性修复、6 种零重依赖长尾格式（`.json`/`.xml`/`.epub`/`.odt`/`.eml`/`.rtf`）、`sha2 0.11`、Actions `node24` 升级与流程图文档重构；`markbrew inspect` / `completions` / `--preset` 留至 `v0.2.1` / `v0.3.0`。
+- **`v0.2.0`（已发布）**：完成 HTML `author` 提取、`json` 截断一致性修复、6 种零重依赖长尾格式（`.json`/`.xml`/`.epub`/`.odt`/`.eml`/`.rtf`）、`sha2 0.11`、Actions `node24` 升级与流程图文档重构。
+- **`v0.2.1`（发版准备中）**：完成 PDF 独立/黏连页码围栏清理、RTF `\tab`/表格语义拆分、`markbrew inspect`、`--preset`、`completions`（含启用提示）、目录批处理 `--dry-run` 及 README 双版选型说明。

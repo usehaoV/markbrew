@@ -31,6 +31,7 @@ struct RtfState {
 }
 
 struct RtfDecoder {
+    blocks: Vec<Block>,
     body: String,
     title: String,
     author: String,
@@ -38,11 +39,22 @@ struct RtfDecoder {
     pending_high_surrogate: Option<u16>,
     active_dest: Destination,
     active_codepage: &'static Encoding,
+    in_table_row: bool,
+    current_row: Vec<String>,
+    pending_table: Vec<Vec<String>>,
+}
+
+struct ParsedRtf {
+    blocks: Vec<Block>,
+    title: Option<String>,
+    author: Option<String>,
+    warnings: Vec<String>,
 }
 
 impl RtfDecoder {
     fn new(codepage: &'static Encoding) -> Self {
         Self {
+            blocks: Vec::new(),
             body: String::new(),
             title: String::new(),
             author: String::new(),
@@ -50,6 +62,9 @@ impl RtfDecoder {
             pending_high_surrogate: None,
             active_dest: Destination::Body,
             active_codepage: codepage,
+            in_table_row: false,
+            current_row: Vec::new(),
+            pending_table: Vec::new(),
         }
     }
 
@@ -149,8 +164,159 @@ impl RtfDecoder {
         }
     }
 
-    fn finish(mut self) -> (String, Option<String>, Option<String>) {
+    fn push_space_collapsed(&mut self) {
         self.flush_raw();
+        if self.pending_high_surrogate.is_some() {
+            self.pending_high_surrogate = None;
+        }
+        let target = match self.active_dest {
+            Destination::Body => &mut self.body,
+            Destination::InfoTitle => &mut self.title,
+            Destination::InfoAuthor => &mut self.author,
+            Destination::Info | Destination::Skip => return,
+        };
+        if !target.is_empty() && !target.ends_with([' ', '\n', '\r', '\t']) {
+            target.push(' ');
+        }
+    }
+
+    fn flush_body_paragraphs(&mut self) {
+        let trimmed = self.body.trim();
+        if trimmed.is_empty() {
+            self.body.clear();
+            return;
+        }
+        self.blocks.extend(split_body_into_paragraphs(&self.body));
+        self.body.clear();
+    }
+
+    fn flush_pending_table(&mut self, limits: &Limits, warnings: &mut Vec<String>) {
+        if self.pending_table.is_empty() {
+            return;
+        }
+        let mut raw_rows = std::mem::take(&mut self.pending_table);
+        let max_cols = raw_rows
+            .iter()
+            .map(Vec::len)
+            .max()
+            .unwrap_or(0)
+            .min(limits.max_table_cols);
+        let mut truncated = raw_rows.iter().any(|r| r.len() > limits.max_table_cols);
+        if raw_rows.len() > limits.max_table_rows.saturating_add(1) {
+            raw_rows.truncate(limits.max_table_rows.saturating_add(1));
+            truncated = true;
+        }
+        if max_cols == 0 {
+            return;
+        }
+        for row in &mut raw_rows {
+            row.truncate(max_cols);
+            while row.len() < max_cols {
+                row.push(String::new());
+            }
+        }
+        if truncated {
+            warnings.push(format!(
+                "RTF 中部分表格超出安全上限（最大 {} 行 × {} 列），已自动截断。",
+                limits.max_table_rows, limits.max_table_cols
+            ));
+        }
+        let headers = raw_rows.remove(0);
+        self.blocks.push(Block::Table {
+            headers,
+            rows: raw_rows,
+        });
+    }
+
+    fn start_table_row(&mut self, limits: &Limits, warnings: &mut Vec<String>) {
+        if self.active_dest != Destination::Body {
+            return;
+        }
+        self.flush_raw();
+        if !self.in_table_row && !self.body.trim().is_empty() {
+            self.flush_pending_table(limits, warnings);
+            self.flush_body_paragraphs();
+        } else {
+            self.body.clear();
+        }
+        if !self.current_row.is_empty() {
+            let row = std::mem::take(&mut self.current_row);
+            self.pending_table.push(row);
+        }
+        self.in_table_row = true;
+    }
+
+    fn push_table_cell(&mut self) {
+        if self.active_dest != Destination::Body {
+            return;
+        }
+        if !self.in_table_row && self.pending_table.is_empty() && self.current_row.is_empty() {
+            // 非表格上下文中的孤立 \cell 退化为单个普通空格，避免残留原始 \t。
+            self.push_space_collapsed();
+            return;
+        }
+        self.flush_raw();
+        self.in_table_row = true;
+        let cell = normalize_rtf_cell(&self.body);
+        self.current_row.push(cell);
+        self.body.clear();
+    }
+
+    fn finish_table_row(&mut self) {
+        if self.active_dest != Destination::Body {
+            return;
+        }
+        if !self.in_table_row && self.current_row.is_empty() {
+            return;
+        }
+        self.flush_raw();
+        if !self.body.trim().is_empty() {
+            let cell = normalize_rtf_cell(&self.body);
+            self.current_row.push(cell);
+        }
+        self.body.clear();
+        if !self.current_row.is_empty() {
+            let row = std::mem::take(&mut self.current_row);
+            self.pending_table.push(row);
+        }
+        self.in_table_row = false;
+    }
+
+    fn handle_paragraph_break(&mut self, limits: &Limits, warnings: &mut Vec<String>) {
+        if self.active_dest != Destination::Body {
+            return;
+        }
+        self.flush_raw();
+        if self.in_table_row {
+            self.push_char('\n');
+            return;
+        }
+        if !self.pending_table.is_empty() && !self.body.trim().is_empty() {
+            self.flush_pending_table(limits, warnings);
+            self.flush_body_paragraphs();
+        } else {
+            self.push_str("\n\n");
+        }
+    }
+
+    fn finish(mut self, limits: &Limits) -> ParsedRtf {
+        self.flush_raw();
+        let mut warnings = Vec::new();
+        if self.in_table_row || !self.current_row.is_empty() {
+            if !self.body.trim().is_empty() {
+                let cell = normalize_rtf_cell(&self.body);
+                self.current_row.push(cell);
+                self.body.clear();
+            }
+            if !self.current_row.is_empty() {
+                let row = std::mem::take(&mut self.current_row);
+                self.pending_table.push(row);
+            }
+        }
+        if !self.pending_table.is_empty() {
+            self.flush_pending_table(limits, &mut warnings);
+        }
+        self.flush_body_paragraphs();
         let title = {
             let t = self.title.trim();
             if t.is_empty() {
@@ -167,12 +333,17 @@ impl RtfDecoder {
                 Some(a.to_string())
             }
         };
-        (self.body, title, author)
+        ParsedRtf {
+            blocks: self.blocks,
+            title,
+            author,
+            warnings,
+        }
     }
 }
 
 impl FormatParser for RtfParser {
-    fn parse(&self, bytes: &[u8], name: &str, _limits: &Limits) -> Result<Document, CoreError> {
+    fn parse(&self, bytes: &[u8], name: &str, limits: &Limits) -> Result<Document, CoreError> {
         if !is_rtf_magic(bytes) {
             return Err(CoreError::InvalidMagic {
                 expected: "RTF ({\\rtf)",
@@ -181,15 +352,16 @@ impl FormatParser for RtfParser {
         }
 
         let mut doc = Document::new(sanitize_source_name(name), FormatKind::Rtf, bytes.len());
-        let (raw_body, title, author) = parse_rtf_bytes(bytes)?;
-        doc.meta.title = title;
-        doc.meta.author = author;
-        doc.blocks = split_body_into_paragraphs(&raw_body);
+        let parsed = parse_rtf_bytes(bytes, limits)?;
+        doc.meta.title = parsed.title;
+        doc.meta.author = parsed.author;
+        doc.meta.warnings.extend(parsed.warnings);
+        doc.blocks = parsed.blocks;
         Ok(doc)
     }
 }
 
-fn parse_rtf_bytes(bytes: &[u8]) -> Result<(String, Option<String>, Option<String>), CoreError> {
+fn parse_rtf_bytes(bytes: &[u8], limits: &Limits) -> Result<ParsedRtf, CoreError> {
     let default_cp = encoding_rs::WINDOWS_1252;
     let mut stack = vec![RtfState {
         dest: Destination::Body,
@@ -199,6 +371,7 @@ fn parse_rtf_bytes(bytes: &[u8]) -> Result<(String, Option<String>, Option<Strin
         codepage: default_cp,
     }];
     let mut decoder = RtfDecoder::new(default_cp);
+    let mut warnings = Vec::new();
     let mut i = 0usize;
     let mut skip_chars = 0usize;
 
@@ -363,9 +536,21 @@ fn parse_rtf_bytes(bytes: &[u8]) -> Result<(String, Option<String>, Option<Strin
                                 skip_chars = uc;
                             }
                         }
-                        b"par" | b"sect" | b"page" => decoder.push_str("\n\n"),
-                        b"line" | b"row" => decoder.push_char('\n'),
-                        b"tab" | b"cell" => decoder.push_char('\t'),
+                        b"trowd" => decoder.start_table_row(limits, &mut warnings),
+                        b"intbl" => {
+                            if param != Some(0)
+                                && stack.last().expect("non-empty").dest == Destination::Body
+                            {
+                                decoder.in_table_row = true;
+                            }
+                        }
+                        b"par" | b"sect" | b"page" => {
+                            decoder.handle_paragraph_break(limits, &mut warnings);
+                        }
+                        b"line" => decoder.push_char('\n'),
+                        b"row" => decoder.finish_table_row(),
+                        b"cell" => decoder.push_table_cell(),
+                        b"tab" => decoder.push_space_collapsed(),
                         b"emdash" => decoder.push_char('—'),
                         b"endash" => decoder.push_char('–'),
                         b"lquote" => decoder.push_char('‘'),
@@ -417,7 +602,7 @@ fn parse_rtf_bytes(bytes: &[u8]) -> Result<(String, Option<String>, Option<Strin
                         b'\r' | b'\n' => {
                             cur.just_opened = false;
                             cur.pending_star = false;
-                            decoder.push_str("\n\n");
+                            decoder.handle_paragraph_break(limits, &mut warnings);
                         }
                         _ => {
                             cur.just_opened = false;
@@ -430,13 +615,20 @@ fn parse_rtf_bytes(bytes: &[u8]) -> Result<(String, Option<String>, Option<Strin
                 let cur = stack.last_mut().expect("non-empty");
                 cur.just_opened = false;
                 cur.pending_star = false;
-                decoder.push_byte(other);
+                if other == b'\t' && cur.dest == Destination::Body {
+                    decoder.push_space_collapsed();
+                } else {
+                    decoder.push_byte(other);
+                }
                 i += 1;
             }
         }
     }
 
-    Ok(decoder.finish())
+    let mut parsed = decoder.finish(limits);
+    warnings.extend(parsed.warnings);
+    parsed.warnings = warnings;
+    Ok(parsed)
 }
 
 fn is_skipped_destination(word: &[u8]) -> bool {
@@ -505,6 +697,26 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+fn normalize_rtf_cell(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if matches!(ch, '\r' | '\n' | '\t' | ' ') {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
 fn split_body_into_paragraphs(raw: &str) -> Vec<Block> {
     let mut blocks = Vec::new();
     let mut current_lines: Vec<String> = Vec::new();
@@ -553,7 +765,8 @@ mod tests {
         assert_eq!(doc.meta.author.as_deref(), Some("markbrew-rtf"));
 
         let rendered = format!("{:?}", doc.blocks);
-        assert!(rendered.contains("Hello\\tWorld"), "blocks: {rendered}");
+        assert!(rendered.contains("Hello World"), "blocks: {rendered}");
+        assert!(!rendered.contains("\\t"), "blocks: {rendered}");
         assert!(rendered.contains("中文测试"), "blocks: {rendered}");
         assert!(
             rendered.contains("Escaped {braces} and \\\\slash\\\\."),
@@ -562,6 +775,59 @@ mod tests {
         assert!(!rendered.contains("SimSun"));
         assert!(!rendered.contains("ignore-me"));
         assert!(!rendered.contains("IgnoreGen"));
+    }
+
+    #[test]
+    fn converts_rtf_table_rows_and_degrades_orphan_cell_and_tabs() {
+        let rtf = concat!(
+            r"{\rtf1\ansi\deff0",
+            r"Intro\tab\tab line\cell tail\par",
+            r"\trowd\cellx2000\cellx4000\intbl Col A\cell Col B\cell\row ",
+            r"\trowd\cellx2000\cellx4000\intbl Val 1\par line2\cell Val 2\cell\row ",
+            r"After table.\par",
+            r"}"
+        );
+
+        let doc = RtfParser
+            .parse(rtf.as_bytes(), "table.rtf", &Limits::default())
+            .expect("rtf table parses");
+        let debug = format!("{:?}", doc.blocks);
+        assert!(!debug.contains("\\t"), "unexpected raw tab: {debug}");
+
+        assert_eq!(doc.blocks.len(), 3, "blocks: {debug}");
+        assert!(matches!(&doc.blocks[0], Block::Paragraph(p) if p == "Intro line tail"));
+        assert!(matches!(
+            &doc.blocks[1],
+            Block::Table { headers, rows }
+                if headers == &vec!["Col A".to_string(), "Col B".to_string()]
+                    && rows == &vec![vec!["Val 1 line2".to_string(), "Val 2".to_string()]]
+        ));
+        assert!(matches!(&doc.blocks[2], Block::Paragraph(p) if p == "After table."));
+    }
+
+    #[test]
+    fn enforces_table_limits_for_rtf_tables() {
+        let rtf = concat!(
+            r"{\rtf1\ansi\deff0",
+            r"\trowd\intbl A\cell B\cell C\cell\row",
+            r"\trowd\intbl 1\cell 2\cell 3\cell\row",
+            r"\trowd\intbl 4\cell 5\cell 6\cell\row",
+            r"}"
+        );
+        let limits = Limits {
+            max_table_cols: 2,
+            max_table_rows: 1,
+            ..Limits::default()
+        };
+        let doc = RtfParser
+            .parse(rtf.as_bytes(), "big_table.rtf", &limits)
+            .expect("parse truncated table");
+        assert!(!doc.meta.warnings.is_empty());
+        assert!(matches!(
+            &doc.blocks[0],
+            Block::Table { headers, rows }
+                if headers.len() == 2 && rows.len() == 1
+        ));
     }
 
     #[test]

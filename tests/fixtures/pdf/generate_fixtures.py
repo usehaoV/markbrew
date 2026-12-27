@@ -250,6 +250,70 @@ def build_fixtures() -> dict[str, str]:
             </div>
             """,
         ),
+        "11_slide_deck_cn.pdf": """<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>合成幻灯片排版样本</title>
+<style>
+@page { size: 297mm 167mm; margin: 12mm; }
+body {
+  font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", Arial, sans-serif;
+  font-size: 11pt;
+  line-height: 1.5;
+  color: #1a1a1a;
+  margin: 0;
+}
+.slide { position: relative; height: 140mm; box-sizing: border-box; page-break-after: always; }
+.slide:last-child { page-break-after: auto; }
+.running-header { font-size: 9pt; color: #666; border-bottom: 1px solid #ddd; padding-bottom: 3pt; margin-bottom: 10pt; }
+.footer-num { position: absolute; bottom: 0; right: 4mm; font-family: Consolas, "Courier New", monospace; font-size: 10pt; color: #555; }
+.footer-num-center { position: absolute; bottom: 0; left: 0; right: 0; text-align: center; font-family: Consolas, "Courier New", monospace; font-size: 10pt; color: #555; }
+h1 { font-size: 20pt; margin: 0 0 10pt; }
+h2 { font-size: 13pt; margin: 0 0 6pt; }
+.cards { display: flex; gap: 10mm; margin-top: 8pt; }
+.card { flex: 1; border: 1px solid #cbd5e1; border-radius: 4pt; padding: 8pt 10pt; background: #f8fafc; }
+.card .badge { font-size: 10pt; color: #334155; font-weight: bold; }
+table.plain { width: 100%; border-collapse: collapse; margin-top: 8pt; }
+table.plain th { text-align: left; border-bottom: 1.5px solid #334155; padding: 6pt 8pt; background: #f1f5f9; }
+table.plain td { border-bottom: 1px solid #e2e8f0; padding: 6pt 8pt; vertical-align: top; }
+.code-sample { font-family: Consolas, monospace; font-size: 10pt; background: #f1f5f9; padding: 6pt 8pt; }
+</style>
+</head>
+<body>
+<section class="slide">
+  <div class="running-header">离线文档转换管线 -- 合成演示稿</div>
+  <h1>核心架构与三项原则</h1>
+  <div class="cards">
+    <div class="card"><div class="badge">01</div><h2>单二进制部署</h2><p>无需 Python 与重型运行时，开箱即可离线转换文档。</p></div>
+    <div class="card"><div class="badge">02</div><h2>统一语义中间层</h2><p>所有解析器输出 Document IR，再交由净化管道处理。</p></div>
+    <div class="card"><div class="badge">03</div><h2>安全边界护栏</h2><p>强制魔数校验、解压上限与目录白名单控制。</p></div>
+  </div>
+  <div class="footer-num">1</div>
+</section>
+<section class="slide">
+  <div class="running-header">离线文档转换管线 -- 合成演示稿</div>
+  <h1>功能模块清单</h1>
+  <table class="plain">
+    <thead><tr><th style="width:12%;">序号</th><th style="width:24%;">模块名称</th><th style="width:30%;">输入输出</th><th style="width:34%;">备注说明</th></tr></thead>
+    <tbody>
+      <tr><td>1</td><td>格式嗅探器</td><td>字节流 -&gt; FormatKind</td><td>优先检查魔数，再结合扩展名兜底识别。</td></tr>
+      <tr><td>2</td><td>中文排版净化</td><td>Document IR -&gt; IR</td><td>规范中英间距、破折号与中文标点。</td></tr>
+      <tr><td>3</td><td>隐私脱敏扫描</td><td>文本 -&gt; 脱敏文本</td><td>单遍扫描邮箱、手机号与常见密钥特征，避免正则回溯导致性能抖动。</td></tr>
+    </tbody>
+  </table>
+  <div class="footer-num-center">2 / 3</div>
+</section>
+<section class="slide">
+  <div class="running-header">离线文档转换管线 -- 合成演示稿</div>
+  <h1>命令行示例与验证</h1>
+  <p>在日常工作中可直接调用命令行完成批量转换与统计：</p>
+  <pre class="code-sample">markbrew report.pdf --clean-cn --redact --tokens</pre>
+  <p>这是一个结尾验证段落。</p>
+  <div class="footer-num">    3</div>
+</section>
+</body>
+</html>""",
     }
 
 

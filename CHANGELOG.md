@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-27
+
+### Added
+
+- `markbrew inspect`: Offline preflight command for single files and `stdin` (format sniffing, byte size, `sha256`, ZIP safety/entry stats, OOXML/PDF metadata, and sampled PDF text-layer / `needs_ocr` detection). Supports `--deep` full parsing with outline and token metrics, opt-in `--redact` counts (never echoing raw sensitive text), and `text` / `json` output formats. Always exits `0` once inspection completes.
+- `markbrew --preset <llm|rag|safe>`: Additive scenario presets (`llm`: `--strip-links` + `--clean-cn`; `rag`: `llm` + `--frontmatter` + `512/64` chunking; `safe`: `llm` + `--redact`). Made `--chunk-overlap` optional so explicitly overriding `--chunk-tokens` does not inherit the preset `64` overlap and cause conflicts.
+- `markbrew completions <SHELL>`: Added `clap_complete` shell completion generation (`bash`, `elvish`, `fish`, `powershell`, `zsh`) for both default and slim builds, with one-line activation examples in `--help` and READMEs.
+- Directory batch `--dry-run`: Preview planned input files and output paths without creating `--output-dir` or writing files.
+- Promoted `serde_json` to an unconditional `markbrew-cli` dependency so slim builds also support `inspect --format json`.
+- Documentation: Added prominent Default vs Slim edition comparison tables (features, sizes, exit codes, and `MARKBREW_VARIANT=slim` install commands) to `README.md` and `README.en.md`, and streamlined the benchmark summary table to 3 columns without empty slim cells.
+
+### Fixed
+
+- `pdf`: Extended `strip_edge_page_number_blocks` to remove standalone edge `Block::CodeBlock` nodes without language tags that strictly match the current physical page number, and added zero-allocation `strip_trailing_glued_page_number_fence` for bold markers glued to opening page-number fences.
+- `rtf`: Collapsed `\tab` and literal `\t` in prose to spaces and added single-pass `\trowd` / `\intbl` / `\cell` / `\row` parsing into `Block::Table` with table-limit guards (degrading orphan `\cell` tokens to spaces).
+
 ## [0.2.0] - 2026-12-27
 
 ### Added

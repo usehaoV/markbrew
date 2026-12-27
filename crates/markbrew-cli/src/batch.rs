@@ -64,7 +64,7 @@ pub fn run_directory_batch(cli: &Cli, input_dir: &Path, opts: &PipelineOptions) 
         .into());
     }
 
-    if cli.output_dir.is_none() && cli.format != OutputFormat::Jsonl {
+    if cli.output_dir.is_none() && cli.format != OutputFormat::Jsonl && !cli.dry_run {
         return Err(CliUsageError(String::from(
             "目录批处理需要显式指定 `--output-dir <DIR>`（镜像目录落盘）或 `--format jsonl`（流式输出至标准输出），以防污染源目录或终端刷屏。",
         ))
@@ -73,15 +73,49 @@ pub fn run_directory_batch(cli: &Cli, input_dir: &Path, opts: &PipelineOptions) 
 
     let started = Instant::now();
     let canonical_output_dir = if let Some(ref out_dir) = cli.output_dir {
-        fs::create_dir_all(out_dir)
-            .with_context(|| format!("创建输出目录失败：{}", out_dir.display()))?;
-        fs::canonicalize(out_dir).ok()
+        if cli.dry_run {
+            fs::canonicalize(out_dir).ok()
+        } else {
+            fs::create_dir_all(out_dir)
+                .with_context(|| format!("创建输出目录失败：{}", out_dir.display()))?;
+            fs::canonicalize(out_dir).ok()
+        }
     } else {
         None
     };
 
     let (jobs, skipped_unsupported) =
         collect_batch_jobs(input_dir, cli, canonical_output_dir.as_deref())?;
+
+    if cli.dry_run {
+        let mut broken_pipe = false;
+        for job in &jobs {
+            if broken_pipe {
+                break;
+            }
+            let line = if let Some(ref out_dir) = cli.output_dir {
+                format!(
+                    "{} -> {}",
+                    job.rel_source,
+                    out_dir.join(&job.target_rel_path).display()
+                )
+            } else if cli.format == OutputFormat::Jsonl {
+                format!("{} -> stdout (jsonl)", job.rel_source)
+            } else {
+                job.rel_source.clone()
+            };
+            if !write_stdout_line_safe(&line)? {
+                broken_pipe = true;
+            }
+        }
+        if !cli.quiet {
+            eprintln!(
+                "[markbrew] dry-run: planned={} skipped={skipped_unsupported}",
+                jobs.len()
+            );
+        }
+        return Ok(());
+    }
 
     if jobs.is_empty() {
         if !cli.quiet {

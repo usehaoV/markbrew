@@ -174,7 +174,12 @@ fn parse_pdf_impl(
             });
         }
 
-        let mut page_blocks = markdown_to_blocks(trimmed);
+        let cleaned_md = if total_pages > 1 {
+            strip_trailing_glued_page_number_fence(trimmed, page_idx + 1, total_pages)
+        } else {
+            trimmed
+        };
+        let mut page_blocks = markdown_to_blocks(cleaned_md);
         if total_pages > 1 {
             strip_edge_page_number_blocks(&mut page_blocks, page_idx + 1, total_pages);
         }
@@ -226,23 +231,70 @@ fn parse_pdf_impl(
     Ok(doc)
 }
 
+/// 清理 `pdf_oxide` 将正文末尾加粗标记与等宽页码开围栏黏连的尾部残留
+/// （形如 `...。**```\n<缩进><页码>\n\n``` `），仅匹配高置信当前页码且保留完整正文。
+#[cfg(feature = "pdf")]
+fn strip_trailing_glued_page_number_fence(raw: &str, page_num: usize, total_pages: usize) -> &str {
+    let trimmed = raw.trim_end();
+    let Some(before_close) = trimmed.strip_suffix("```") else {
+        return raw;
+    };
+    // 闭合围栏必须独占最后一行
+    let Some(before_close_nl) = before_close.strip_suffix('\n') else {
+        return raw;
+    };
+    let before_num = before_close_nl.trim_end_matches(['\n', '\r', ' ', '\t']);
+    let (before_num_line, num_line) = match before_num.rfind('\n') {
+        Some(pos) => (&before_num[..pos], &before_num[pos + 1..]),
+        None => return raw,
+    };
+    if !is_high_confidence_page_number(num_line, page_num, total_pages) {
+        return raw;
+    }
+    let open_line_end = before_num_line.trim_end_matches(['\r', ' ', '\t']);
+    let Some(prefix) = open_line_end.strip_suffix("```") else {
+        return raw;
+    };
+    // 仅处理黏连在非空正文末尾的开围栏（正常独立开围栏由 `strip_edge_page_number_blocks` 处理）
+    let open_line_start = prefix.rfind('\n').map_or(0, |pos| pos + 1);
+    let open_head = &prefix[open_line_start..];
+    if open_head.trim().is_empty() || open_head.ends_with('`') || prefix.trim().is_empty() {
+        return raw;
+    }
+    prefix.trim_end()
+}
+
 #[cfg(feature = "pdf")]
 fn strip_edge_page_number_blocks(blocks: &mut Vec<Block>, page_num: usize, total_pages: usize) {
     if blocks.len() <= 1 {
         return;
     }
-    if let Some(Block::Paragraph(text)) = blocks.first()
-        && is_high_confidence_page_number(text, page_num, total_pages)
+    if blocks
+        .first()
+        .is_some_and(|b| is_edge_page_number_block(b, page_num, total_pages))
     {
         blocks.remove(0);
     }
     if blocks.len() <= 1 {
         return;
     }
-    if let Some(Block::Paragraph(text)) = blocks.last()
-        && is_high_confidence_page_number(text, page_num, total_pages)
+    if blocks
+        .last()
+        .is_some_and(|b| is_edge_page_number_block(b, page_num, total_pages))
     {
         blocks.pop();
+    }
+}
+
+#[cfg(feature = "pdf")]
+fn is_edge_page_number_block(block: &Block, page_num: usize, total_pages: usize) -> bool {
+    match block {
+        Block::Paragraph(text) => is_high_confidence_page_number(text, page_num, total_pages),
+        // pdf_oxide 会把等宽字体渲染的独立页码（含缩进空白）包裹为无语言围栏代码块
+        Block::CodeBlock { lang: None, code } => {
+            is_high_confidence_page_number(code, page_num, total_pages)
+        }
+        _ => false,
     }
 }
 
@@ -358,7 +410,7 @@ fn resolve_page_indices(
 }
 
 #[cfg(feature = "pdf")]
-fn map_pdf_error(err: impl std::fmt::Display) -> CoreError {
+pub(crate) fn map_pdf_error(err: impl std::fmt::Display) -> CoreError {
     let msg = err.to_string();
     let lower = msg.to_ascii_lowercase();
     if lower.contains("encrypt") || lower.contains("password") || lower.contains("permission") {
@@ -553,24 +605,97 @@ mod tests {
     #[test]
     fn strips_only_high_confidence_edge_page_numbers_and_demotes_sentence_headings() {
         let mut blocks = vec![
-            Block::Paragraph(String::from("3")),
+            Block::CodeBlock {
+                lang: None,
+                code: String::from("   3   "),
+            },
             Block::Heading {
                 level: 2,
                 text: String::from("这是一整句被误判为标题的正文。"),
             },
             Block::Paragraph(String::from("3")),
+            Block::CodeBlock {
+                lang: None,
+                code: String::from("3"),
+            },
+            Block::CodeBlock {
+                lang: Some(String::from("rust")),
+                code: String::from("3"),
+            },
             Block::Heading {
                 level: 2,
                 text: String::from("为什么选择离线解析？"),
             },
-            Block::Paragraph(String::from("3 / 12")),
+            Block::CodeBlock {
+                lang: None,
+                code: String::from("  3 / 12  "),
+            },
         ];
         strip_edge_page_number_blocks(&mut blocks, 3, 12);
         demote_sentence_like_headings(&mut blocks);
 
-        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks.len(), 5);
         assert!(matches!(&blocks[0], Block::Paragraph(t) if t.ends_with('。')));
         assert!(matches!(&blocks[1], Block::Paragraph(t) if t == "3"));
-        assert!(matches!(&blocks[2], Block::Heading { level: 2, text } if text.ends_with('？')));
+        assert!(matches!(&blocks[2], Block::CodeBlock { lang: None, code } if code == "3"));
+        assert!(matches!(
+            &blocks[3],
+            Block::CodeBlock { lang: Some(l), code } if l == "rust" && code == "3"
+        ));
+        assert!(matches!(&blocks[4], Block::Heading { level: 2, text } if text.ends_with('？')));
+
+        // 末尾是带语言标注的真实代码块，即使内容恰好等于页码也不得剥离
+        let mut tagged_code_blocks = vec![
+            Block::Paragraph(String::from("示例：")),
+            Block::CodeBlock {
+                lang: Some(String::from("text")),
+                code: String::from("2"),
+            },
+        ];
+        strip_edge_page_number_blocks(&mut tagged_code_blocks, 2, 5);
+        assert_eq!(tagged_code_blocks.len(), 2);
+    }
+
+    #[test]
+    fn strips_monospace_slide_page_numbers_and_running_headers_without_dropping_real_code() {
+        let doc = PdfParser
+            .parse(
+                &fixture_bytes("11_slide_deck_cn.pdf"),
+                "11_slide_deck_cn.pdf",
+                &Limits::default(),
+            )
+            .expect("parse synthetic slide deck pdf");
+        let md = emit_md(&doc);
+
+        assert!(!md.contains("```\n1\n```"), "page 1 code block left:\n{md}");
+        assert!(
+            !md.contains("```\n2 / 3\n```"),
+            "page 2 code block left:\n{md}"
+        );
+        assert!(!md.contains("```\n3\n```"), "page 3 code block left:\n{md}");
+        assert!(
+            md.contains("markbrew report.pdf --clean-cn --redact --tokens"),
+            "real command code block missing:\n{md}"
+        );
+        assert!(md.contains("格式嗅探器"));
+        assert!(md.contains("隐私脱敏扫描"));
+        assert!(md.contains("这是一个结尾验证段落。"));
+    }
+
+    #[test]
+    fn strips_trailing_glued_page_number_fence_without_touching_normal_code() {
+        let glued = "**核对结论。**```\n    11\n\n```";
+        assert_eq!(
+            strip_trailing_glued_page_number_fence(glued, 11, 30),
+            "**核对结论。**"
+        );
+        // 页码不匹配时必须保留原样
+        assert_eq!(strip_trailing_glued_page_number_fence(glued, 12, 30), glued);
+        // 正常独立围栏代码块不得被此函数误切
+        let normal = "正文。\n\n```\n11\n```";
+        assert_eq!(
+            strip_trailing_glued_page_number_fence(normal, 11, 30),
+            normal
+        );
     }
 }
