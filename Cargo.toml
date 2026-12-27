@@ -1,0 +1,41 @@
+[workspace]
+members = [
+    "crates/markbrew-core",
+    "crates/markbrew-cli",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["markbrew contributors"]
+license-file = "LICENSE"
+repository = "https://github.com/usehaoV/markbrew"
+
+[workspace.dependencies]
+anyhow = "1"
+calamine = "0.41"
+chardetng = "1"
+clap = { version = "4", features = ["derive"] }
+csv = "1.4"
+encoding_rs = "0.8"
+htmd = "0.8"
+ignore = "0.4"
+pdf_oxide = { version = "0.3", default-features = false, features = ["legacy-crypto"] }
+quick-xml = "0.43"
+rayon = "1"
+rmcp = { version = "3.17", default-features = false, features = ["server", "macros", "transport-io"] }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tiktoken-rs = "0.12"
+tokio = { version = "1", features = ["rt", "macros", "io-std"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+panic = "abort"

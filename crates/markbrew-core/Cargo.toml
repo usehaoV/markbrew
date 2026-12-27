@@ -1,0 +1,29 @@
+[package]
+name = "markbrew-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish = false
+description = "Core offline document-to-Markdown parsers, IR, LLM transform passes, and token metering"
+
+[features]
+default = ["tokens", "pdf"]
+tokens = ["dep:tiktoken-rs"]
+pdf = ["dep:pdf_oxide"]
+
+[dependencies]
+calamine.workspace = true
+chardetng.workspace = true
+csv.workspace = true
+encoding_rs.workspace = true
+htmd.workspace = true
+pdf_oxide = { workspace = true, optional = true }
+quick-xml.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tiktoken-rs = { workspace = true, optional = true }
+zip.workspace = true

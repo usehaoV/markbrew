@@ -1,0 +1,442 @@
+#[cfg(feature = "mcp")]
+use std::fs;
+#[cfg(feature = "mcp")]
+use std::io::{BufRead, BufReader, Write};
+#[cfg(feature = "mcp")]
+use std::path::PathBuf;
+use std::process::Command;
+#[cfg(feature = "mcp")]
+use std::process::Stdio;
+
+#[cfg(feature = "mcp")]
+use serde_json::{Value, json};
+
+fn bin_path() -> &'static str {
+    env!("CARGO_BIN_EXE_markbrew")
+}
+
+#[cfg(feature = "mcp")]
+fn workspace_tmp_dir(name: &str) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.tmp/tests")
+        .join(format!("{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create test tmp dir");
+    dir
+}
+
+#[cfg(not(feature = "mcp"))]
+#[test]
+fn mcp_subcommand_reports_disabled_feature() {
+    let output = Command::new(bin_path())
+        .arg("mcp")
+        .output()
+        .expect("run markbrew mcp without feature");
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("mcp"), "stderr: {stderr}");
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn mcp_stdio_end_to_end_and_path_guard() {
+    let base = workspace_tmp_dir("mcp-e2e");
+    let allowed = base.join("allowed");
+    let sibling = base.join("allowed-secret");
+    fs::create_dir_all(&allowed).expect("create allowed");
+    fs::create_dir_all(&sibling).expect("create sibling");
+
+    let sample_md = allowed.join("note.md");
+    fs::write(
+        &sample_md,
+        "# 项目摘要\n\n用Rust开发工具, 访问[官网](https://example.com), 联系dev@example.com。\n\n请审阅 {{project_name}}。",
+    )
+    .expect("write sample md");
+    fs::create_dir_all(allowed.join("ignored")).expect("create ignored");
+    fs::write(allowed.join(".gitignore"), "ignored/\n").expect("write gitignore");
+    fs::write(allowed.join("ignored/skip.md"), "should be ignored").expect("write skip md");
+    fs::write(allowed.join("other.bin"), b"\x00\x01").expect("write unsupported");
+
+    let secret_md = sibling.join("secret.md");
+    fs::write(&secret_md, "# 机密\n\n不能被越权读取。").expect("write secret md");
+
+    let mut child = Command::new(bin_path())
+        .args(["mcp", "--allow-root", allowed.to_str().expect("utf8 path")])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn markbrew mcp");
+
+    let mut stdin = child.stdin.take().expect("take stdin");
+    let stdout = child.stdout.take().expect("take stdout");
+    let mut reader = BufReader::new(stdout);
+
+    let send_msg = |w: &mut std::process::ChildStdin, val: &Value| {
+        let line = serde_json::to_string(val).expect("serialize request");
+        writeln!(w, "{line}").expect("write json-rpc line");
+        w.flush().expect("flush stdin");
+    };
+
+    let read_response = |r: &mut BufReader<std::process::ChildStdout>| -> Value {
+        let mut line = String::new();
+        let n = r.read_line(&mut line).expect("read json-rpc line");
+        assert!(n > 0, "unexpected EOF from MCP server stdout");
+        serde_json::from_str(line.trim())
+            .unwrap_or_else(|e| panic!("stdout 出现非 JSON-RPC 杂音: {e}; raw={line:?}"))
+    };
+
+    // 1. initialize 握手
+    send_msg(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "markbrew-test", "version": "0.1.0" }
+            }
+        }),
+    );
+    let init_resp = read_response(&mut reader);
+    assert_eq!(init_resp["id"], 1);
+    assert!(init_resp["error"].is_null(), "init error: {init_resp}");
+    assert_eq!(init_resp["result"]["serverInfo"]["name"], "markbrew");
+    assert!(init_resp["result"]["capabilities"]["tools"].is_object());
+
+    // 2. initialized notification
+    send_msg(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }),
+    );
+
+    // 3. tools/list 校验 4 个只读原子工具与 Schema
+    send_msg(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list"
+        }),
+    );
+    let list_resp = read_response(&mut reader);
+    assert_eq!(list_resp["id"], 2);
+    let tools = list_resp["result"]["tools"]
+        .as_array()
+        .expect("tools array");
+    let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert_eq!(names.len(), 4, "tools: {names:?}");
+    for expected in [
+        "list_files",
+        "convert_file",
+        "convert_text",
+        "analyze_markdown",
+    ] {
+        assert!(names.contains(&expected), "missing tool {expected}");
+    }
+    for tool in tools {
+        assert_eq!(tool["annotations"]["readOnlyHint"], true);
+        assert!(tool["inputSchema"].is_object());
+    }
+
+    // 4. convert_file 正常转换（绝对路径 + 剥离外链 + 中文排版 + 脱敏）
+    send_msg(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "convert_file",
+                "arguments": {
+                    "path": sample_md.to_string_lossy(),
+                    "strip_links": true,
+                    "clean_cn": true,
+                    "redact": true
+                }
+            }
+        }),
+    );
+    let file_resp = read_response(&mut reader);
+    assert_eq!(file_resp["id"], 3);
+    assert_ne!(file_resp["result"]["isError"], true, "resp: {file_resp}");
+    let text = file_resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("text content");
+    assert!(text.contains("# 项目摘要"), "text: {text}");
+    assert!(
+        text.contains("用 Rust 开发工具，访问官网，联系 [REDACTED:EMAIL]"),
+        "text: {text}"
+    );
+    assert!(!text.contains("https://example.com"), "text: {text}");
+
+    // 5. convert_file 相对路径与越权拦截（同前缀兄弟目录与 `..` 穿越）
+    send_msg(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "convert_file",
+                "arguments": {
+                    "path": secret_md.to_string_lossy()
+                }
+            }
+        }),
+    );
+    let deny_sibling = read_response(&mut reader);
+    assert_eq!(deny_sibling["id"], 4);
+    assert_eq!(deny_sibling["result"]["isError"], true);
+    let deny_msg = deny_sibling["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(deny_msg.contains("越权"), "msg: {deny_msg}");
+
+    send_msg(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "convert_file",
+                "arguments": {
+                    "path": "../allowed-secret/secret.md"
+                }
+            }
+        }),
+    );
+    let deny_traverse = read_response(&mut reader);
+    assert_eq!(deny_traverse["id"], 5);
+    assert_eq!(deny_traverse["result"]["isError"], true);
+
+    // 6. convert_text 离线 HTML 转换
+    send_msg(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "convert_text",
+                "arguments": {
+                    "text": "<h2>标题</h2><p>访问<a href=\"https://example.org\">文档</a></p>",
+                    "from": "html",
+                    "strip_links": true
+                }
+            }
+        }),
+    );
+    let text_resp = read_response(&mut reader);
+    assert_eq!(text_resp["id"], 6);
+    assert_ne!(text_resp["result"]["isError"], true);
+    let converted = text_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(converted.contains("## 标题"), "converted: {converted}");
+    assert!(
+        !converted.contains("https://example.org"),
+        "converted: {converted}"
+    );
+
+    // 7. analyze_markdown 脱敏风险与模板变量分析（绝不回显邮箱原文）
+    send_msg(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "analyze_markdown",
+                "arguments": {
+                    "path": "note.md"
+                }
+            }
+        }),
+    );
+    let analyze_resp = read_response(&mut reader);
+    assert_eq!(analyze_resp["id"], 7);
+    assert_ne!(
+        analyze_resp["result"]["isError"], true,
+        "resp: {analyze_resp}"
+    );
+    let report_raw = analyze_resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("analysis json");
+    assert!(
+        !report_raw.contains("dev@example.com"),
+        "must not leak secret value"
+    );
+    let report: Value = serde_json::from_str(report_raw).expect("valid analysis json");
+    assert_eq!(report["heading_count"], 1);
+    assert_eq!(report["total_redaction_hits"], 1);
+    assert_eq!(report["template_vars"], json!(["project_name"]));
+    assert_eq!(report["outline"][0]["level"], 1);
+    assert_eq!(report["outline"][0]["text"], "项目摘要");
+    assert_eq!(report["sha256"].as_str().map(str::len), Some(64));
+    assert!(report["estimated_tokens"].as_u64().unwrap_or(0) > 0);
+
+    // 8. list_files 默认递归遵循 .gitignore，过滤不支持后缀，且拒绝越权子目录
+    send_msg(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "list_files",
+                "arguments": {}
+            }
+        }),
+    );
+    let ls_resp = read_response(&mut reader);
+    assert_eq!(ls_resp["id"], 8);
+    assert_ne!(ls_resp["result"]["isError"], true, "ls_resp: {ls_resp}");
+    let ls_val: Value = serde_json::from_str(
+        ls_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("list_files json"),
+    )
+    .expect("valid list_files json");
+    let listed: Vec<&str> = ls_val["files"]
+        .as_array()
+        .expect("files array")
+        .iter()
+        .filter_map(|f| f["path"].as_str())
+        .collect();
+    assert_eq!(listed, vec!["note.md"]);
+
+    send_msg(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "list_files",
+                "arguments": {
+                    "subdir": "../allowed-secret"
+                }
+            }
+        }),
+    );
+    let ls_deny = read_response(&mut reader);
+    assert_eq!(ls_deny["id"], 9);
+    assert_eq!(ls_deny["result"]["isError"], true);
+
+    drop(stdin);
+    let output = child.wait_with_output().expect("wait mcp exit");
+    assert!(
+        output.status.success(),
+        "mcp exit failed, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn mcp_without_allow_root_allows_text_but_rejects_file() {
+    let mut child = Command::new(bin_path())
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn markbrew mcp without allow-root");
+
+    let mut stdin = child.stdin.take().expect("take stdin");
+    let stdout = child.stdout.take().expect("take stdout");
+    let mut reader = BufReader::new(stdout);
+
+    let send_msg = |w: &mut std::process::ChildStdin, val: &Value| {
+        let line = serde_json::to_string(val).expect("serialize request");
+        writeln!(w, "{line}").expect("write json-rpc line");
+        w.flush().expect("flush stdin");
+    };
+    let read_response = |r: &mut BufReader<std::process::ChildStdout>| -> Value {
+        let mut line = String::new();
+        let n = r.read_line(&mut line).expect("read json-rpc line");
+        assert!(n > 0, "unexpected EOF");
+        serde_json::from_str(line.trim()).expect("valid json-rpc line")
+    };
+
+    send_msg(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "markbrew-test", "version": "0.1.0" }
+            }
+        }),
+    );
+    let _ = read_response(&mut reader);
+
+    send_msg(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }),
+    );
+
+    send_msg(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "convert_file",
+                "arguments": { "path": "README.md" }
+            }
+        }),
+    );
+    let file_resp = read_response(&mut reader);
+    assert_eq!(file_resp["result"]["isError"], true);
+    let msg = file_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(msg.contains("allow-root"), "msg: {msg}");
+
+    send_msg(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "convert_text",
+                "arguments": { "text": "hello,world\n1,2", "from": "csv" }
+            }
+        }),
+    );
+    let text_resp = read_response(&mut reader);
+    assert_ne!(text_resp["result"]["isError"], true);
+    assert!(
+        text_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("| hello | world |")
+    );
+
+    drop(stdin);
+    let output = child.wait_with_output().expect("wait mcp exit");
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("allow-root"),
+        "expected warning on stderr: {stderr}"
+    );
+}

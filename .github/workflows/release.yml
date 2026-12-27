@@ -1,0 +1,125 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            ext: tar.gz
+            bin: markbrew
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            ext: tar.gz
+            bin: markbrew
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            ext: tar.gz
+            bin: markbrew
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            ext: tar.gz
+            bin: markbrew
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            ext: tar.gz
+            bin: markbrew
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: zip
+            bin: markbrew.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install musl toolchain
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build default binary
+        run: cargo build --release -p markbrew-cli --target ${{ matrix.target }}
+
+      - name: Package default binary (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist stage-default
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" stage-default/
+          cp LICENSE README.md README.en.md stage-default/
+          tar -czf "dist/markbrew-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz" -C stage-default .
+
+      - name: Package default binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist, stage-default | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\${{ matrix.bin }}" stage-default\
+          Copy-Item LICENSE, README.md, README.en.md stage-default\
+          Compress-Archive -Path stage-default\* -DestinationPath "dist\markbrew-$env:GITHUB_REF_NAME-${{ matrix.target }}.zip"
+
+      - name: Build slim binary
+        run: cargo build --release -p markbrew-cli --no-default-features --target ${{ matrix.target }}
+
+      - name: Package slim binary (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p stage-slim
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" stage-slim/
+          cp LICENSE README.md README.en.md stage-slim/
+          tar -czf "dist/markbrew-slim-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz" -C stage-slim .
+
+      - name: Package slim binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path stage-slim | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\${{ matrix.bin }}" stage-slim\
+          Copy-Item LICENSE, README.md, README.en.md stage-slim\
+          Compress-Archive -Path stage-slim\* -DestinationPath "dist\markbrew-slim-$env:GITHUB_REF_NAME-${{ matrix.target }}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: sha256sum markbrew-* > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist/*

@@ -1,0 +1,248 @@
+use std::fs;
+use std::path::Path;
+use std::time::Instant;
+
+use crate::chunker::{ChunkOptions, chunk_document};
+use crate::emitter::markdown::MarkdownEmitter;
+use crate::error::CoreError;
+use crate::ir::{Chunk, Document, FormatKind, PipelineReport};
+use crate::limits::Limits;
+use crate::parser::parse_by_format_with_pages;
+use crate::parser::pdf::parse_page_ranges;
+use crate::sniffer::detect_format;
+use crate::text::sha256_hex;
+use crate::tokens::{TokenEncoding, meter_tokens};
+use crate::traits::{Emitter, TransformPass};
+use crate::transform::cn_format::{CnFormatOptions, CnFormatPass};
+use crate::transform::redact::RedactPass;
+use crate::transform::strip_links::StripLinksPass;
+
+/// 高阶转换与净化管道配置。
+#[derive(Debug, Clone)]
+pub struct PipelineOptions {
+    pub format_override: Option<FormatKind>,
+    pub pages: Option<String>,
+    pub frontmatter: bool,
+    pub strip_links: bool,
+    pub clean_cn: bool,
+    pub cn_options: CnFormatOptions,
+    pub redact: bool,
+    pub preserve_tables: bool,
+    pub count_tokens: bool,
+    pub token_encoding: TokenEncoding,
+    pub chunk_tokens: Option<usize>,
+    pub chunk_overlap: usize,
+    pub limits: Limits,
+}
+
+impl Default for PipelineOptions {
+    fn default() -> Self {
+        Self {
+            format_override: None,
+            pages: None,
+            frontmatter: false,
+            strip_links: false,
+            clean_cn: false,
+            cn_options: CnFormatOptions::default(),
+            redact: false,
+            preserve_tables: true,
+            count_tokens: false,
+            token_encoding: TokenEncoding::default(),
+            chunk_tokens: None,
+            chunk_overlap: 0,
+            limits: Limits::default(),
+        }
+    }
+}
+
+/// 管道执行产物：包含结构化 `Document` IR、最终 Markdown、可选语义切块与详细统计报告。
+#[derive(Debug, Clone)]
+pub struct PipelineOutput {
+    pub document: Document,
+    pub markdown: String,
+    pub chunks: Option<Vec<Chunk>>,
+    pub report: PipelineReport,
+}
+
+/// 从内存字节流运行完整离线转换与净化管道。
+pub fn convert_bytes(
+    source_name: &str,
+    bytes: &[u8],
+    opts: &PipelineOptions,
+) -> Result<PipelineOutput, CoreError> {
+    if bytes.is_empty() {
+        return Err(CoreError::EmptyInput);
+    }
+    if bytes.len() > opts.limits.max_input_bytes {
+        return Err(CoreError::InputTooLarge {
+            limit: opts.limits.max_input_bytes,
+            actual: bytes.len(),
+        });
+    }
+    if opts.chunk_overlap > 0 && opts.chunk_tokens.is_none() {
+        return Err(CoreError::InvalidOption(String::from(
+            "使用 --chunk-overlap 时必须同时指定 --chunk-tokens。",
+        )));
+    }
+
+    let started = Instant::now();
+    let parsed_pages = match opts.pages.as_deref() {
+        Some(raw) => Some(parse_page_ranges(raw)?),
+        None => None,
+    };
+    let format = detect_format(source_name, bytes, opts.format_override)?;
+    let mut doc = parse_by_format_with_pages(
+        format,
+        bytes,
+        source_name,
+        &opts.limits,
+        parsed_pages.as_deref(),
+    )?;
+    doc.meta.sha256 = Some(sha256_hex(bytes));
+    let mut report = PipelineReport::default();
+
+    // 按固定语义顺序执行 TransformPass：剥离外链 -> 中文排版净化 -> 隐私脱敏
+    if opts.strip_links {
+        StripLinksPass.apply(&mut doc, &mut report);
+    }
+    if opts.clean_cn {
+        CnFormatPass::new(opts.cn_options).apply(&mut doc, &mut report);
+    }
+    if opts.redact {
+        RedactPass.apply(&mut doc, &mut report);
+    }
+
+    let chunks = if let Some(max_tokens) = opts.chunk_tokens {
+        Some(chunk_document(
+            &mut doc,
+            &ChunkOptions {
+                max_tokens,
+                overlap_tokens: opts.chunk_overlap,
+                encoding: opts.token_encoding,
+                preserve_tables: opts.preserve_tables,
+            },
+        )?)
+    } else {
+        None
+    };
+
+    let emitter = MarkdownEmitter {
+        preserve_tables: opts.preserve_tables,
+        frontmatter: opts.frontmatter,
+    };
+    let mut markdown = emitter.emit(&doc, chunks.as_deref(), &report)?;
+
+    if let Some(max_chars) = opts.limits.max_output_chars
+        && markdown.chars().count() > max_chars
+    {
+        markdown = markdown.chars().take(max_chars).collect();
+        report.truncated = true;
+        doc.meta.warnings.push(format!(
+            "输出 Markdown 超过 {max_chars} 字符上限，尾部内容已截断。"
+        ));
+    }
+
+    if opts.count_tokens {
+        report.tokens = Some(meter_tokens(&markdown, opts.token_encoding)?);
+    }
+
+    let (heading_count, table_count) = doc.count_structures();
+    report.char_count = markdown.chars().count();
+    report.line_count = if markdown.is_empty() {
+        0
+    } else {
+        markdown.lines().count()
+    };
+    report.heading_count = heading_count;
+    report.table_count = table_count;
+    report.elapsed_us = started.elapsed().as_micros();
+
+    Ok(PipelineOutput {
+        document: doc,
+        markdown,
+        chunks,
+        report,
+    })
+}
+
+/// 读取本地文件并执行完整离线转换与净化管道。
+pub fn convert_file(path: &Path, opts: &PipelineOptions) -> Result<PipelineOutput, CoreError> {
+    let meta = fs::metadata(path)?;
+    if meta.len() > opts.limits.max_input_bytes as u64 {
+        return Err(CoreError::InputTooLarge {
+            limit: opts.limits.max_input_bytes,
+            actual: usize::try_from(meta.len()).unwrap_or(usize::MAX),
+        });
+    }
+    let bytes = fs::read(path)?;
+    let source_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("untitled");
+    convert_bytes(source_name, &bytes, opts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runs_full_html_pipeline_with_strip_links_cn_format_and_redact() {
+        let html = r#"<html><body>
+            <h1>测试报告</h1>
+            <p>用Rust访问<a href="https://example.com">官方文档</a>, 联系dev@example.com或13800138000即可!</p>
+            <pre><code class="language-rust">let token = "sk-1234567890abcdefghij"; // 用Rust写,别改标点!</code></pre>
+        </body></html>"#
+            .as_bytes();
+
+        let opts = PipelineOptions {
+            strip_links: true,
+            clean_cn: true,
+            redact: true,
+            count_tokens: cfg!(feature = "tokens"),
+            ..PipelineOptions::default()
+        };
+
+        let out = convert_bytes("report.html", html, &opts).expect("pipeline succeeds");
+        assert_eq!(out.document.meta.format, FormatKind::Html);
+        assert!(
+            out.markdown
+                .contains("用 Rust 访问官方文档，联系 [REDACTED:EMAIL] 或 [REDACTED:PHONE] 即可！")
+        );
+        assert!(!out.markdown.contains("https://example.com"));
+        assert!(out.markdown.contains("[REDACTED:API_KEY]"));
+        assert!(out.markdown.contains("用Rust写,别改标点!"));
+        assert_eq!(out.report.links_stripped, 1);
+        assert_eq!(
+            out.report.redaction.as_ref().map(|r| r.total_redactions),
+            Some(3)
+        );
+        #[cfg(feature = "tokens")]
+        assert!(
+            out.report
+                .tokens
+                .as_ref()
+                .is_some_and(|t| t.token_count > 0)
+        );
+    }
+
+    #[test]
+    fn respects_configurable_input_limit() {
+        let opts = PipelineOptions {
+            limits: Limits {
+                max_input_bytes: 10,
+                ..Limits::default()
+            },
+            ..PipelineOptions::default()
+        };
+        let err = convert_bytes("note.txt", b"0123456789abcdef", &opts)
+            .expect_err("oversized input should fail");
+        assert!(matches!(
+            err,
+            CoreError::InputTooLarge {
+                limit: 10,
+                actual: 16
+            }
+        ));
+    }
+}

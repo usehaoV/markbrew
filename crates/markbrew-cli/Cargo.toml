@@ -1,0 +1,35 @@
+[package]
+name = "markbrew-cli"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish = false
+description = "CLI frontend for markbrew document-to-Markdown converter"
+
+[[bin]]
+name = "markbrew"
+path = "src/main.rs"
+
+[features]
+default = ["tokens", "pdf", "mcp"]
+tokens = ["markbrew-core/tokens"]
+pdf = ["markbrew-core/pdf"]
+mcp = ["dep:rmcp", "dep:schemars", "dep:serde", "dep:serde_json", "dep:tokio"]
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+ignore.workspace = true
+markbrew-core = { path = "../markbrew-core", default-features = false }
+rayon.workspace = true
+rmcp = { workspace = true, optional = true }
+schemars = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true
+zip.workspace = true

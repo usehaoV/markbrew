@@ -1,0 +1,37 @@
+# Homebrew Formula template for markbrew (for future homebrew-tap repo)
+# Placeholders are filled from GitHub Release artifacts and SHA256SUMS.txt.
+class Markbrew < Formula
+  desc "Pure-Rust offline document-to-Markdown CLI and MCP server"
+  homepage "https://github.com/usehaoV/markbrew"
+  version "__VERSION__"
+  # MITNC-1.0 is a custom source-available license (non-OSI).
+  license :cannot_represent
+
+  on_macos do
+    if Hardware::CPU.arm?
+      url "https://github.com/usehaoV/markbrew/releases/download/v__VERSION__/markbrew-v__VERSION__-aarch64-apple-darwin.tar.gz"
+      sha256 "__SHA256_DARWIN_ARM64__"
+    else
+      url "https://github.com/usehaoV/markbrew/releases/download/v__VERSION__/markbrew-v__VERSION__-x86_64-apple-darwin.tar.gz"
+      sha256 "__SHA256_DARWIN_X64__"
+    end
+  end
+
+  on_linux do
+    if Hardware::CPU.arm?
+      url "https://github.com/usehaoV/markbrew/releases/download/v__VERSION__/markbrew-v__VERSION__-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "__SHA256_LINUX_ARM64__"
+    else
+      url "https://github.com/usehaoV/markbrew/releases/download/v__VERSION__/markbrew-v__VERSION__-x86_64-unknown-linux-musl.tar.gz"
+      sha256 "__SHA256_LINUX_X64_MUSL__"
+    end
+  end
+
+  def install
+    bin.install "markbrew"
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{bin}/markbrew --version")
+  end
+end

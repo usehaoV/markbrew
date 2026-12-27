@@ -1,0 +1,27 @@
+{
+  "version": "__VERSION__",
+  "description": "Pure-Rust offline document-to-Markdown CLI and MCP server",
+  "homepage": "https://github.com/usehaoV/markbrew",
+  "license": {
+    "identifier": "MITNC-1.0",
+    "url": "https://github.com/usehaoV/markbrew/blob/v__VERSION__/LICENSE"
+  },
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/usehaoV/markbrew/releases/download/v__VERSION__/markbrew-v__VERSION__-x86_64-pc-windows-msvc.zip",
+      "hash": "__SHA256_WINDOWS_X64__"
+    }
+  },
+  "bin": "markbrew.exe",
+  "checkver": "github",
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/usehaoV/markbrew/releases/download/v$version/markbrew-v$version-x86_64-pc-windows-msvc.zip",
+        "hash": {
+          "url": "https://github.com/usehaoV/markbrew/releases/download/v$version/SHA256SUMS.txt"
+        }
+      }
+    }
+  }
+}

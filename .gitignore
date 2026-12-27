@@ -1,0 +1,23 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
+
+# Secrets & Local Env
+.env
+.env.*
+!.env.example
+
+# AI Working Artifacts & Local Config
+.tmp/
+.claude/settings.local.json
+
+# Rust Build Artifacts
+target/
+*.rs.bk
+**/*.pdb
+
+# Local Benchmark Fixtures
+bench/local-samples/
