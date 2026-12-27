@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- synthetic fixture comment -->
+<config env="demo">
+  <service name="markbrew">
+    <contact>team@example.com</contact>
+    <flag enabled="true"/>
+  </service>
+</config>

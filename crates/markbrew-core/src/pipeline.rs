@@ -245,4 +245,28 @@ mod tests {
             }
         ));
     }
+
+    #[test]
+    fn json_emitter_matches_pipeline_max_output_chars_truncation() {
+        let input = "第一段用于触发输出截断的中文测试内容，确保 md 与 json 输出长度完全一致。";
+        let opts = PipelineOptions {
+            limits: Limits {
+                max_output_chars: Some(12),
+                ..Limits::default()
+            },
+            ..PipelineOptions::default()
+        };
+        let out = convert_bytes("note.txt", input.as_bytes(), &opts).expect("pipeline succeeds");
+        assert!(out.report.truncated);
+        assert_eq!(out.report.char_count, 12);
+        assert_eq!(out.markdown.chars().count(), 12);
+
+        let json_str = crate::emitter::json::JsonEmitter::default()
+            .emit(&out.document, out.chunks.as_deref(), &out.report)
+            .expect("json emit succeeds");
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).expect("valid json");
+        assert_eq!(parsed["markdown"].as_str(), Some(out.markdown.as_str()));
+        assert_eq!(parsed["report"]["truncated"], true);
+        assert_eq!(parsed["report"]["char_count"], 12);
+    }
 }

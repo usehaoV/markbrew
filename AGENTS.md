@@ -4,9 +4,10 @@
 
 `markbrew` -- 零 Python、零 ONNX 依赖的纯 Rust 单二进制文档转 Markdown CLI 与 MCP Server。把 Office、PDF、HTML 与文本原料离线「萃取」成面向 LLM 与中文场景的纯净 Markdown。
 
-- 多格式纯离线解析：`.docx` / `.xlsx` / `.pptx` / `.csv` / `.html` / `.txt` 与纯文本层 `.pdf`
+- 多格式纯离线解析（13 种）：`.docx` / `.xlsx` / `.pptx` / `.epub` / `.odt` / 纯文本层 `.pdf` / `.csv`（含 `.tsv`）/ `.html` / `.json` / `.xml` / `.eml` / `.rtf` / `.txt`（含 `.md`）
+- 核心数据流：`Input -> Sniffer & Guards -> FormatParser -> Document IR -> TransformPass -> Chunker -> Emitter -> Output`（完整 Mermaid 流程图见 `docs/architecture.md`）
 - 可组合 LLM 净化管道：剥离外链、中文排版净化、隐私与密钥脱敏、BPE Token 统计与按标题切块
-- 原生 Agent 集成：内置 `stdio` 模式 MCP Server（`markbrew mcp`），零配置接入编码助手
+- 原生 Agent 集成：内置 `stdio` 模式 MCP Server（`markbrew mcp`），暴露 4 个只读工具，零配置接入编码助手
 
 ## 核心目录结构
 
@@ -42,7 +43,7 @@ markbrew/
 - 隐私与授权底线：严禁将真实姓名、私有仓库名、未公开项目信息、本地绝对路径、测试用真实敏感文档或任何密钥／token 写入代码、测试样本、文档或 Git 提交。
 - 夹具与仓体积红线：入 Git 的脱敏测试夹具（`tests/fixtures/`）单文件不超过 `512 KB`、总大小不超过 `5 MiB`；大体积压测或本地对照样本统一放 `bench/local-samples/` 或 `.tmp/`（不入 Git）。
 - 安全底线：必须拦截 ZIP 炸弹、超深递归、异常超大文件与 MCP 路径越权；不得在用户未显式传入允许参数时静默读取或上传任意网络资源。
-- 范围底线：MVP 阶段坚决不做 OCR、音视频转录、ML 版面识别、桌面 GUI 与远端爬虫，守住 2--4 周可交付边界。
+- 范围底线：长期不做 OCR、音视频转录、ML 版面识别、桌面 GUI、远端爬虫与动态脚本插件引擎。
 
 ## 常用命令与验证
 

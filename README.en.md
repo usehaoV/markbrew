@@ -4,36 +4,38 @@
 
 Pour in messy docs. Brew pure Markdown for LLMs.
 
-`markbrew` is a lightweight, pure-Rust document-to-Markdown CLI and MCP Server with **zero Python** and **zero ONNX** dependencies. It compiles to a single offline binary that turns office documents, PDFs, HTML, and plain text into clean, token-efficient Markdown or structured JSON / JSONL for LLMs and RAG pipelines.
+`markbrew` is a pure-Rust, single-binary document-to-Markdown CLI and `stdio` MCP Server with **zero Python** and **zero ONNX** dependencies. It converts office documents, PDFs, web pages, emails, and structured text offline into clean, redacted, token-efficient Markdown, JSON, or JSONL.
 
-> Status: `v0.1.0` pre-release ready (7 offline formats, GBK / GB18030 / Big5 auto-detection, PDF `--pages`, native metadata + opt-in `--frontmatter`, JSONL incremental fingerprints, composable LLM cleanup pipeline, heading-aware chunking, concurrent directory batching, 4-tool `stdio` MCP Server, 6-target Release workflow, install scripts, packaging templates, and `cargo-deny` audit).
+> Status: `v0.2.0` -- **13 offline formats** supported (`.docx`, `.xlsx`, `.pptx`, `.epub`, `.odt`, `.pdf`, `.csv`, `.html`, `.json`, `.xml`, `.eml`, `.rtf`, `.txt`).
 
-## Highlights
+## Pipeline at a Glance
 
-- **7 offline formats in one binary**: `.docx`, `.xlsx`, `.pptx`, text-layer `.pdf`, `.csv` (plus `.tsv`), `.html`, and `.txt` (plus `.md`), with automatic GBK / GB18030 / Big5 decoding, PDF `--pages` range extraction, single files, concurrent directory batching, and `stdin` pipes.
-- **Native metadata & composable LLM cleanup**: Extracts `title`, `author`, `created_at`, `page_count`, and `sha256` (opt-in `--frontmatter` YAML header; included in JSON / JSONL by default), plus `--strip-links`, `--clean-cn`, `--redact` (6 categories of zero-regex O(N) redaction), and `--tokens`.
-- **Heading-aware chunking & structured emitters**: `--chunk-tokens` / `--chunk-overlap` tracks H1--H6 breadcrumbs and sheet/slide/page breaks while never splitting code blocks or tables mid-structure; outputs `--format md | json | jsonl` (JSONL includes `schema_version`, `chunk_id`, `sha256`, and `doc_sha256`).
-- **`ripgrep`-style concurrent directory batching**: Powered by `ignore` + `rayon`, respects `.gitignore` / `.ignore`, supports `--glob`, `--no-ignore`, and `--fail-fast`, and requires `--output-dir <DIR>` or `--format jsonl`.
-- **Safe & modular builds**: Magic-byte sniffing, ZIP-bomb preflight, scanned-PDF detection (exit code `4` advising external OCR), linear O(N) scanning, and optional Cargo features (`tokens`, `pdf`, `mcp`).
-- **Native `stdio` MCP Server**: `markbrew mcp --allow-root <DIR>` exposes 4 read-only tools (`list_files`, `convert_file`, `convert_text`, `analyze_markdown`) with `pages`, default-on `outline`, and canonicalized root-allowlist path enforcement. See [MCP Setup Guide](docs/guides/mcp-setup.md) (Chinese).
+```mermaid
+flowchart LR
+    In["Input (File / stdin / Dir / MCP)"] --> Guard["Sniffer & Security Guards"]
+    Guard --> Parse["FormatParser (13 formats)"]
+    Parse --> IR["Document IR (meta + blocks)"]
+    IR --> Pass["TransformPass (strip-links / clean-cn / redact)"]
+    Pass --> Chunk["Chunker (optional heading-aware)"]
+    Chunk --> Emit["Emitter (md / json / jsonl)"]
+    Emit --> Out["Output (stdout / file / out-dir / MCP)"]
+```
 
-## Benchmark Summary (vs Python `markitdown 0.1.10`)
+- **For Agents & new contributors**: Start with the diagram above, then the format table and quickstart below. Full architecture and decision flowcharts live in [docs/architecture.md](docs/architecture.md) (Chinese).
+- **Stream contract**: `stdout` carries pure output only (JSON-RPC frames in MCP mode). All warnings and token reports go to `stderr`.
 
-Measured on Windows 10 x64 (8 logical CPUs) across 14 zero-PII samples (8 PDFs + DOCX/XLSX/PPTX/HTML/CSV/TXT), comparing `markbrew 0.1.0` (`panic = "abort"`, `lto = "thin"`, `strip = true`) against `markitdown[pdf,docx,pptx,xlsx]` (which transitively pulls `magika`, `onnxruntime 1.32.0`, `numpy`, and `pandas`). Full methodology and per-file numbers: [bench/BENCHMARK.md](bench/BENCHMARK.md).
+## Supported Formats (13 Offline Formats)
 
-| Metric | `markbrew` default | `markbrew` slim | `markitdown 0.1.10` |
-| :--- | ---: | ---: | ---: |
-| Binary / `site-packages` size | `21.49 MiB` | `3.26 MiB` | `278.42 MiB` (excl. Python runtime) |
-| CLI cold start (`--help` median) | `15.27 ms` | — | `3,387.05 ms` (~**222x** slower) |
-| 14-file batch (warm internal time) | `116.59 ms` | — | `3,897.06 ms` (~**33.4x** slower) |
-| 14-file batch (with process startup) | `116.59 ms` | — | `7,006.48 ms` (~**60.1x** slower) |
-| 14-file batch peak RSS | `27.76 MiB` | — | `139.88 MiB` (**5.0x** higher) |
-
-> Note: Table reflects the benchmark snapshot at `01c18ef`. After adding `encoding_rs` / `chardetng` legacy Chinese encoding detection and MCP enhancements, current default / slim Release binary sizes are `21.68 MiB` / `3.53 MiB`.
+| Category | Formats (aliases) | Key Highlights |
+| :--- | :--- | :--- |
+| Office & E-books | `.docx` / `.xlsx` / `.pptx` / `.epub` / `.odt` | ZIP magic & bomb preflight, PPTX slide order + notes, EPUB OPF `spine` order, ODT empty trailing column trim |
+| PDF | Text-layer `.pdf` (optional `pdf` feature) | `--pages` range extraction, multi-column & tables, scanned-PDF detection returning exit code `4` |
+| Tables & Web | `.csv` (`.tsv`) / `.html` (`.htm`) | Delimiter detection, script/style stripping, `title` / `author` metadata extraction |
+| Structured & Text | `.json` / `.xml` / `.eml` / `.rtf` / `.txt` (`.md`) | Flat JSON arrays to tables, comment-stripped XML code blocks, EML folding/MIME/attachments, RTF GBK/`\uN`, GBK/GB18030/Big5 auto-decode |
 
 ## Quick Start
 
-One-line installers (available once `v0.1.0` is published):
+### 1. Install Prebuilt Binary
 
 ```sh
 # macOS / Linux (installs to ~/.local/bin with SHA-256 verification)
@@ -45,55 +47,62 @@ curl -fsSL https://raw.githubusercontent.com/usehaoV/markbrew/main/install.sh | 
 irm https://raw.githubusercontent.com/usehaoV/markbrew/main/install.ps1 | iex
 ```
 
-Source build prerequisite: Rust toolchain (`edition = "2024"`, `rustc >= 1.85`).
+### 2. Three Core Commands
 
 ```powershell
-# Run tests (default full-featured build)
-cargo test --workspace
-
-# Run tests (slim build without tokens / pdf / mcp)
-cargo test --workspace --no-default-features
-
-# Build default Release binary (21.68 MiB on Windows x86_64)
-cargo build --release
-
-# Build slim Release binary (3.53 MiB on Windows x86_64)
-cargo build --release --no-default-features -p markbrew-cli
-```
-
-## CLI Recipes
-
-```powershell
-# Convert a single file to stdout
-markbrew report.pdf
-
-# Full LLM cleanup pipeline + optional YAML Frontmatter + BPE token report
+# 1) Single file + YAML Frontmatter + cleanup + redaction + BPE token report
 markbrew spec.docx --frontmatter --strip-links --clean-cn --redact --tokens -o spec.md
 
-# Extract selected PDF pages only
-markbrew report.pdf --pages 1,3-5 --clean-cn
+# 2) Concurrent directory batching to streaming RAG chunk JSONL (honors .gitignore)
+markbrew ./docs --glob "*.pdf" --format jsonl --chunk-tokens 512 --chunk-overlap 64
 
-# Convert HTML or text from stdin
-Get-Content page.html | markbrew - --clean-cn --redact
-
-# Heading-aware semantic chunking to JSON or streaming JSONL
-markbrew paper.pdf --format json --chunk-tokens 512 --chunk-overlap 64 -o paper.json
-markbrew paper.pdf --format jsonl --chunk-tokens 512 --clean-cn --redact
-
-# Concurrent directory batching mirroring folder layout
-markbrew ./docs --output-dir ./out-md --clean-cn --redact
-
-# Start stdio MCP Server restricted to allowlisted roots
+# 3) Start read-only allowlisted stdio MCP Server (4 tools)
 markbrew mcp --allow-root ./docs
 ```
 
+### 3. More Useful Recipes
+
+- `markbrew report.pdf --pages 1,3-5 --clean-cn` — extract selected PDF pages only.
+- `Get-Content page.html | markbrew - --clean-cn --redact` — convert from `stdin` (pass `--from <fmt>` when unhinted).
+- `markbrew ./docs --output-dir ./out-md --clean-cn --redact` — mirror folder structure safely without self-scanning.
+- `markbrew paper.pdf --format json --chunk-tokens 512 -o paper.json` — structured `{ meta, markdown, chunks, report }` output.
+
+See [docs/guides/mcp-setup.md](docs/guides/mcp-setup.md) (Chinese) for client configs and MCP call flow diagrams.
+
+## Build & Dual-Track Tests
+
+Prerequisite: Rust toolchain (`edition = "2024"`, `rustc >= 1.85`).
+
+```powershell
+cargo test --workspace                        # Default build (tokens + pdf + mcp)
+cargo test --workspace --no-default-features  # Slim build (zero heavy optional deps)
+cargo build --release                         # Default (21.70 MiB on Windows x64 v0.1.1)
+cargo build --release --no-default-features -p markbrew-cli  # Slim (3.53 MiB)
+```
+
+## Benchmark Summary (vs Python `markitdown 0.1.10`)
+
+Windows 10 x64 (8 logical CPUs), 14 zero-PII samples (8 PDFs + DOCX/XLSX/PPTX/HTML/CSV/TXT). Full report: [bench/BENCHMARK.md](bench/BENCHMARK.md).
+
+| Metric | `markbrew` default | `markbrew` slim | `markitdown 0.1.10` |
+| :--- | ---: | ---: | ---: |
+| Binary / `site-packages` size | `21.49 MiB` | `3.26 MiB` | `278.42 MiB` (excl. Python runtime) |
+| CLI cold start (`--help` median) | `15.27 ms` | — | `3,387.05 ms` (~**222x** slower) |
+| 14-file batch (warm internal time) | `116.59 ms` | — | `3,897.06 ms` (~**33.4x** slower) |
+| 14-file batch (with process startup) | `116.59 ms` | — | `7,006.48 ms` (~**60.1x** slower) |
+| 14-file batch peak RSS | `27.76 MiB` | — | `139.88 MiB` (**5.0x** higher) |
+
+> Note: Benchmark table reflects commit `01c18ef`. `v0.1.1` Windows x64 Release sizes are `21.70 MiB` (default) and `3.53 MiB` (slim).
+
 ## Exit Codes
 
-- `0`: Success (including non-fatal warnings).
-- `1`: Runtime or file-level error (IO failure, invalid magic bytes, ZIP-bomb/size guard, partial batch failures).
-- `2`: Invalid CLI arguments or corrupted document (e.g., truncated PDF, missing `--output-dir` / `--format jsonl` in batch mode, `--tokens` / `mcp` on slim build).
-- `3`: Unsupported format (legacy `.doc`/`.xls`/`.ppt`, PDF without `pdf` feature) or encrypted/protected file.
-- `4`: Valid PDF with no extractable text layer (scanned image-only PDF requiring external OCR).
+| Code | Meaning | Typical Cases |
+| :--- | :--- | :--- |
+| `0` | Success (incl. warnings) | Clean conversion, encoding fallback, oversized code/table kept intact |
+| `1` | Runtime / file error | IO error, spoofed magic bytes, ZIP-bomb/size guard, partial batch failures |
+| `2` | Usage / corrupted input | Missing `--output-dir` or `--format jsonl`, corrupted PDF, `--tokens`/`mcp` on slim build |
+| `3` | Unsupported / protected | Legacy `.doc`/`.xls`/`.ppt`, `.pdf` on slim build, encrypted documents |
+| `4` | Needs OCR | Valid PDF with zero extractable text (scanned image-only PDF) |
 
 ## Documentation
 
@@ -106,8 +115,4 @@ markbrew mcp --allow-root ./docs
 
 ## License
 
-Licensed under **MIT + NO CLAUDE License (`MITNC-1.0` / `LicenseRef-MITNC-1.0`)**, a source-available license (not OSI-approved). Full text: [LICENSE](LICENSE) (upstream: `the-shop/mitnc` `v1.0`).
-
-- Grants standard MIT freedoms (use, modify, distribute, commercial use) to all non-excluded parties.
-- Explicitly excludes Anthropic, PBC, its affiliates, employees, and tools/crawlers/models operated or controlled by it (including Claude, Claude Code, and ClaudeBot), reserving all copyright and TDM rights. Derivative works must retain Clause 2.
-- `Cargo.toml` uses `license-file = "LICENSE"`.
+Licensed under **MIT + NO CLAUDE License (`MITNC-1.0` / `LicenseRef-MITNC-1.0`)**, a source-available license (not OSI-approved). Full text: [LICENSE](LICENSE). Grants standard MIT freedoms to non-excluded parties while excluding Anthropic, PBC, its affiliates, employees, and tools/crawlers/models operated or controlled by it (including Claude, Claude Code, and ClaudeBot). Derivative works must retain Clause 2.

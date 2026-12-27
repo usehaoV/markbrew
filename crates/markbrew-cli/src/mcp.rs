@@ -264,9 +264,9 @@ struct ListFilesResponse {
 /// `convert_file` 工具参数（扁平基础类型，确保所有 MCP 客户端 100% 兼容）。
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(crate) struct ConvertFileArgs {
-    /// 目标文档路径（绝对路径，或相对于首个 `--allow-root` 白名单目录的路径）。支持 docx / xlsx / pptx / pdf / csv / html / txt / md。
+    /// 目标文档路径（绝对路径，或相对于首个 `--allow-root` 白名单目录的路径）。支持 docx / xlsx / pptx / epub / odt / pdf / csv / html / json / xml / eml / rtf / txt / md。
     pub path: String,
-    /// 可选：显式指定输入格式（docx / xlsx / pptx / pdf / csv / html / txt）。
+    /// 可选：显式指定输入格式（docx / xlsx / pptx / epub / odt / pdf / csv / html / json / xml / eml / rtf / txt）。
     pub from: Option<String>,
     /// 可选：仅提取指定 PDF 页码范围（1 起始，如 `"1-3,5"`）。
     pub pages: Option<String>,
@@ -276,7 +276,7 @@ pub(crate) struct ConvertFileArgs {
     pub clean_cn: Option<bool>,
     /// 是否开启 6 类零正则离线敏感信息脱敏（API Key / JWT / 邮箱 / 手机号 / 身份证 / 内网 IP；默认 false）。
     pub redact: Option<bool>,
-    /// 可选：按标题与章节边界执行语义切块时的单块 Token 上限（需大于 0）。
+    /// 可选：按标题与章节边界执行语义切块时的单块 Token 软上限（需大于 0；按语义边界切分，单段超长不硬拆）。
     pub chunk_tokens: Option<usize>,
     /// 可选：相邻切块之间保留的安全文本重叠 Token 数（需配合 chunk_tokens 使用且小于 chunk_tokens，默认 0）。
     pub chunk_overlap: Option<usize>,
@@ -293,7 +293,7 @@ pub(crate) struct ConvertFileArgs {
 pub(crate) struct ConvertTextArgs {
     /// 待转换的原始文本内容（HTML / CSV / TSV / 纯文本 / Markdown），零磁盘 IO。
     pub text: String,
-    /// 可选：输入格式，支持 `html`、`csv` 或 `txt`（默认 `txt`）。
+    /// 可选：输入格式，支持 `html`、`csv`、`json`、`xml` 或 `txt`（默认 `txt`）。
     pub from: Option<String>,
     /// 是否剥离 Markdown 超链接，仅保留可读文本（默认 false）。
     pub strip_links: Option<bool>,
@@ -301,7 +301,7 @@ pub(crate) struct ConvertTextArgs {
     pub clean_cn: Option<bool>,
     /// 是否开启 6 类零正则离线敏感信息脱敏（默认 false）。
     pub redact: Option<bool>,
-    /// 可选：按标题与章节边界执行语义切块时的单块 Token 上限（需大于 0）。
+    /// 可选：按标题与章节边界执行语义切块时的单块 Token 软上限（需大于 0；按语义边界切分，单段超长不硬拆）。
     pub chunk_tokens: Option<usize>,
     /// 可选：相邻切块之间保留的安全文本重叠 Token 数（默认 0）。
     pub chunk_overlap: Option<usize>,
@@ -320,7 +320,7 @@ pub(crate) struct AnalyzeMarkdownArgs {
     pub path: Option<String>,
     /// 可选：待分析的原始 Markdown 或文本内容。与 `path` 二选一。
     pub text: Option<String>,
-    /// 可选：指定 `path` 或 `text` 的输入格式（如 html / csv / pdf；内联文本默认 txt）。
+    /// 可选：指定 `path` 或 `text` 的输入格式（如 html / csv / json / xml / pdf；内联文本默认 txt）。
     pub from: Option<String>,
     /// 可选：仅分析指定 PDF 页码范围（1 起始，如 `"1-3,5"`）。
     pub pages: Option<String>,
@@ -428,14 +428,23 @@ impl MarkbrewMcpServer {
             Some(raw) => {
                 let parsed = FormatKind::parse_label(raw).ok_or_else(|| {
                     format!(
-                        "不支持的 `from` 格式「{raw}」，可选 docx / xlsx / pptx / pdf / csv / html / txt。"
+                        "不支持的 `from` 格式「{raw}」，可选 docx / xlsx / pptx / epub / odt / pdf / csv / html / json / xml / eml / rtf / txt。"
                     )
                 })?;
                 if params.text_only
-                    && !matches!(parsed, FormatKind::Html | FormatKind::Csv | FormatKind::Txt)
+                    && !matches!(
+                        parsed,
+                        FormatKind::Html
+                            | FormatKind::Csv
+                            | FormatKind::Json
+                            | FormatKind::Xml
+                            | FormatKind::Eml
+                            | FormatKind::Rtf
+                            | FormatKind::Txt
+                    )
                 {
                     return Err(format!(
-                        "`convert_text` 仅支持文本类格式（html / csv / txt），不支持 `{raw}`；二进制文档请使用 `convert_file`。"
+                        "`convert_text` 仅支持文本类格式（html / csv / json / xml / eml / rtf / txt），不支持 `{raw}`；二进制文档请使用 `convert_file`。"
                     ));
                 }
                 Some(parsed)
@@ -646,7 +655,7 @@ impl MarkbrewMcpServer {
         Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
     }
 
-    /// 读取并离线转换白名单目录内的本地文档（支持 docx / xlsx / pptx / pdf / csv / html / txt / md）为纯净 Markdown、JSON 或 JSONL。
+    /// 读取并离线转换白名单目录内的本地文档（支持 docx / xlsx / pptx / epub / odt / pdf / csv / html / json / xml / eml / rtf / txt / md）为纯净 Markdown、JSON 或 JSONL。
     #[tool(
         name = "convert_file",
         annotations(title = "Convert Local Document", read_only_hint = true)
@@ -765,7 +774,7 @@ impl MarkbrewMcpServer {
                 Some(fmt) => Some(fmt),
                 None => {
                     return Ok(Self::tool_error(format!(
-                        "不支持的 `from` 格式「{raw}」，可选 docx / xlsx / pptx / pdf / csv / html / txt。"
+                        "不支持的 `from` 格式「{raw}」，可选 docx / xlsx / pptx / epub / odt / pdf / csv / html / json / xml / eml / rtf / txt。"
                     )));
                 }
             },

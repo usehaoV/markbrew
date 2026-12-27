@@ -1,0 +1,28 @@
+From: =?UTF-8?B?bWFya2JyZXctZml4dHVyZQ==?= <sender@example.com>
+To: team@example.com
+Subject: =?UTF-8?Q?Markbrew_=E9=82=AE=E4=BB=B6=E6=A0=B7=E6=9C=AC?=
+Date: Sun, 27 Dec 2026 10:00:00 +0800
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="markbrew-mix"
+
+--markbrew-mix
+Content-Type: multipart/alternative; boundary="markbrew-alt"
+
+--markbrew-alt
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: quoted-printable
+
+=E8=BF=99=E6=98=AF=E4=B8=80=E5=B0=81=E5=90=88=E6=88=90=E6=B5=8B=E8=AF=95=
+=E9=82=AE=E4=BB=B6=EF=BC=8C=E8=81=94=E7=B3=BB contact@example.com=E3=80=82
+--markbrew-alt
+Content-Type: text/html; charset=utf-8
+
+<p>HTML alternative should not override plain text.</p>
+--markbrew-alt--
+--markbrew-mix
+Content-Type: application/pdf; name="summary.pdf"
+Content-Disposition: attachment; filename="summary.pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjcK
+--markbrew-mix--

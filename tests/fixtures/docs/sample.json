@@ -1,0 +1,9 @@
+{
+  "project": "markbrew",
+  "summary": "离线文档转 Markdown 工具",
+  "modules": [
+    { "name": "core", "role": "parser" },
+    { "name": "cli", "role": "interface" }
+  ],
+  "tags": ["rust", "offline", "llm"]
+}

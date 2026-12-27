@@ -36,11 +36,15 @@ impl Emitter for JsonEmitter {
         chunks: Option<&[Chunk]>,
         report: &PipelineReport,
     ) -> Result<String, CoreError> {
-        let markdown = crate::emitter::markdown::MarkdownEmitter {
+        let mut markdown = crate::emitter::markdown::MarkdownEmitter {
             preserve_tables: self.preserve_tables,
             frontmatter: false,
         }
         .emit(doc, None, report)?;
+
+        if report.truncated && markdown.chars().count() > report.char_count {
+            markdown = markdown.chars().take(report.char_count).collect();
+        }
 
         let payload = JsonDocumentPayload {
             meta: &doc.meta,
@@ -101,5 +105,29 @@ mod tests {
             serde_json::from_str(&with_chunks).expect("valid json output");
         assert_eq!(parsed_chunks["chunks"][0]["index"], 0);
         assert_eq!(parsed_chunks["chunks"][0]["heading_path"][0], "标题");
+    }
+
+    #[test]
+    fn truncates_markdown_when_report_is_truncated() {
+        let mut doc = Document::new(String::from("long.md"), FormatKind::Txt, 64);
+        doc.blocks.push(Block::Paragraph(String::from(
+            "这是一段用于验证 JSON 截断一致性的较长中文正文内容。",
+        )));
+        let report = PipelineReport {
+            truncated: true,
+            char_count: 10,
+            ..PipelineReport::default()
+        };
+
+        let out = JsonEmitter::default()
+            .emit(&doc, None, &report)
+            .expect("json emit succeeds");
+        let parsed: serde_json::Value = serde_json::from_str(&out).expect("valid json output");
+        assert_eq!(parsed["report"]["truncated"], true);
+        assert_eq!(parsed["report"]["char_count"], 10);
+        assert_eq!(
+            parsed["markdown"].as_str().map(|s| s.chars().count()),
+            Some(10)
+        );
     }
 }

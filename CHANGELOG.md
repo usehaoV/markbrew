@@ -6,6 +6,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-27
+
+### Added
+
+- Zero-heavy-dependency offline parsers for 6 new formats (expanding support from 7 to 13 formats): `.json` (tabular arrays to Markdown tables, scalar arrays to lists, nested/large objects to `json` code blocks), `.xml` (`quick-xml` well-formed check, comment/declaration stripping, depth & node-count guards), `.epub` (OPF `spine` order, `dc:title`/`dc:creator`/`dc:date` metadata, `zip_guard`, traversal & percent-encoded path escape protection), `.odt` (`meta.xml` metadata, `content.xml` headings/links/lists/tables, trailing empty-column trimming, 128-level nesting guard), `.eml` (RFC 5322 folded headers, RFC 2047 `B`/`Q` encoded words, RFC 2231 `filename*`, `multipart/alternative` plain-text preference with HTML fallback, attachment listing only, MIME depth/part/size guards), and `.rtf` (single-pass O(N) state machine, magic & 128-level depth guards, `\ansicpgN` multi-byte `\'XX` decoding, `\uN` signed/surrogate handling, `info` metadata extraction, noise-destination skipping).
+- HTML `<head>` `<meta name="author">` metadata extraction with unordered-attribute and entity decoding support.
+- Mermaid-first documentation upgrade across `README.md`, `README.en.md`, `docs/architecture.md`, `docs/guides/mcp-setup.md`, and `docs/README.md` for quick human and AI-Agent onboarding; cleaned stale MVP timeline wording from `AGENTS.md`.
+
+### Changed
+
+- Upgraded workspace `sha2` from `0.10` to `0.11` to align with `pdf_oxide`, eliminating 5 duplicate crypto-stack crates (`sha2`, `digest`, `block-buffer`, `cpufeatures`, `crypto-common`).
+- Upgraded GitHub Actions workflows (`ci.yml`, `release.yml`) to `node24`-compatible majors (`actions/checkout@v7`, `actions/upload-artifact@v7`, `actions/download-artifact@v8`, `softprops/action-gh-release@v3`), eliminating all Node.js 20 deprecation warnings.
+- Updated `mcp` tool documentation and schema descriptions to clarify that `chunk_tokens` is a soft budget (single oversized code blocks, tables, or paragraphs stay intact with a warning).
+
+### Fixed
+
+- `sniffer`: Fixed a potential panic when slicing leading multi-byte UTF-8 characters during format sniffing.
+- `json` emitter: Ensured `JsonEmitter::emit` reflects `report.truncated` and `report.char_count` consistently under `max_output_chars` truncation.
+
 ## [0.1.1] - 2026-12-27
 
 ### Fixed

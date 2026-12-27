@@ -631,6 +631,7 @@ fn cli_converts_office_and_text_fixtures() {
     assert!(html_out.status.success());
     let html_stdout = String::from_utf8_lossy(&html_out.stdout);
     assert!(html_stdout.contains("title: \"网页样本\""));
+    assert!(html_stdout.contains("author: \"markbrew-fixture\""));
     assert!(html_stdout.contains("[REDACTED:EMAIL]"));
     assert!(!html_stdout.contains("https://example.org/guide"));
 
@@ -655,4 +656,145 @@ fn cli_converts_office_and_text_fixtures() {
     );
     let gbk_stdout = String::from_utf8_lossy(&gbk_out.stdout);
     assert!(gbk_stdout.contains("GBK中文测试：离线转换工具正常运行。"));
+
+    // 7. JSON：对象展开 + 数组表格 + 列表
+    let json_out = Command::new(bin_path())
+        .args([
+            dir.join("sample.json").to_str().expect("utf8 path"),
+            "--frontmatter",
+            "--clean-cn",
+        ])
+        .output()
+        .expect("run markbrew on sample.json");
+    assert!(
+        json_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let json_stdout = String::from_utf8_lossy(&json_out.stdout);
+    assert!(json_stdout.contains("format: JSON"));
+    assert!(json_stdout.contains("## modules"));
+    assert!(json_stdout.contains("| name | role |"));
+    assert!(json_stdout.contains("| core | parser |"));
+    assert!(json_stdout.contains("- rust"));
+
+    // 8. XML：剥离注释与声明 + 脱敏 + 保真代码块
+    let xml_out = Command::new(bin_path())
+        .args([
+            dir.join("sample.xml").to_str().expect("utf8 path"),
+            "--frontmatter",
+            "--redact",
+            "--clean-cn",
+        ])
+        .output()
+        .expect("run markbrew on sample.xml");
+    assert!(
+        xml_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&xml_out.stderr)
+    );
+    let xml_stdout = String::from_utf8_lossy(&xml_out.stdout);
+    assert!(xml_stdout.contains("format: XML"));
+    assert!(xml_stdout.contains("```xml"));
+    assert!(!xml_stdout.contains("synthetic fixture comment"));
+    assert!(!xml_stdout.contains("<?xml"));
+    assert!(xml_stdout.contains("[REDACTED:EMAIL]"));
+    assert!(xml_stdout.contains("<flag enabled=\"true\" />"));
+
+    // 9. EPUB：按 OPF spine 顺序解析、元数据与章节分节
+    let epub_out = Command::new(bin_path())
+        .args([
+            dir.join("sample.epub").to_str().expect("utf8 path"),
+            "--frontmatter",
+            "--redact",
+        ])
+        .output()
+        .expect("run markbrew on sample.epub");
+    assert!(
+        epub_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&epub_out.stderr)
+    );
+    let epub_stdout = String::from_utf8_lossy(&epub_out.stdout);
+    assert!(epub_stdout.contains("format: EPUB"));
+    assert!(epub_stdout.contains("title: \"电子书样本\""));
+    assert!(epub_stdout.contains("author: \"markbrew-fixture\""));
+    assert!(epub_stdout.contains("[REDACTED:EMAIL]"));
+    let pos_ch1 = epub_stdout
+        .find("纯 Rust 离线解析电子书")
+        .expect("ch1 body");
+    let pos_ch2 = epub_stdout.find("获取帮助").expect("ch2 body");
+    assert!(pos_ch1 < pos_ch2);
+
+    // 10. ODT：元数据、标题、外链剥离、列表与表格
+    let odt_out = Command::new(bin_path())
+        .args([
+            dir.join("sample.odt").to_str().expect("utf8 path"),
+            "--frontmatter",
+            "--strip-links",
+        ])
+        .output()
+        .expect("run markbrew on sample.odt");
+    assert!(
+        odt_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&odt_out.stderr)
+    );
+    let odt_stdout = String::from_utf8_lossy(&odt_out.stdout);
+    assert!(odt_stdout.contains("format: ODT"));
+    assert!(odt_stdout.contains("title: \"开放文档样本\""));
+    assert!(odt_stdout.contains("author: \"markbrew-fixture\""));
+    assert!(odt_stdout.contains("# ODT 说明"));
+    assert!(odt_stdout.contains("手册链接"));
+    assert!(!odt_stdout.contains("https://example.org/odt"));
+    assert!(odt_stdout.contains("- 离线解析"));
+    assert!(odt_stdout.contains("| ODT | 通过 |"));
+
+    // 11. EML：邮件头解码、优先纯文本正文、脱敏与附件清单
+    let eml_out = Command::new(bin_path())
+        .args([
+            dir.join("sample.eml").to_str().expect("utf8 path"),
+            "--frontmatter",
+            "--redact",
+        ])
+        .output()
+        .expect("run markbrew on sample.eml");
+    assert!(
+        eml_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&eml_out.stderr)
+    );
+    let eml_stdout = String::from_utf8_lossy(&eml_out.stdout);
+    assert!(eml_stdout.contains("format: EML"));
+    assert!(eml_stdout.contains("title: \"Markbrew 邮件样本\""));
+    assert!(eml_stdout.contains("author: \"markbrew-fixture <sender@example.com>\""));
+    assert!(eml_stdout.contains("这是一封合成测试邮件"));
+    assert!(eml_stdout.contains("[REDACTED:EMAIL]"));
+    assert!(!eml_stdout.contains("HTML alternative should not override plain text"));
+    assert!(eml_stdout.contains("## Attachments"));
+    assert!(eml_stdout.contains("summary.pdf (application/pdf, 9 B)"));
+
+    // 12. RTF：info 元数据、GBK 十六进制与 \uN 负数解码、噪音组跳过与脱敏
+    let rtf_out = Command::new(bin_path())
+        .args([
+            dir.join("sample.rtf").to_str().expect("utf8 path"),
+            "--frontmatter",
+            "--redact",
+        ])
+        .output()
+        .expect("run markbrew on sample.rtf");
+    assert!(
+        rtf_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&rtf_out.stderr)
+    );
+    let rtf_stdout = String::from_utf8_lossy(&rtf_out.stdout);
+    assert!(rtf_stdout.contains("format: RTF"));
+    assert!(rtf_stdout.contains("title: \"RTF 样本\""));
+    assert!(rtf_stdout.contains("author: \"markbrew-fixture\""));
+    assert!(rtf_stdout.contains("Markbrew RTF"));
+    assert!(rtf_stdout.contains("中文测试"));
+    assert!(rtf_stdout.contains("[REDACTED:EMAIL]"));
+    assert!(!rtf_stdout.contains("SimSun"));
+    assert!(!rtf_stdout.contains("IgnoreGen"));
 }

@@ -79,7 +79,7 @@ pub(crate) struct Cli {
     #[arg(long, value_enum, default_value_t = OutputFormat::Md)]
     format: OutputFormat,
 
-    /// 显式指定输入格式（docx / xlsx / pptx / pdf / csv / html / txt），常用于 stdin
+    /// 显式指定输入格式（docx / xlsx / pptx / epub / odt / pdf / csv / html / json / xml / eml / rtf / txt），常用于 stdin
     #[arg(long, value_name = "FORMAT")]
     from: Option<String>,
 
@@ -203,7 +203,7 @@ fn run(cli: &Cli) -> Result<()> {
         Some(raw) => {
             let parsed = FormatKind::parse_label(raw).ok_or_else(|| {
                 CliUsageError(format!(
-                    "不支持的 --from 格式「{raw}」，可选 docx / xlsx / pptx / pdf / csv / html / txt。"
+                    "不支持的 --from 格式「{raw}」，可选 docx / xlsx / pptx / epub / odt / pdf / csv / html / json / xml / eml / rtf / txt。"
                 ))
             })?;
             Some(parsed)

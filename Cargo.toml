@@ -6,7 +6,7 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 authors = ["markbrew contributors"]
 license-file = "LICENSE"
@@ -28,7 +28,7 @@ rmcp = { version = "3.17", default-features = false, features = ["server", "macr
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
+sha2 = "0.11"
 thiserror = "2"
 tiktoken-rs = "0.12"
 tokio = { version = "1", features = ["rt", "macros", "io-std"] }
