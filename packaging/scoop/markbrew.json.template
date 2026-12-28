@@ -3,7 +3,7 @@
   "description": "Pure-Rust offline document-to-Markdown CLI and MCP server",
   "homepage": "https://github.com/usehaoV/markbrew",
   "license": {
-    "identifier": "MITNC-1.0",
+    "identifier": "MITNC-1.1",
     "url": "https://github.com/usehaoV/markbrew/blob/v__VERSION__/LICENSE"
   },
   "architecture": {

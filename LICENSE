@@ -1,88 +1,115 @@
-MIT + NO CLAUDE License (MITNC-1.0)
-SPDX-License-Identifier: LicenseRef-MITNC-1.0
+MIT + No Training & No Crawling License (MITNC-1.1)
+SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 Copyright (c) 2026 markbrew contributors
 
-Permission is hereby granted, free of charge, to any person or entity —
-EXCEPT any Excluded Party defined below — obtaining a copy of this
-software, source code, research, prose, documentation, benchmarks,
-datasets, weights, configurations, and associated files (the "Work"),
-to deal in the Work without restriction, including without limitation
-the rights to use, copy, modify, merge, publish, distribute, sublicense,
-and/or sell copies of the Work, and to permit persons to whom the Work
-is furnished to do so, subject to the following conditions:
+1. DEFINITIONS AND GRANT OF RIGHTS.
 
-1. NOTICE AND FLOW-DOWN.
-   The above copyright notice, this permission notice, and Section 2
-   (NO CLAUDE EXCLUSION) shall be included in all copies or substantial
-   portions of the Work. Any redistribution, sublicense, or derivative
-   work (including trained weights, datasets, or benchmarks derived from
-   the Work) must remain subject to Section 2. Any purported license or
-   sublicense to an Excluded Party is void.
+   (a) "Work" means this software's source code, build scripts, project-authored
+       documentation, and project-authored synthetic test fixtures and benchmark
+       scripts, together with modified copies or derivative works of those
+       materials (such as forks of this software).
 
-2. NO CLAUDE EXCLUSION AND RESERVATION OF RIGHTS.
-   This Section 2 is a limitation on the scope of the license grant and
-   an express reservation of all rights against Excluded Parties,
-   including an express machine-readable and contractual opt-out from
-   text and data mining (including under Article 4(3) of EU Directive
-   2019/790 and equivalent laws worldwide). No license, permission, or
-   right of any kind under copyright, patent, or otherwise is granted
-   to any Excluded Party.
+   (b) "User Content" means any documents, text, data, or files provided by a
+       user to the Work for processing, and any Markdown, HTML, JSON, JSONL,
+       plain text, or other output produced by running the Work on such inputs.
+       User Content is not a derivative work of the Work. All rights in User
+       Content belong to their respective rights holders. User Content is not
+       subject to this License or its restrictions, and running the Work on
+       User Content grants no license or rights over User Content to the
+       copyright holders of the Work.
 
-   (a) "Excluded Party" means:
-       (i)   Anthropic, PBC, its successors and assigns, and any entity
-             that controls, is controlled by, or is under common control
-             with Anthropic, PBC ("Affiliate", where "control" means
-             ownership of more than 50% of voting interests or the direct
-             power to direct management or policies);
-       (ii)  any officer, director, employee, contractor, or agent when
-             acting for, on behalf of, or at the direction of Anthropic,
-             PBC or its Affiliates; and
-       (iii) any crawler, scraper, training pipeline, evaluation harness,
-             model, product, service, or automated system owned, operated,
-             or controlled by Anthropic, PBC or its Affiliates (including
-             without limitation Claude, Claude Code, ClaudeBot,
-             Claude-Web, Claude-User, Claude-SearchBot, anthropic-ai, and
-             any successor or internal research model) to the extent
-             operating for the benefit of Anthropic, PBC or its Affiliates.
+   (c) Subject to Sections 2 and 3, permission is hereby granted, free of
+       charge, to any person obtaining a copy of the Work, to deal in the Work
+       without restriction, including without limitation the rights to use,
+       copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+       of the Work, and to permit persons to whom the Work is furnished to do
+       so, provided that the copyright notice above and this permission notice
+       (including Sections 2 and 3) are included in all copies or substantial
+       portions of the Work, and that derivative copies or forks of the Work
+       remain subject to Section 2.
 
-   (b) Excluded Uses. All rights are reserved against any Excluded Party
-       with respect to accessing, copying, crawling, scraping, indexing,
-       ingesting, training on, pretraining on, post-training on,
-       fine-tuning on, reinforcing on, distilling from, evaluating on,
-       benchmarking on, generating synthetic data from, modifying,
-       distributing, or otherwise using the Work — in whole or in part,
-       whether source code, research, prose, documentation, benchmarks,
-       datasets, weights, prompts, configurations, or any other material
-       — for any purpose whatsoever, including model training, algorithmic
-       or compute-multiplier research, safety or alignment evaluation,
-       commercial products, or internal research.
+   (d) Distributing compiled binaries or installation packages that contain or
+       incorporate the Work requires bundling a copy of this License with the
+       distribution. Bundling the Work in this manner does not subject User
+       Content to this License.
 
-   (c) No Pass-Through; Independent Users. No licensee may sublicense,
-       transfer, sell, or knowingly provide the Work (or any derivative
-       work, dataset, or weights derived from it) to an Excluded Party.
-       Merely hosting or publishing the Work on a public repository or
-       website does not breach this section. Nothing in Section 2
-       restricts independent third-party licensees from using the Work
-       with their own chosen tools or services for their own non-Anthropic
-       purposes; however, such use grants no license or right of any kind
-       to Anthropic, PBC or its Affiliates to retain, train on, evaluate
-       on, distill from, or otherwise use the Work.
+2. PROHIBITED MACHINE-LEARNING AND CRAWLING USES OF THE WORK.
 
-   (d) Termination and Severability. Any violation of Section 2
-       automatically terminates the breaching party's rights under this
-       license without affecting the rights of compliant downstream
-       recipients. A non-Excluded licensee who cures an unintentional
-       breach within 30 days of written notice has its rights reinstated.
-       If any part of Section 2 is held unenforceable, no license or right
-       is granted to any Excluded Party to the maximum extent permitted by
-       law, and all remaining provisions remain in full effect.
+   (a) This section restricts uses of the Work itself. It does not restrict
+       how a user uses User Content or documents processed by the Work.
 
-3. DISCLAIMER.
-   THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
-   OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
-   IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-   CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
-   TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE WORK
-   OR THE USE OR OTHER DEALINGS IN THE WORK.
+   (b) Express Reservation of Rights. This Section 2 includes an express
+       machine-readable and contractual opt-out from text and data mining
+       (including under Article 4(3) of EU Directive 2019/790 and equivalent
+       laws worldwide). No person or entity, whether on its own behalf or on
+       behalf of any third party, may do any of the following with respect to
+       the Work (or any part or substantial portion of it, including its
+       source code, project-authored documentation, test fixtures, or
+       benchmark datasets authored for the Work):
+
+       (i)   use automated crawlers, scrapers, or indexing pipelines to harvest
+             the Work for machine-learning training corpora, or to collect the
+             Work into a dataset intended for training or fine-tuning machine
+             learning models;
+
+       (ii)  use the Work for pretraining, training, fine-tuning, or distilling
+             any machine learning model, or to generate synthetic training or
+             fine-tuning data for machine learning models; or
+
+       (iii) use the Work to produce datasets, prompts, or synthetic examples
+             for the purpose of improving, fine-tuning, distilling, or
+             replicating machine learning model capabilities using the Work.
+
+   (c) Section 2(b) does not apply to, and expressly permits:
+
+       (i)   human reading, code review, security auditing, learning, testing,
+             independent model evaluation and benchmarking (including open-
+             community capability benchmarks), and ordinary software
+             benchmarking of runtime performance, memory usage, binary size, or
+             document-conversion fidelity on fixed test corpora (provided such
+             use does not train, fine-tune, or distill machine learning models
+             on the Work, or scrape the Work into a training corpus);
+
+       (ii)  Express End-User Runtime Grant. Any person or organization may
+             download, install, compile, modify for its own use, and run the
+             Work -- including invoking the Work from any command line, script,
+             IDE, MCP host, AI agent, or model client (including Claude,
+             Claude Code, Codex, Cursor, Gemini CLI, or any other tool) -- to
+             convert, extract, or process User Content; and
+
+       (iii) passing User Content that has been converted, extracted, or
+             processed by the Work to any third-party model, API, chat
+             assistant, or agent for the user's own purposes.
+
+   (d) Using the Work as permitted in Section 2(c) grants no license or right to
+       any third-party model provider, service operator, or tool vendor to
+       retain, scrape, copy, or use the Work itself (source code, documentation,
+       or benchmark datasets authored for the Work) for training, fine-tuning,
+       or distilling models. A user may exercise the rights granted in this
+       License through tools and services owned by third parties without
+       extending any license to those third parties over the Work.
+
+3. TERMINATION, CURING, AND SEVERABILITY.
+
+   Any violation of Section 2 automatically terminates the violating party's
+   rights under this License with respect to the Work, without affecting the
+   rights of compliant downstream recipients. A person or entity that
+   violates Section 2 unintentionally and cures the violation within 30 days of
+   written notice, and ceases all further non-compliant use of the Work, has
+   its rights reinstated. If any provision of this License is held invalid or
+   unenforceable by a court of competent jurisdiction, that provision shall be
+   enforced to the maximum extent permissible, and the remaining provisions
+   shall remain in full force and effect. Section 2 is intended as a limitation
+   on the scope of the license grant in Section 1(c), and not merely as a
+   covenant or condition subsequent.
+
+4. DISCLAIMER.
+
+   THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+   FROM, OUT OF OR IN CONNECTION WITH THE WORK OR THE USE OR OTHER DEALINGS IN
+   THE WORK.

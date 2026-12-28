@@ -4,7 +4,7 @@ class Markbrew < Formula
   desc "Pure-Rust offline document-to-Markdown CLI and MCP server"
   homepage "https://github.com/usehaoV/markbrew"
   version "__VERSION__"
-  # MITNC-1.0 is a custom source-available license (non-OSI).
+  # MITNC-1.1 is a custom source-available license (non-OSI).
   license :cannot_represent
 
   on_macos do

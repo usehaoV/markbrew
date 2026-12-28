@@ -55,7 +55,7 @@ jobs:
           key: release-${{ matrix.target }}
 
       - name: Build default binary
-        run: cargo build --release -p markbrew-cli --target ${{ matrix.target }}
+        run: cargo build --release -p markbrew --target ${{ matrix.target }}
 
       - name: Package default binary (Unix)
         if: runner.os != 'Windows'
@@ -66,6 +66,11 @@ jobs:
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" stage-default/
           cp LICENSE README.md README.en.md stage-default/
           tar -czf "dist/markbrew-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz" -C stage-default .
+          python3 scripts/build_mcpb.py \
+            --binary "target/${{ matrix.target }}/release/${{ matrix.bin }}" \
+            --version "${GITHUB_REF_NAME}" \
+            --target "${{ matrix.target }}" \
+            --out-dir dist
 
       - name: Package default binary (Windows)
         if: runner.os == 'Windows'
@@ -75,9 +80,14 @@ jobs:
           Copy-Item "target\${{ matrix.target }}\release\${{ matrix.bin }}" stage-default\
           Copy-Item LICENSE, README.md, README.en.md stage-default\
           Compress-Archive -Path stage-default\* -DestinationPath "dist\markbrew-$env:GITHUB_REF_NAME-${{ matrix.target }}.zip"
+          python scripts/build_mcpb.py `
+            --binary "target\${{ matrix.target }}\release\${{ matrix.bin }}" `
+            --version "$env:GITHUB_REF_NAME" `
+            --target "${{ matrix.target }}" `
+            --out-dir dist
 
       - name: Build slim binary
-        run: cargo build --release -p markbrew-cli --no-default-features --target ${{ matrix.target }}
+        run: cargo build --release -p markbrew --no-default-features --target ${{ matrix.target }}
 
       - name: Package slim binary (Unix)
         if: runner.os != 'Windows'
@@ -116,6 +126,13 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Generate MCP Registry server.json
+        run: |
+          python3 scripts/gen_server_json.py \
+            --version "${GITHUB_REF_NAME}" \
+            --dist-dir dist \
+            --out dist/server.json
+
       - name: Generate SHA256SUMS.txt
         working-directory: dist
         run: sha256sum markbrew-* > SHA256SUMS.txt
@@ -152,3 +169,49 @@ jobs:
           body_path: ${{ steps.changelog.outputs.body_path }}
           generate_release_notes: true
           files: dist/*
+
+  publish-crates:
+    name: Publish to crates.io
+    needs: publish
+    if: ${{ vars.PUBLISH_CRATES == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Publish markbrew-core then markbrew
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          cargo publish -p markbrew-core
+          sleep 45
+          cargo publish -p markbrew
+
+  publish-mcp-registry:
+    name: Publish to MCP Registry
+    needs: publish
+    if: ${{ vars.PUBLISH_MCP_REGISTRY == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Validate and publish server.json
+        run: |
+          set -euo pipefail
+          if [ -z "${MCP_PUBLISHER_BIN:-}" ] || [ ! -x "${MCP_PUBLISHER_BIN:-}" ]; then
+            echo "MCP_PUBLISHER_BIN is not configured; install a pinned, checksum-verified mcp-publisher before enabling PUBLISH_MCP_REGISTRY." >&2
+            exit 1
+          fi
+          python3 scripts/gen_server_json.py \
+            --version "${GITHUB_REF_NAME}" \
+            --dist-dir dist \
+            --out server.json
+          "$MCP_PUBLISHER_BIN" validate server.json
+          "$MCP_PUBLISHER_BIN" login github-oidc
+          "$MCP_PUBLISHER_BIN" publish server.json

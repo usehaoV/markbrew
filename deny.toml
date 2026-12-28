@@ -1,5 +1,5 @@
 # cargo-deny configuration for markbrew
-# Workspace crates use custom MITNC-1.0 (license-file = "LICENSE") and are marked `publish = false`.
+# Workspace crates use custom MITNC-1.1 (license-file = "LICENSE").
 
 [graph]
 all-features = true
@@ -27,6 +27,14 @@ allow = [
 
 [licenses.private]
 ignore = true
+
+[[licenses.exceptions]]
+name = "markbrew"
+allow = ["LicenseRef-MITNC-1.1"]
+
+[[licenses.exceptions]]
+name = "markbrew-core"
+allow = ["LicenseRef-MITNC-1.1"]
 
 [bans]
 multiple-versions = "warn"
