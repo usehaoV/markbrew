@@ -4,8 +4,8 @@
 
 ## 现行文档
 
-- [架构设计文档](architecture.md) -- 一页看懂 Mermaid 架构/决策/批处理流程图、2-crate 分层、13 种离线格式、语义切块、`stdio` MCP Server、依赖权衡与退出码契约
-- [MCP 接入指南](guides/mcp-setup.md) -- Agent 推荐调用时序图、`RootGuard` 白名单安全机制、4 个只读工具说明与主流客户端配置模板
+- [架构设计文档](architecture.md) -- 一页看懂 Mermaid 架构/退出码 `0--5`/批处理/Human-View 可见性隔离流程图、2-crate 分层、13 种离线格式、语义切块、`stdio` MCP Server 与依赖权衡
+- [MCP 接入指南](guides/mcp-setup.md) -- Agent 推荐调用时序图、`RootGuard` 白名单与 `--allow-hidden-keep` 防降级锁、4 个只读工具说明与主流客户端配置模板
 
 ## 实测基准与选型报告
 

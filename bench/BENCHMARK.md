@@ -72,7 +72,7 @@
 ```powershell
 python -m venv .tmp\bench-venv
 .tmp\bench-venv\Scripts\python.exe -m pip install "markitdown[pdf,docx,pptx,xlsx]"
-cargo build --release -p markbrew-cli
-cargo build --release -p markbrew-cli --no-default-features
+cargo build --release -p markbrew
+cargo build --release -p markbrew --no-default-features
 python bench\run_bench.py --markbrew target\release\markbrew.exe --markbrew-slim <slim-bin> --markitdown-python .tmp\bench-venv\Scripts\python.exe --markitdown-cli .tmp\bench-venv\Scripts\markitdown.exe --runs 3 --cold-runs 5 --out-json .tmp\bench-results\result.json
 ```

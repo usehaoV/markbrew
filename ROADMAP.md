@@ -4,7 +4,7 @@
 
 ## 当前阶段
 
-`v0.2.1` 已正式发布上线（tag `v0.2.1`，提交 `e2f238c`），支持 13 种纯离线格式；本机 `~/.local/bin/markbrew.exe` 已升级为 `0.2.1` 默认版（运行中 3 个旧 MCP 进程仍持有已改名的 `markbrew.v0.2.0.bak`，待重启客户端后切换并清理）。
+`v0.3.0` 本地收口完成（A0--A5 全部验证通过，根目录 `LICENSE` 已升级至 `MITNC-1.1`），尚未执行 `git commit` / `tag` / 外部发布；线上最新已发布版本仍为 `v0.2.1`（`e2f238c`）。
 
 ## 进行中
 
@@ -21,6 +21,7 @@
 
 ## 最近完成
 
+- 2026-12-28 23:04：完成 `v0.3.0` 本地收口（Human-View A0--A5 + `MITNC-1.1` 落盘与文档同步，未提交/未发布）-- 经主人终审按 3 处微调（§2(b) 补回欧盟 DSM 第 4(3) 条 TDM opt-out、§2(b)(iii) `on` -> `using`、§3 补回合规下游接收方保护句）后以 `MITNC-1.1` 替换根 `LICENSE`；同步 `README.md` / `README.en.md`（含退出码 `5`）、`CONTRIBUTING.md`、`docs/architecture.md`、`packaging/*`、`deny.toml`、`CHANGELOG.md` `[0.3.0]` 与 `ROADMAP.md`；此前已完成 A0（DOCX/PPTX 状态机与命名空间修复）、A1（可见性 IR / 退出码 `5` / CLI+MCP+`inspect` 骨架）、A2（XLSX/HTML/EPUB 隔离）、A3（DOCX/PPTX 隔离与 MCP e2e 测试）、A4（PDF P2 `audit_only`）及 A5（`0.3.0` 升版、CLI 包改名 `markbrew`、`rust-version = "1.92"`、`build_mcpb.py` / `gen_server_json.py` 与默认关闭自动发布的 `release.yml`）
 - 2026-12-27 21:19：增强 `install.ps1` 支持 Windows 原地热替换与 `.bak` 静默清理 -- 新增 `Remove-StaleBackups`（下次安装时静默删除已解锁 `markbrew*.bak`，锁定文件跳过不报错）与 `Install-BinaryWithHotSwap`（同目录暂存 `.new.<guid>`，遇进程占用自动将旧 exe 改名为 `markbrew.old.<时间戳>.bak` 并换入新版，换入失败自动回滚）；同步更新 `README.md`、`README.en.md`、`CHANGELOG.md` `[Unreleased]` 与 `ROADMAP.md`
 - 2026-12-27 21:15：`v0.2.1` 正式发布上线 -- 推送 `main` 与 tag `v0.2.1`（`e2f238c`），`CI`（`52111587884`，5/5，2m 27s，含 `clap_complete` 的 `cargo-deny` 审计）与 `Release`（`52111623259`，7/7，约 17m）全绿；GitHub Releases 上线 13 项资产（6 平台默认/瘦身 12 个归档 + `SHA256SUMS.txt`）并自动提取 `CHANGELOG.md` `[0.2.1]` 说明；本机通过将占用中的 `v0.2.0` 重命名为 `markbrew.v0.2.0.bak` 后运行 `install.ps1` 完成 `v0.2.1` 默认版安装（待重启客户端切换 MCP 进程并清理 `.bak`）；同步更新 `README.md` 与 `README.en.md` 体积数字为 `v0.2.1` 实测值（`22.02 MiB` / `3.95 MiB`）
 - 2026-12-27 20:53：完成 `v0.2.1` 本地发版准备（`--dry-run`、补全启用提示与升版）-- 新增目录批处理 `--dry-run`（不创建输出目录、不写盘，单文件使用返回退出码 `2`）；为 `completions --help` 与双语 README 补齐 PowerShell / Zsh / Bash / Fish 一行启用示例；`Cargo.toml` / `Cargo.lock` 升至 `0.2.1`，补齐英文 `CHANGELOG.md` `[0.2.1]` 条目并同步 `README.md`、`README.en.md`、`docs/architecture.md` 与 `ROADMAP.md`
@@ -44,6 +45,7 @@
 
 ## 最近验证
 
+- 2026-12-28 23:01：`v0.3.0`（A5）双轨验收、Release 体积对比与 `.mcpb`/`server.json` 本地演练通过 -- 双轨 `cargo test --workspace` 全绿（默认 84+24，slim 72+17），双轨 `cargo clippy --workspace --all-targets -- -D warnings` 零告警，`cargo fmt --check` / `git diff --check` 退出码 `0`；`cargo package -p markbrew-core --allow-dirty` 通过（43 文件，`136.3 KiB` compressed）；Windows x64 Release 默认版 `23,477,248 bytes`（`22.39 MiB`，较 `v0.2.1` `+0.37 MiB`）、slim 版 `4,494,336 bytes`（`4.29 MiB`，较 `v0.2.1` `+0.34 MiB`）；`build_mcpb.py` + `gen_server_json.py` 演练通过（SHA-256 `7d36569d6303c2cdab9425b6932157a530f70702f110b12e0dd2b7b3e8afbbb9` 一致，临时目录已清理）；限制：本机无 `cargo-deny`（待 CI 验证）、`bench/local-samples/` 为空
 - 2026-12-27 21:19：`install.ps1` Windows 热替换隔离实测 7/7 通过 -- 临时目录 `.tmp/hot-swap-test/` 启动两个真实 `markbrew.exe mcp` 进程制造文件锁，验证语法解析、已解锁 `.bak` 删除、锁定 `.bak` 静默跳过、运行中 `.exe` 自动改名热替换并可执行 `0.2.1`、无暂存文件残留、进程退出后清空全部 `.bak`、普通覆盖与全新安装均通过；`git diff --check` 通过；限制：仅实测 PowerShell 5.1 本地函数提取调用，尚未走线上 `irm ... | iex` 实跑（待推送 `main` 后按需验证）
 - 2026-12-27 21:15：`v0.2.1` 线上 Release Windows 双版校验、冒烟与 `install.ps1` 升级通过 -- 默认版 `markbrew-v0.2.1-x86_64-pc-windows-msvc.zip`（`10,503,131 bytes`，`sha256:389e8351f568eab9e4678e9841e53497ff8ea72edee44e6f6acbde1ecc63a4d9`，解压 `23,093,760 bytes` / `22.02 MiB`）与瘦身版 `markbrew-slim-v0.2.1-x86_64-pc-windows-msvc.zip`（`1,963,951 bytes`，`sha256:c98e44a3100e413e11287856e4d9fdf21c66c1b603459bb27a9ccd8e89892402`，解压 `4,144,128 bytes` / `3.95 MiB`）校验匹配；默认版 `--version` / `inspect` PDF / `--dry-run`（未创建输出目录）/ `--preset rag --chunk-tokens 256`（`overlap=0`）均通过，瘦身版 `--version` / `inspect --format json`（`feature_enabled: false`）/ `completions powershell` 均通过；`install.ps1` 解析 `latest -> v0.2.1` 并通过 SHA-256 校验装入 `~/.local/bin/markbrew.exe`（`0.2.1`）；限制：本机 3 个运行中 MCP 进程仍持有 `markbrew.v0.2.0.bak`，待重启客户端后切换并清理
 - 2026-12-27 20:53：`v0.2.1` 双轨全量验收与双版 Release 实测通过 -- `cargo fmt --check`、`git diff --check` 与文档占位符检查全过；默认轨与瘦身轨 Clippy 零警告；默认轨测试 79/79（`markbrew-core` 60 + `cli unit` 4 + `cli` 13 + `mcp` 2）全过，瘦身轨测试 65/65（`markbrew-core` 50 + `cli unit` 1 + `cli` 13 + `mcp` 1）全过；Windows x64 Release 默认版 `23,088,640 bytes`（`22.02 MiB`，较 `v0.2.0` `+0.19 MiB`），冒烟 `--version` / `inspect` PDF / `--dry-run` 均通过；瘦身版 `4,142,080 bytes`（`3.95 MiB`，较 `v0.2.0` `+0.22 MiB`），冒烟 `inspect` PDF JSON（返回 `0` 且 `feature_enabled: false`）与 DOCX 均通过；限制：本机未安装 `cargo-deny`，`clap_complete` 许可审计待推送 CI 实跑核验，尚未推送与打 tag

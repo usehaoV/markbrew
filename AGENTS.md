@@ -6,7 +6,7 @@
 
 - 多格式纯离线解析（13 种）：`.docx` / `.xlsx` / `.pptx` / `.epub` / `.odt` / 纯文本层 `.pdf` / `.csv`（含 `.tsv`）/ `.html` / `.json` / `.xml` / `.eml` / `.rtf` / `.txt`（含 `.md`）
 - 核心数据流：`Input -> Sniffer & Guards -> FormatParser -> Document IR -> TransformPass -> Chunker -> Emitter -> Output`（完整 Mermaid 流程图见 `docs/architecture.md`）
-- 可组合 LLM 净化管道：剥离外链、中文排版净化、隐私与密钥脱敏、BPE Token 统计与按标题切块
+- 可组合 LLM 净化与可见性管道：默认隔离隐藏内容（Human-View，`--fail-on-hidden` 退出码 `5`）、剥离外链、中文排版净化、隐私与密钥脱敏、BPE Token 统计与按标题切块
 - 原生 Agent 集成：内置 `stdio` 模式 MCP Server（`markbrew mcp`），暴露 4 个只读工具，零配置接入编码助手
 
 ## 核心目录结构
@@ -32,7 +32,7 @@ markbrew/
 
 ## 约定与注意事项
 
-- Rust 版本与工程基线：采用 Rust `edition = "2024"`，库错误用 `thiserror`，CLI 顶层用 `anyhow`，避免为假设需求提前引入重型插件系统或动态脚本运行时。
+- Rust 版本与工程基线：采用 Rust `edition = "2024"`、`rust-version = "1.92"`，库错误用 `thiserror`，CLI 顶层用 `anyhow`，避免为假设需求提前引入重型插件系统或动态脚本运行时。
 - 零隐式联网与单二进制原则：默认全离线运行，核心转换链路不引入 Python、Node.js、ONNX 或 C/C++ 重量级运行时；高体积能力（如 `tiktoken-rs` 词表、`mcp`、`pdf`）通过 Cargo feature 可裁剪。
 - MCP `stdio` 铁律：`markbrew mcp` 运行期间，`stdout` 仅允许输出 MCP JSON-RPC 协议帧，所有日志与诊断信息必须写入 `stderr`。
 - 常见雷区：ZIP 类 Office 文件解析前必须先做魔数与解压上限预检；`Document IR` 与渲染输出分离，禁止在各个 Parser 里直接拼接最终 Markdown 后再回头做正则修补；文本清洗与脱敏逻辑优先单遍 O(N) 扫描，严防 ReDoS。
@@ -58,7 +58,7 @@ git diff --check
 
 ```powershell
 cargo test -p markbrew-core
-cargo test -p markbrew-cli
+cargo test -p markbrew
 ```
 
 跨模块核心改动或发布前（全量校验）：

@@ -1,14 +1,14 @@
 # markbrew 架构设计文档
 
-> 状态：现行版（`v0.2.1`）。
+> 状态：现行版（`v0.3.0`）。
 > 面向人类开发者与 AI Agent：**先看第 1 节流程图与分层表，30 秒摸清全局**；细节见后续章节。
 
 ## 1. 一页看懂（Agent 速读）
 
 ```mermaid
 flowchart TD
-    subgraph Entry["入口层 (markbrew-cli)"]
-        CLI["CLI 单文件 / stdin"]
+    subgraph Entry["入口层 (包 markbrew)"]
+        CLI["CLI 单文件 / stdin / inspect"]
         Batch["目录并发批处理 (ignore + rayon)"]
         MCP["stdio MCP Server (rmcp, RootGuard)"]
     end
@@ -16,8 +16,9 @@ flowchart TD
     subgraph Core["核心层 (markbrew-core，零 CLI / 线程池耦合)"]
         Sniff["sniffer.rs (魔数优先 + 后缀兜底)"]
         Guard["zip_guard.rs / Limits (防炸弹与体积上限)"]
-        Parse["13 种 FormatParser"]
-        IR["Document IR (DocMeta + blocks)"]
+        Parse["13 种 FormatParser (parse_with_context)"]
+        Hid["hidden.rs (HiddenSummary 对账 / fail-on-hidden)"]
+        IR["Document IR (DocMeta + blocks + pending_hidden)"]
         Pass["TransformPass (strip-links / clean-cn / redact)"]
         Chunk["chunker.rs (标题面包屑 + 保护代码/表格)"]
         Emit["Emitter (Markdown / JSON / JSONL)"]
@@ -27,14 +28,16 @@ flowchart TD
     CLI --> Sniff
     Batch --> Sniff
     MCP --> Sniff
-    Sniff --> Guard --> Parse --> IR --> Pass --> Chunk --> Emit --> Tok
+    Sniff --> Guard --> Parse --> IR
+    IR --> Hid
+    Hid --> Pass --> Chunk --> Emit --> Tok
 ```
 
 | 层级 | Crate / 入口 | 职责 | 边界 |
 | :--- | :--- | :--- | :--- |
-| 核心库 | `crates/markbrew-core` | 格式嗅探、13 种解析器、IR、O(N) 净化脱敏、语义切块、渲染、Token 计量 | 零目录遍历、零线程池、零 CLI 参数 |
-| 可执行层 | `crates/markbrew-cli` | `clap` 参数、退出码映射、`ignore + rayon` 批处理、可选 `stdio` MCP | `stdout` 仅输出纯净结果或 JSON-RPC 帧 |
-| 可选特性 | `tokens` / `pdf` / `mcp` | 默认全开；`--no-default-features` 编译出 `3.53 MiB` 瘦身版 | 瘦身版遇 `.pdf` 返回退出码 `3`，`--tokens`/`mcp` 返回 `2` |
+| 核心库 | `crates/markbrew-core` | 格式嗅探、13 种解析器、IR、隐藏内容隔离与审计、O(N) 净化脱敏、语义切块、渲染、Token 计量 | 零目录遍历、零线程池、零 CLI 参数 |
+| 可执行层 | `crates/markbrew-cli`（包 `markbrew`） | `clap` 参数、退出码映射、`inspect`、`ignore + rayon` 批处理、可选 `stdio` MCP | `stdout` 仅输出纯净结果或 JSON-RPC 帧 |
+| 可选特性 | `tokens` / `pdf` / `mcp` | 默认全开（`v0.3.0` Windows x64 为 `22.39 MiB`）；`--no-default-features` 编译出 `4.29 MiB` 瘦身版 | 瘦身版遇 `.pdf` 返回退出码 `3`，`--tokens`/`mcp` 返回 `2` |
 
 ## 2. 定位与长期边界
 
@@ -59,9 +62,13 @@ flowchart TD
     Magic -- 通过 --> Parse["调用对应 FormatParser"]
     Parse -- "损坏截断 / 参数无效" --> E2["退出码 2 (Usage / Parse)"]
     Parse -- "PDF 有效页但 0 可提取字符" --> E4["退出码 4 (Needs OCR)"]
-    Parse -- 成功 --> Pipe["净化 / 切块 / 渲染 / Token 统计"]
-    Pipe --> E0["退出码 0 (stdout 结果, stderr 告警)"]
+    Parse -- 成功 --> Hidden{"启用 --fail-on-hidden 且命中拦截?"}
+    Hidden -- 是 --> E5["退出码 5 (Hidden Content Blocked)"]
+    Hidden -- 否 --> Pipe["净化 / 切块 / 渲染 / Token 统计"]
+    Pipe --> E0["退出码 0 (stdout 结果, stderr 告警与隐藏摘要)"]
 ```
+
+> 注：目录批处理在非 `--fail-fast` 模式下，若全部失败文件均命中 `HiddenContentDetected`，统一返回退出码 `5`（混合失败仍返回 `1`）；`inspect --security --fail-on-hidden` 照常输出完整报告并以退出码 `5` 退出。
 
 ### 3.2 目录并发批处理流程
 
@@ -79,13 +86,31 @@ flowchart LR
 
 ### 3.3 统一 `Document IR` 与三组最小 Trait
 
-- **`Document`**：`meta: DocMeta`（`source_name`、`format`、`input_bytes`、`section_count`、`title`、`author`、`created_at`、`page_count`、`sha256`、`warnings`）+ `blocks: Vec<Block>`。
+- **`Document`**：`meta: DocMeta`（`source_name`、`format`、`input_bytes`、`section_count`、`title`、`author`、`created_at`、`page_count`、`sha256`、`warnings`）+ `blocks: Vec<Block>` + `pending_hidden: Vec<HiddenFinding>`（解析器到 `pipeline` 的内部传递通道，`serde` 跳过空数组，汇总后清空）。
 - **`Block`（8 种）**：`Heading`、`Paragraph`、`List`、`CodeBlock`、`Table`、`Quote`、`SectionBreak`、`ThematicBreak`。
 - **`Chunk`**：`index`、`heading_path`、`section_label`、`content`、`token_count`。
+- **可见性契约类型**：`HiddenPolicy`（`Keep` / 默认 `Isolate` / `Strict`）、`HiddenBasis`（`SpecRule` / `Heuristic`）、`HiddenAction`（`Kept` / `KeptSuspect` / `Isolated`）、`HiddenKind`（13 类通道）与 `HiddenSummary`（含 `omitted_isolated_*` / `omitted_suspect_*` 分项省略账目与可选 `body_filtering`）。
 
 ```rust
+pub struct ParseContext {
+    pub hidden_policy: HiddenPolicy,
+    pub capture_hidden_preview: bool,
+    pub exclude_notes: bool,
+}
+
 pub trait FormatParser {
     fn parse(&self, bytes: &[u8], name: &str, limits: &Limits) -> Result<Document, CoreError>;
+
+    fn parse_with_context(
+        &self,
+        bytes: &[u8],
+        name: &str,
+        limits: &Limits,
+        ctx: &ParseContext,
+    ) -> Result<Document, CoreError> {
+        let _ = ctx;
+        self.parse(bytes, name, limits)
+    }
 }
 
 pub trait TransformPass {
@@ -97,35 +122,65 @@ pub trait Emitter {
 }
 ```
 
+### 3.4 Human-View 可见性隔离与审计架构
+
+```mermaid
+flowchart LR
+    Ctx["ParseContext (policy=isolate)"] --> Parser["FormatParser::parse_with_context"]
+    Parser --> Body["纯净可见 Document.blocks"]
+    Parser --> Pending["Document.pending_hidden"]
+    Pending --> Sum["hidden::summarize_hidden (上限 512 条 + 对账闭合)"]
+    Sum --> Guard{"fail_on_hidden?"}
+    Guard -- 是 --> Err5["CoreError::HiddenContentDetected (仅计数/类别, Exit 5)"]
+    Guard -- 否 --> Out["PipelineReport.hidden + stderr / MCP 第二文本块"]
+```
+
+| 格式 | 规范确定不可见（`SpecRule`） | 启发式可疑（`Heuristic`） | 关键实现策略 |
+| :--- | :--- | :--- | :--- |
+| `XLSX` | `hidden` / `veryHidden` 工作表、隐藏行/列 | -- | 隐藏整表在 `isolate`/`strict` 跳过 `worksheet_range`（`char_count=0`）；隐藏行/列仅含非空单元格时记 finding 且不消耗表格配额 |
+| `HTML` / `EPUB` | `hidden`（含 `hidden="false"`）、inline `display:none` / `visibility:hidden|collapse` | -- | 无 `hidden`/`style` 属性走原快路径；保留 `aria-hidden`；`EPUB` 透传 `ParseContext` 并在 `location` 前缀章节路径 |
+| `DOCX` | `w:vanish`、`w:del` 修订删除 | `w:webHidden`、纯白字（`FFFFFF`）、极小字号（`w:sz <= 2`） | `NsReader` 兼容 Transitional/Strict URI、`pPr/rPr` 继承、排除非白底纹防深色表头误报、段落级聚合 finding、清理空超链接 |
+| `PPTX` | `p:sld show="0"`、`p:cNvPr hidden="1"`（含 `p:grpSp` 级联） | 越界 `OffSlideText`、`TinyFontText`（`sz < 150`） | `p:sldSz` 越界仅判直接子级；隐藏幻灯片保留物理页码；不做白字自动隔离；`--exclude-notes` 仅告警不记 finding |
+| `PDF` | `clipped` 裁剪文本、`render_mode` 3/7（`PdfInvisibleMode`） | 纯白字（`WhiteFontText`） | 诚实降级分支 **P2（`audit_only`）**：`clipped` 已由 `pdf_oxide` 默认省略记 `Isolated`；`render_mode` 3/7 与白字在 `isolate`/`strict` 记 `KeptSuspect` + `body_filtering="audit_only"`（绝不硬删字符串破坏版面） |
+
+- **防泄密铁律**：`preview` 默认 `None`；仅显式 `--show-hidden` 填充，且开启 `--redact` 时必经 `redact_sensitive_data` 脱敏。`location`（截断 120 字符）、`stderr`、MCP 第二文本块摘要与 `CoreError::HiddenContentDetected` 的 `Display` 严禁回显隐藏原文。
+
 ## 4. Workspace 目录结构
 
 ```text
 markbrew/
-├── Cargo.toml                  # Workspace 依赖、license-file = "LICENSE"、Release Profile
-├── deny.toml                   # cargo-deny 审计配置（advisories / bans / sources / licenses）
-├── .github/workflows/          # ci.yml & release.yml（全线 node24 兼容）
+├── Cargo.toml                  # Workspace 依赖、rust-version = "1.92"、license-file = "LICENSE"
+├── deny.toml                   # cargo-deny 审计配置（含 LicenseRef-MITNC-1.1 例外）
+├── scripts/
+│   ├── build_mcpb.py           # 生成跨平台 MCPB v0.4 归档包（.mcpb）
+│   └── gen_server_json.py      # 生成官方 MCP Registry 清单（server.json, schema 2025-12-11）
+├── packaging/                  # Homebrew Formula 与 Scoop Manifest 模板（MITNC-1.1）
+├── .github/workflows/          # ci.yml & release.yml（发布 job 默认关闭）
 ├── tests/fixtures/
-│   ├── pdf/                    # 10 份零敏感合成中英文 PDF 夹具
+│   ├── pdf/                    # 11 份零敏感合成中英文 PDF 夹具
 │   └── docs/                   # 12 份多格式合成夹具（docx/xlsx/pptx/epub/odt/html/csv/json/xml/eml/rtf/gbk）
 └── crates/
     ├── markbrew-core/src/
-    │   ├── error.rs            # CoreError（thiserror 枚举）
-    │   ├── limits.rs           # 输入 / ZIP 防炸弹 / 表格 / 输出统一上限
-    │   ├── ir.rs               # FormatKind（13 种）、DocMeta、Block、Document、Chunk
-    │   ├── traits.rs           # FormatParser / TransformPass / Emitter
+    │   ├── error.rs            # CoreError（含 HiddenContentDetected -> 退出码 5）
+    │   ├── hidden.rs           # HiddenSummary 汇总、上限截断与账目闭合纯函数
+    │   ├── inspect.rs          # 离线体检与 --security 扫描核心逻辑
+    │   ├── limits.rs           # 输入 / ZIP 防炸弹 / 表格 / 隐藏报告 / 输出统一上限
+    │   ├── ir.rs               # FormatKind（13 种）、DocMeta、Block、Hidden*、Document、Chunk
+    │   ├── traits.rs           # ParseContext / FormatParser / TransformPass / Emitter
     │   ├── text.rs             # is_cjk、词数、SHA-256、encoding_rs+chardetng 自动解码
     │   ├── sniffer.rs          # 魔数优先（PK/%PDF-/{\rtf/NUL）+ 后缀与文本特征嗅探
     │   ├── parser/
-    │   │   ├── zip_guard.rs    # ZIP 魔数、防炸弹实测解压预检、加密识别
+    │   │   ├── zip_guard.rs    # ZIP 魔数、防炸弹实测解压预检、加密与 OOXML 路径解析
     │   │   ├── md_blocks.rs    # 轻量单遍 Markdown/纯文本 -> Block IR
-    │   │   ├── docx.rs         # Word XML
+    │   │   ├── docx.rs         # Word XML（NsReader、ParaFrame/txbx 栈、AlternateContent、隐藏隔离）
     │   │   ├── xlsx.rs         # Excel（calamine 多工作表 -> SectionBreak + Table）
-    │   │   ├── pptx.rs         # PowerPoint（sldIdLst 放映顺序、占位符降噪、备注）
-    │   │   ├── epub.rs         # EPUB（OPF spine 顺序、防目录穿越与百分号逃逸、复用 HTML）
+    │   │   ├── xlsx_visibility.rs # XLSX 隐藏工作表/行/列元数据解析
+    │   │   ├── pptx.rs         # PowerPoint（NsReader、ShapeFrame 栈、放映顺序、隐藏隔离与备注）
+    │   │   ├── epub.rs         # EPUB（OPF spine 顺序、防穿越、透传 ParseContext 复用 HTML）
     │   │   ├── odt.rs          # ODT（meta.xml + content.xml、裁剪尾空列、128 层深度护栏）
-    │   │   ├── pdf.rs          # PDF（pdf_oxide，受 pdf feature 控制，--pages 与扫描件识别）
+    │   │   ├── pdf.rs          # PDF（pdf_oxide，--pages、扫描件识别与 audit_only span 审计）
     │   │   ├── csv.rs          # CSV / TSV
-    │   │   ├── html.rs         # HTML（htmd 去噪、title/author 提取、表格紧凑化）
+    │   │   ├── html.rs         # HTML（htmd/rcdom 可见性隔离与快路径、title/author 提取）
     │   │   ├── json.rs         # JSON（扁平对象数组转表、嵌套/大字典保真代码块）
     │   │   ├── xml.rs          # XML（良构校验、去声明注释、深度/节点护栏、保真代码块）
     │   │   ├── eml.rs          # EML（RFC 5322/2047/2231、MIME 优先纯文本、附件清单）
@@ -139,10 +194,11 @@ markbrew/
     │   ├── tokens.rs           # tiktoken-rs 精确 BPE / 瘦身版估算回退
     │   ├── emitter/            # markdown.rs（含可选 YAML Frontmatter）/ json.rs / jsonl.rs
     │   └── pipeline.rs         # PipelineOptions、convert_bytes、convert_file 总编排
-    └── markbrew-cli/
-        ├── src/main.rs         # clap 参数、单文件/stdin、退出码映射、stderr 诊断
-        ├── src/batch.rs        # ignore + rayon 并发批处理
-        ├── src/mcp.rs          # rmcp stdio MCP Server 与 RootGuard 白名单守卫
+    └── markbrew-cli/           # Cargo 包名：markbrew
+        ├── src/main.rs         # clap 参数、preset 叠加、单文件/stdin、退出码 0--5 映射
+        ├── src/batch.rs        # ignore + rayon 并发批处理（含 --dry-run 与全隐藏拦截码 5）
+        ├── src/inspect_cmd.rs  # inspect 子命令（--deep / --security / --show-hidden / --fail-on-hidden）
+        ├── src/mcp.rs          # rmcp stdio MCP Server、RootGuard 与 --allow-hidden-keep 守卫
         └── tests/              # cli.rs 与 mcp.rs 端到端集成测试
 ```
 
@@ -150,13 +206,15 @@ markbrew/
 
 - **统一安全护栏**：ZIP 类格式（`DOCX`/`XLSX`/`PPTX`/`EPUB`/`ODT`）共享 `zip_guard`；`XML`/`ODT`/`RTF` 设 `128` 层嵌套护栏；`EML` 设 `MAX_MIME_DEPTH = 8`、`MAX_MIME_PARTS = 256` 与解码体积上限；`cn_format` 与 `redact` 全程单遍 O(N) 扫描，杜绝 ReDoS。
 - **语义切块与增量指纹**：`chunker.rs` 追踪 H1--H6 面包屑与 `SectionBreak`，单段或代码块/表格超长时按软上限整块保留并追加告警；`JsonlEmitter` 输出 `schema_version` / `chunk_id` / `sha256` / `doc_sha256` 增量契约。
-- **MCP 沙箱与白名单**：`RootGuard` 对根目录与目标路径执行 `canonicalize`、剥离 Windows `\\?\` 前缀并按组件前缀校验，拦截 `..` 穿越与符号链接逃逸。
-- **PDF 引擎权衡**：经 10 份样本实测锁定 `pdf_oxide 0.3`（`default-features = false, features = ["legacy-crypto"]`），9/9 有效样本 `0` 乱码且 12 页仅 `23.37 ms`（快 `pdf-extract` 约 `13×`），详见 [PDF 引擎选型基准报告](../bench/PDF-BENCHMARK.md)。
-- **依赖与体积治理**：Rust `edition = "2024"`、`resolver = "3"`、Release `opt-level = 3 / lto = "thin" / strip = true / panic = "abort"`；`sha2` 已统一为 `0.11`（与 `pdf_oxide` 对齐，消除 5 个重复 crate）；`v0.1.1` Windows x64 Release 为默认版 `21.70 MiB` / 瘦身版 `3.53 MiB`。
-- **协议**：`MITNC-1.0`（[LICENSE](../LICENSE)），`Cargo.toml` 统一使用 `license-file = "LICENSE"`。
+- **OOXML 状态机与命名空间重构**：`docx.rs` 与 `pptx.rs` 均采用 `NsReader` 兼容 Transitional 与 Strict OOXML URI 并统一设 `>= 128` 嵌套护栏；DOCX 用 `ParaFrame` + `txbx_stack` 修复文本框覆盖、`read_alternate_content_events` 对 `mc:AlternateContent` 按有效内容确定性选支、隔离提取 `m:oMath`；PPTX 用 `ShapeFrame` 栈修复 `p:grpSp` 嵌套覆盖。
+- **MCP 沙箱、白名单与防降级锁**：`RootGuard` 对根目录与目标路径执行 `canonicalize`、剥离 Windows `\\?\` 前缀并按组件前缀校验，拦截 `..` 穿越与符号链接逃逸；默认拒绝工具调用方传入 `hidden_policy="keep"`（防提示注入绕过隔离），仅服务端启动加 `--allow-hidden-keep` 时放开。
+- **PDF 引擎与 `audit_only` 权衡**：经 10 份样本实测锁定 `pdf_oxide 0.3`（`default-features = false, features = ["legacy-crypto"]`），9/9 有效样本 `0` 乱码且 12 页仅 `23.37 ms`（快 `pdf-extract` 约 `13×`），详见 [PDF 引擎选型基准报告](../bench/PDF-BENCHMARK.md)。受限于 `pdf_oxide 0.3.82` 的 `convert_page_from_spans` 在双栏顺序、表格、链接与标题上严重回归，且 `drop_offpage_spans` 在返回前自动丢弃画布外文本，PDF 隐藏检测诚实采用 P2 `audit_only` 模式。
+- **依赖与体积治理**：Rust `edition = "2024"`、`rust-version = "1.92"`、`resolver = "3"`、Release `opt-level = 3 / lto = "thin" / strip = true / panic = "abort"`；`sha2` 已统一为 `0.11`（与 `pdf_oxide` 对齐，消除 5 个重复 crate）；`v0.3.0` Windows x64 Release 为默认版 `22.39 MiB` / 瘦身版 `4.29 MiB`。
+- **协议**：`MITNC-1.1`（[LICENSE](../LICENSE)），`Cargo.toml` 统一使用 `license-file = "LICENSE"`。
 
 ## 6. 版本演进
 
 - **`v0.1.0`--`v0.1.1`（已发布）**：7 类核心格式、LLM 净化切块流水线、并发批处理、4 工具 `stdio` MCP、GBK/GB18030/Big5 自动解码、PDF `--pages`、YAML Frontmatter、JSONL 增量指纹、6 平台 Release 与 `install.sh`/`install.ps1`。
 - **`v0.2.0`（已发布）**：完成 HTML `author` 提取、`json` 截断一致性修复、6 种零重依赖长尾格式（`.json`/`.xml`/`.epub`/`.odt`/`.eml`/`.rtf`）、`sha2 0.11`、Actions `node24` 升级与流程图文档重构。
-- **`v0.2.1`（发版准备中）**：完成 PDF 独立/黏连页码围栏清理、RTF `\tab`/表格语义拆分、`markbrew inspect`、`--preset`、`completions`（含启用提示）、目录批处理 `--dry-run` 及 README 双版选型说明。
+- **`v0.2.1`（已发布）**：完成 PDF 独立/黏连页码围栏清理、RTF `\tab`/表格语义拆分、`markbrew inspect`、`--preset`、`completions`（含启用提示）、目录批处理 `--dry-run` 及 README 双版选型说明。
+- **`v0.3.0`（本地收口待发版）**：完成 Human-View 隐藏内容隔离与审计全链路（DOCX/PPTX 状态机与命名空间修复、XLSX/HTML/EPUB/DOCX/PPTX 可见性隔离、PDF `audit_only` 与 `--fail-on-hidden` 退出码 `5`、MCP 默认锁死 `keep` 与 `--allow-hidden-keep`、`inspect --security`）、协议升级至 `MITNC-1.1`、CLI 包名重命名为 `markbrew` 及 `.mcpb` / `server.json` 打包脚本。

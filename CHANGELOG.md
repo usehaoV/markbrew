@@ -6,6 +6,31 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-28
+
+### Added
+
+- Human-View hidden-content isolation and auditing pipeline (`HiddenPolicy`: `keep` / `isolate` / `strict`, defaulting to `isolate`), `HiddenSummary` with accounting-closed omitted counters and optional `body_filtering` (`audit_only`), `ParseContext` / `FormatParser::parse_with_context`, and `CoreError::HiddenContentDetected` mapped to exit code `5` (CLI single-file, non-`--fail-fast` batch when all failures are hidden-content blocks, and `inspect --security --fail-on-hidden` while still emitting JSON).
+- CLI options `--hidden-policy`, `--fail-on-hidden`, `--show-hidden`, and `--exclude-notes` (explicit flags override `--preset`; `--preset safe` keeps `isolate`). Hidden summaries go to `stderr` for non-JSON output and never echo raw hidden text.
+- Format visibility isolation & auditing:
+  - **XLSX**: Hidden/veryHidden sheets skip `worksheet_range` under `isolate`/`strict` (`char_count=0`); hidden rows/columns only report when containing non-empty cells and do not consume `max_table_rows`/`max_table_cols` quotas.
+  - **HTML / EPUB**: Switched HTML parsing to `htmd/rcdom` + `html5ever 0.40` + `markup5ever_rcdom 0.40.1+unofficial` (fast path preserved when no `hidden`/`style` attributes exist), isolating `hidden` (including `hidden="false"`) and inline `display:none`/`visibility:hidden|collapse` while retaining `aria-hidden`; EPUB propagates `ParseContext` and prefixes chapter paths in `location`.
+  - **DOCX**: Isolates `w:vanish` (SpecRule) and `w:webHidden`, white text (`FFFFFF`), and tiny font (`w:sz <= 2`) (Heuristic) with `pPr/rPr` defaults, non-white shading exclusion, paragraph-level aggregation, explicit `w:del` filtering, and empty hyperlink cleanup.
+  - **PPTX**: Tracks `p:sldSz`, `p:sld show="0"` (preserving physical slide numbers), `p:cNvPr hidden="1"` (cascading `p:grpSp`), out-of-bounds `OffSlideText` and `TinyFontText` (`sz < 150`), and `--exclude-notes` warning.
+  - **PDF (`audit_only` branch)**: Audits `extract_spans` per page without regressing tables, two-column reading order, links, or headings -- reports `PdfClippedText` (`Isolated`, omitted by `pdf_oxide` default `ClippedText::Omit`), `PdfInvisibleMode` (`render_mode` 3/7, `KeptSuspect` + `mode=audit_only` under `isolate`/`strict`), and pure white text (`WhiteFontText`, Heuristic).
+- MCP hardening: `convert_file` and `convert_text` support `hidden_policy`, `fail_on_hidden`, and `exclude_notes`, emit summary counts in a second text content block, return compact JSON error blocks (`error_code="hidden_content_blocked"`), and refuse caller downgrades to `hidden_policy="keep"` unless the server starts with `markbrew mcp --allow-hidden-keep`.
+- Packaging & distribution prep: Added `scripts/build_mcpb.py` (MCPB v0.4) and `scripts/gen_server_json.py` (MCP Registry schema `2025-12-11`), updated `.github/workflows/release.yml` (external publish jobs gated behind default-off repository vars), added `rust-version = "1.92"` and crates.io metadata (`exclude = ["tests/cli.rs"]`).
+
+### Changed
+
+- **License**: Upgraded from `MITNC-1.0` (`NO CLAUDE`) to `MITNC-1.1` (`No Training & No Crawling`, `LicenseRef-MITNC-1.1`), exempting `User Content`, expressly permitting end-user runtime across all CLI/IDE/MCP/AI clients and independent/open-community benchmarks, narrowing §2(b)(iii) to producing datasets/prompts/examples using the Work, and preserving EU Directive 2019/790 Art. 4(3) opt-out and compliant downstream recipient protection.
+- **CLI package rename**: Renamed Cargo package `markbrew-cli` to `markbrew` (directory stays `crates/markbrew-cli/`), updated `deny.toml` license exceptions to `LicenseRef-MITNC-1.1`, and synced documentation.
+
+### Fixed
+
+- `docx`: Replaced single `cur_para` with `ParaFrame` + `txbx_stack` for nested text boxes, switched to `NsReader` supporting Transitional and Strict OOXML URIs, added deterministic `mc:AlternateContent` branch selection, isolated `m:oMath` extraction without corrupting outer paragraph state, and added `>= 128` XML nesting guard.
+- `pptx`: Switched to `NsReader` supporting Transitional and Strict OOXML URIs, replaced single shape state with `ShapeFrame` stack for nested `p:grpSp`, and added `>= 128` XML nesting guard.
+
 ### Improved
 
 - `install.ps1`: Added Windows hot-swap replacement (`Install-BinaryWithHotSwap`) when `markbrew.exe` is locked by running MCP clients (staging in the same directory, renaming the in-use binary to `markbrew.old.<timestamp>.bak`, placing the new binary with rollback on failure, and printing a restart hint) plus silent cleanup (`Remove-StaleBackups`) of unlocked `markbrew*.bak` files on each run.

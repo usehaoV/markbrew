@@ -6,7 +6,7 @@ Pour in messy docs. Brew pure Markdown for LLMs.
 
 `markbrew` 是零 Python、零 ONNX 依赖的纯 Rust 单二进制文档转 Markdown CLI 与 `stdio` MCP Server。把办公文档、PDF、网页、邮件与结构化文本离线萃取出干净、脱敏、省 Token 的 Markdown、JSON 或 JSONL。
 
-> 当前版本：`v0.2.1` -- 支持 **13 种纯离线格式**（`.docx` / `.xlsx` / `.pptx` / `.epub` / `.odt` / `.pdf` / `.csv` / `.html` / `.json` / `.xml` / `.eml` / `.rtf` / `.txt`）。
+> 当前版本：`v0.3.0` -- 支持 **13 种纯离线格式**（`.docx` / `.xlsx` / `.pptx` / `.epub` / `.odt` / `.pdf` / `.csv` / `.html` / `.json` / `.xml` / `.eml` / `.rtf` / `.txt`），默认启用 Human-View 隐藏内容隔离。
 
 ## 一眼看懂工作流
 
@@ -40,7 +40,7 @@ flowchart LR
 | 对比项 | 默认版（`default`） | 瘦身版（`slim` / `--no-default-features`） |
 | :--- | :--- | :--- |
 | 包含 Cargo features | `tokens` + `pdf` + `mcp` | 全部关闭 |
-| Windows x64 体积（`v0.2.1` 实测） | `22.02 MiB` | `3.95 MiB` |
+| Windows x64 体积（`v0.3.0` 实测） | `22.39 MiB` | `4.29 MiB` |
 | 支持格式 | 13 种（含纯文本层 `.pdf`） | 12 种（不含 `.pdf`，遇 PDF 返回退出码 `3`） |
 | 净化管道（去链 / 中文排版 / 脱敏 / Frontmatter） | 全支持 | 全支持 |
 | `--preset` / `inspect` / `completions` | 全支持 | 全支持（PDF `inspect` 返回 `0` 并标 `feature_enabled: false`） |
@@ -87,6 +87,9 @@ markbrew mcp --allow-root ./docs
 ### 3. 常用扩展参数与子命令
 
 - `markbrew spec.docx --preset llm` / `--preset rag` / `--preset safe`：`llm` = 去链 + 中文排版；`rag` = `llm` + Frontmatter + `512/64` 切块；`safe` = `llm` + 脱敏。正向叠加，显式传 `--chunk-tokens` 时不会强行带出预设 `64` 重叠。
+- `markbrew spec.docx --hidden-policy isolate --fail-on-hidden`：默认即 `isolate`（隔离规范确定不可见内容，可疑启发式项保留并告警）；可选 `strict` 或 `keep`；命中 `--fail-on-hidden` 时返回退出码 `5`；`--show-hidden` 仅在 JSON 报告中附带预览（搭配 `--redact` 强制脱敏）；`--exclude-notes` 仅告警不记 hidden finding。
+- `markbrew inspect report.pdf --security`：执行隐藏内容扫描（可叠加 `--show-hidden`、`--redact` 与 `--fail-on-hidden`）；`inspect --fail-on-hidden` 照常输出完整报告并以退出码 `5` 退出。
+- `markbrew mcp --allow-root ./docs`：MCP 默认拒绝调用方传入 `hidden_policy="keep"`（防提示注入绕过隔离）；确需放开时显式添加 `--allow-hidden-keep`。
 - `markbrew inspect report.pdf`：离线轻量体检（格式、体积、`sha256`、ZIP 安全预检、PDF 页数与文本层抽样）；加 `--deep` 触发完整解析与大纲（加 `--redact` 仅输出脱敏计数、不回显原文）；支持 `--format json`，诊断成功固定返回 `0`。
 - `markbrew completions powershell`：生成 Shell 自动补全脚本（支持 `bash` / `elvish` / `fish` / `powershell` / `zsh`），一行启用：`powershell | Out-String | Invoke-Expression`、`zsh > "${fpath[1]}/_markbrew"`、`bash > ~/.local/share/bash-completion/completions/markbrew`、`fish > ~/.config/fish/completions/markbrew.fish`。
 - `markbrew ./docs --output-dir ./out-md --dry-run`：仅预览待转换文件与目标路径，不写盘、不创建输出目录。
@@ -99,13 +102,13 @@ markbrew mcp --allow-root ./docs
 
 ## 源码构建与双轨验证
 
-前提：Rust 工具链（`edition = "2024"`，`rustc >= 1.85`）。
+前提：Rust 工具链（`edition = "2024"`，`rustc >= 1.92`）。
 
 ```powershell
 cargo test --workspace                        # 默认全功能轨（含 tokens + pdf + mcp）
 cargo test --workspace --no-default-features  # 精简瘦身轨（零重体积依赖）
-cargo build --release                         # 默认版（v0.2.1 Windows x64 实测 22.02 MiB）
-cargo build --release --no-default-features -p markbrew-cli  # 瘦身版（3.95 MiB）
+cargo build --release                         # 默认版（v0.3.0 Windows x64 实测 22.39 MiB）
+cargo build --release --no-default-features -p markbrew  # 瘦身版（4.29 MiB）
 ```
 
 ## 实测基准摘要（vs Python `markitdown 0.1.10`）
@@ -120,7 +123,7 @@ Windows 10 x64（8 核）、14 份零敏感样本（8 PDF + DOCX/XLSX/PPTX/HTML/
 | 14 文件批处理（含启动墙钟） | `116.59 ms` | `7,006.48 ms`（慢约 **60.1×**） |
 | 14 文件批处理峰值内存（RSS） | `27.76 MiB` | `139.88 MiB`（高约 **5.0×**） |
 
-> 注：表格为基准采集快照（`01c18ef`）；`v0.2.1` 线上 Windows x64 Release 实测默认版 `22.02 MiB` / 瘦身版 `3.95 MiB`。瘦身版不含 `.pdf`，因此未单独计入上述 14 份含 PDF 样本的耗时与内存对比。
+> 注：表格为基准采集快照（`01c18ef`）；`v0.3.0` 本地 Windows x64 Release 实测默认版 `22.39 MiB` / 瘦身版 `4.29 MiB`。瘦身版不含 `.pdf`，因此未单独计入上述 14 份含 PDF 样本的耗时与内存对比。
 
 ## 退出码契约
 
@@ -131,6 +134,7 @@ Windows 10 x64（8 核）、14 份零敏感样本（8 PDF + DOCX/XLSX/PPTX/HTML/
 | `2` | 用法错误 / 文档损坏 | 批处理缺 `--output-dir` 或 `--format jsonl`、损坏 PDF、瘦身版调 `--tokens` / `mcp` |
 | `3` | 不支持 / 受保护 | 老旧 `.doc`/`.xls`/`.ppt`、瘦身版遇 `.pdf`、加密文档 |
 | `4` | 需前置 OCR | PDF 有效但 0 可提取字符（纯扫描图像件） |
+| `5` | 隐藏内容拦截 | 启用 `--fail-on-hidden` 且检测到隐藏或高风险不可见内容（批处理非 `--fail-fast` 下全为隐藏拦截时亦返回 `5`） |
 
 ## 相关文档
 
@@ -144,4 +148,4 @@ Windows 10 x64（8 核）、14 份零敏感样本（8 PDF + DOCX/XLSX/PPTX/HTML/
 
 ## 许可证
 
-采用 **MIT + NO CLAUDE License（`MITNC-1.0` / `LicenseRef-MITNC-1.0`）** 源码可用协议（非 OSI 认证开源），完整原文见 [LICENSE](LICENSE)。对非排除方授予与 MIT 同等的自由使用、修改、分发与商用权限；排除 Anthropic, PBC 及其关联方、员工与由其控制运营的爬虫／模型／工具（含 Claude、Claude Code、ClaudeBot 等），衍生作品须保留第 2 条排除条款。
+采用 **MIT + No Training & No Crawling License（`MITNC-1.1` / `LicenseRef-MITNC-1.1`）** 源码可用协议（非 OSI 认证开源），完整原文见 [LICENSE](LICENSE)。对所有人授予与 MIT 同等的自由使用、修改、分发与商用权限，并明确豁免用户文档与转换输出（`User Content`），显式放行通过任意 CLI / IDE / MCP Host / AI 客户端（含 Claude、Claude Code、Codex、Cursor、Gemini CLI 等）调用本工具处理用户内容以及独立模型评估与开源社区基准测试；仅禁止对本作品本身（源码、项目文档、测试夹具与基准脚本）进行自动抓取、训练、微调、蒸馏或借本作品合成数据复制模型能力，且含欧盟 DSM 指令第 4(3) 条 TDM opt-out 保留声明。

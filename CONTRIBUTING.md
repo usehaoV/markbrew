@@ -4,7 +4,7 @@
 
 ## 开发环境
 
-- Rust 工具链（`edition = "2024"`，`rustc >= 1.85`）
+- Rust 工具链（`edition = "2024"`，`rustc >= 1.92`）
 - 保持零 Python / 零 ONNX / 零隐式联网原则；新增重体积依赖请通过 Cargo feature 设为可裁剪
 
 ## 本地验证清单
@@ -33,4 +33,4 @@ cargo test --workspace --no-default-features
 
 ## 许可证说明
 
-本项目采用 **MIT + NO CLAUDE License（`MITNC-1.0`）** 源码可用协议（非 OSI 开源协议），详见 [LICENSE](LICENSE)。提交贡献即表示你同意以相同协议授权你的改动。
+本项目采用 **MIT + No Training & No Crawling License（`MITNC-1.1`）** 源码可用协议（非 OSI 开源协议），详见 [LICENSE](LICENSE)。提交贡献即表示你同意以相同协议授权你的改动。

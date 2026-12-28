@@ -6,7 +6,7 @@ Pour in messy docs. Brew pure Markdown for LLMs.
 
 `markbrew` is a pure-Rust, single-binary document-to-Markdown CLI and `stdio` MCP Server with **zero Python** and **zero ONNX** dependencies. It converts office documents, PDFs, web pages, emails, and structured text offline into clean, redacted, token-efficient Markdown, JSON, or JSONL.
 
-> Status: `v0.2.1` -- **13 offline formats** supported (`.docx`, `.xlsx`, `.pptx`, `.epub`, `.odt`, `.pdf`, `.csv`, `.html`, `.json`, `.xml`, `.eml`, `.rtf`, `.txt`).
+> Status: `v0.3.0` -- **13 offline formats** supported (`.docx`, `.xlsx`, `.pptx`, `.epub`, `.odt`, `.pdf`, `.csv`, `.html`, `.json`, `.xml`, `.eml`, `.rtf`, `.txt`), with Human-View hidden-content isolation enabled by default.
 
 ## Pipeline at a Glance
 
@@ -40,7 +40,7 @@ If unsure, **pick the default build**. Choose the slim build only when binary si
 | Feature | Default (`default`) | Slim (`slim` / `--no-default-features`) |
 | :--- | :--- | :--- |
 | Cargo features enabled | `tokens` + `pdf` + `mcp` | None |
-| Windows x64 binary (`v0.2.1`) | `22.02 MiB` | `3.95 MiB` |
+| Windows x64 binary (`v0.3.0`) | `22.39 MiB` | `4.29 MiB` |
 | Formats | 13 (incl. text-layer `.pdf`) | 12 (no `.pdf`; PDF exits with code `3`) |
 | Transform passes (strip-links / clean-cn / redact / frontmatter) | All included | All included |
 | `--preset` / `inspect` / `completions` | All included | All included (`inspect` on PDF exits `0` with `feature_enabled: false`) |
@@ -87,6 +87,9 @@ markbrew mcp --allow-root ./docs
 ### 3. More Useful Recipes & Subcommands
 
 - `markbrew spec.docx --preset llm` / `--preset rag` / `--preset safe` — `llm` (strip-links + clean-cn), `rag` (`llm` + frontmatter + `512/64` chunking), `safe` (`llm` + redaction). Flags compose additively; overriding `--chunk-tokens` skips the preset `64` overlap unless `--chunk-overlap` is passed explicitly.
+- `markbrew spec.docx --hidden-policy isolate --fail-on-hidden` — default policy is `isolate` (isolates spec-defined hidden content; keeps heuristic suspects with warnings). Supports `strict` and `keep`; `--fail-on-hidden` exits `5`; `--show-hidden` adds previews to JSON output only (always redacted when `--redact` is on); `--exclude-notes` warns without recording hidden findings.
+- `markbrew inspect report.pdf --security` — scans hidden content (combines with `--show-hidden`, `--redact`, and `--fail-on-hidden`, which still emits full JSON/text before exiting `5`).
+- `markbrew mcp --allow-root ./docs` — MCP refuses caller downgrades to `hidden_policy="keep"` by default; pass `--allow-hidden-keep` explicitly if needed.
 - `markbrew inspect report.pdf` — offline preflight (format, size, `sha256`, ZIP safety counts, PDF page count & text-layer sampling). Add `--deep` for full parse & outline (`--redact` reports counts only, never raw text) and `--format json` for scripts. Always exits `0` when inspection completes.
 - `markbrew completions bash` — generate shell completion scripts (`bash`, `elvish`, `fish`, `powershell`, `zsh`). One-line setup: `powershell | Out-String | Invoke-Expression`, `zsh > "${fpath[1]}/_markbrew"`, `bash > ~/.local/share/bash-completion/completions/markbrew`, `fish > ~/.config/fish/completions/markbrew.fish`.
 - `markbrew ./docs --output-dir ./out-md --dry-run` — preview planned batch conversions without creating `--output-dir` or writing files.
@@ -99,13 +102,13 @@ See [docs/guides/mcp-setup.md](docs/guides/mcp-setup.md) (Chinese) for client co
 
 ## Build & Dual-Track Tests
 
-Prerequisite: Rust toolchain (`edition = "2024"`, `rustc >= 1.85`).
+Prerequisite: Rust toolchain (`edition = "2024"`, `rustc >= 1.92`).
 
 ```powershell
 cargo test --workspace                        # Default build (tokens + pdf + mcp)
 cargo test --workspace --no-default-features  # Slim build (zero heavy optional deps)
-cargo build --release                         # Default (22.02 MiB on Windows x64 v0.2.1)
-cargo build --release --no-default-features -p markbrew-cli  # Slim (3.95 MiB)
+cargo build --release                         # Default (22.39 MiB on Windows x64 v0.3.0)
+cargo build --release --no-default-features -p markbrew  # Slim (4.29 MiB)
 ```
 
 ## Benchmark Summary (vs Python `markitdown 0.1.10`)
@@ -120,7 +123,7 @@ Windows 10 x64 (8 logical CPUs), 14 zero-PII samples (8 PDFs + DOCX/XLSX/PPTX/HT
 | 14-file batch (with process startup) | `116.59 ms` | `7,006.48 ms` (~**60.1x** slower) |
 | 14-file batch peak RSS | `27.76 MiB` | `139.88 MiB` (**5.0x** higher) |
 
-> Note: Benchmark table reflects commit `01c18ef`. `v0.2.1` Windows x64 Release sizes are `22.02 MiB` (default) and `3.95 MiB` (slim). Because the slim build excludes `.pdf`, it was not included in the 14-file PDF-inclusive timing and RSS runs above.
+> Note: Benchmark table reflects commit `01c18ef`. `v0.3.0` local Windows x64 Release sizes are `22.39 MiB` (default) and `4.29 MiB` (slim). Because the slim build excludes `.pdf`, it was not included in the 14-file PDF-inclusive timing and RSS runs above.
 
 ## Exit Codes
 
@@ -131,6 +134,7 @@ Windows 10 x64 (8 logical CPUs), 14 zero-PII samples (8 PDFs + DOCX/XLSX/PPTX/HT
 | `2` | Usage / corrupted input | Missing `--output-dir` or `--format jsonl`, corrupted PDF, `--tokens`/`mcp` on slim build |
 | `3` | Unsupported / protected | Legacy `.doc`/`.xls`/`.ppt`, `.pdf` on slim build, encrypted documents |
 | `4` | Needs OCR | Valid PDF with zero extractable text (scanned image-only PDF) |
+| `5` | Hidden content blocked | `--fail-on-hidden` triggered by hidden or suspect invisible content (also returned by batch without `--fail-fast` when all failures are hidden-content blocks) |
 
 ## Documentation
 
@@ -143,4 +147,4 @@ Windows 10 x64 (8 logical CPUs), 14 zero-PII samples (8 PDFs + DOCX/XLSX/PPTX/HT
 
 ## License
 
-Licensed under **MIT + NO CLAUDE License (`MITNC-1.0` / `LicenseRef-MITNC-1.0`)**, a source-available license (not OSI-approved). Full text: [LICENSE](LICENSE). Grants standard MIT freedoms to non-excluded parties while excluding Anthropic, PBC, its affiliates, employees, and tools/crawlers/models operated or controlled by it (including Claude, Claude Code, and ClaudeBot). Derivative works must retain Clause 2.
+Licensed under **MIT + No Training & No Crawling License (`MITNC-1.1` / `LicenseRef-MITNC-1.1`)**, a source-available license (not OSI-approved). Full text: [LICENSE](LICENSE). Grants standard MIT freedoms, expressly exempts `User Content` (input documents and converted outputs), expressly permits running the Work via any CLI, IDE, MCP host, or AI client (including Claude, Claude Code, Codex, Cursor, and Gemini CLI) and independent/open-community model evaluation benchmarks, while prohibiting automated crawling, training, fine-tuning, distilling, or replicating model capabilities using the Work itself (including an express EU Directive 2019/790 Art. 4(3) TDM opt-out).
