@@ -9,8 +9,9 @@ use markbrew_core::text::{
     count_cjk_chars, count_latin_words, estimate_read_minutes, extract_template_vars,
 };
 use markbrew_core::{
-    Block, FormatKind, Limits, PipelineOptions, PipelineOutput, RedactionFinding, TokenEncoding,
-    convert_bytes, convert_file, count_tokens_for_chunking, redact_sensitive_data,
+    Block, CoreError, FormatKind, HiddenPolicy, Limits, PipelineOptions, PipelineOutput,
+    RedactionFinding, TokenEncoding, convert_bytes, convert_file, count_tokens_for_chunking,
+    redact_sensitive_data,
 };
 #[cfg(feature = "tokens")]
 use markbrew_core::{TokenReport, meter_tokens};
@@ -286,6 +287,12 @@ pub(crate) struct ConvertFileArgs {
     pub max_chars: Option<usize>,
     /// 可选：是否将表格保留为 Markdown 表格语法（默认 true；false 时降级为普通竖线行）。
     pub preserve_tables: Option<bool>,
+    /// 可选：隐藏内容策略（`isolate` 默认 / `strict` / `keep`，需服务端启用 `--allow-hidden-keep`）。
+    pub hidden_policy: Option<String>,
+    /// 可选：检测到拦截范围内隐藏内容时返回错误（默认 false）。
+    pub fail_on_hidden: Option<bool>,
+    /// 可选：是否排除 PPTX 演讲者备注（默认 false）。
+    pub exclude_notes: Option<bool>,
 }
 
 /// `convert_text` 工具参数。
@@ -305,12 +312,18 @@ pub(crate) struct ConvertTextArgs {
     pub chunk_tokens: Option<usize>,
     /// 可选：相邻切块之间保留的安全文本重叠 Token 数（默认 0）。
     pub chunk_overlap: Option<usize>,
-    /// 可选：输出格式，支持 `md`（默认）、`json` 或 `jsonl`。
+    /// 可选：输出格式，支持 `md`（默认）、`json` 或 `jsonl`（需查看隐藏内容统计详情时传 `json` 并读取 `report.hidden`）。
     pub format: Option<String>,
     /// 可选：最大返回字符数（默认 200000）。
     pub max_chars: Option<usize>,
     /// 可选：是否将表格保留为 Markdown 表格语法（默认 true）。
     pub preserve_tables: Option<bool>,
+    /// 可选：隐藏内容策略（`isolate` 默认 / `strict` / `keep`，需服务端启用 `--allow-hidden-keep`）。
+    pub hidden_policy: Option<String>,
+    /// 可选：检测到拦截范围内隐藏内容时返回错误（默认 false）。
+    pub fail_on_hidden: Option<bool>,
+    /// 可选：是否排除 PPTX 演讲者备注（默认 false）。
+    pub exclude_notes: Option<bool>,
 }
 
 /// `analyze_markdown` 工具参数（`path` 与 `text` 二选一）。
@@ -398,6 +411,7 @@ struct ExactTokenSummary {}
 pub(crate) struct MarkbrewMcpServer {
     guard: RootGuard,
     max_input_bytes: usize,
+    allow_hidden_keep: bool,
     tool_router: ToolRouter<Self>,
 }
 
@@ -411,14 +425,18 @@ struct ConvertParams<'a> {
     chunk_overlap: Option<usize>,
     max_chars: Option<usize>,
     preserve_tables: Option<bool>,
+    hidden_policy: Option<&'a str>,
+    fail_on_hidden: Option<bool>,
+    exclude_notes: Option<bool>,
     text_only: bool,
 }
 
 impl MarkbrewMcpServer {
-    pub(crate) fn new(guard: RootGuard, max_input_bytes: usize) -> Self {
+    pub(crate) fn new(guard: RootGuard, max_input_bytes: usize, allow_hidden_keep: bool) -> Self {
         Self {
             guard,
             max_input_bytes,
+            allow_hidden_keep,
             tool_router: Self::tool_router(),
         }
     }
@@ -470,6 +488,27 @@ impl MarkbrewMcpServer {
             ));
         }
 
+        let hidden_policy = match params
+            .hidden_policy
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None => HiddenPolicy::default(),
+            Some(raw) => {
+                let parsed = HiddenPolicy::parse_label(raw).ok_or_else(|| {
+                    format!(
+                        "不支持的 `hidden_policy` 值「{raw}」，可选 `isolate`、`strict` 或 `keep`。"
+                    )
+                })?;
+                if parsed == HiddenPolicy::Keep && !self.allow_hidden_keep {
+                    return Err(String::from(
+                        "当前 MCP 服务未开启 `--allow-hidden-keep`，禁止将 `hidden_policy` 降级为 `keep`；请使用 `isolate`（默认）或 `strict`。",
+                    ));
+                }
+                parsed
+            }
+        };
+
         let effective_max_chars = params.max_chars.or(Some(DEFAULT_MAX_OUTPUT_CHARS));
         if effective_max_chars == Some(0) {
             return Err(String::from("`max_chars` 必须为大于 0 的正整数。"));
@@ -490,6 +529,10 @@ impl MarkbrewMcpServer {
             token_encoding: TokenEncoding::default(),
             chunk_tokens: params.chunk_tokens,
             chunk_overlap: overlap,
+            hidden_policy,
+            fail_on_hidden: params.fail_on_hidden.unwrap_or(false),
+            show_hidden: false,
+            exclude_notes: params.exclude_notes.unwrap_or(false),
             limits: Limits {
                 max_input_bytes: self.max_input_bytes,
                 max_output_chars: effective_max_chars,
@@ -524,23 +567,60 @@ impl MarkbrewMcpServer {
             .map_err(|err| format!("输出渲染失败：{err:#}"))?;
         let mut content = vec![ContentBlock::text(rendered)];
 
-        // 非致命告警以独立文本块附在末尾（md 模式）或由 JSON 字段承载，不污染 JSON/JSONL 语法。
-        if format == OutputFormat::Md && !output.document.meta.warnings.is_empty() {
-            let note = format!(
-                "[markbrew warnings]\n{}",
-                output
-                    .document
-                    .meta
-                    .warnings
-                    .iter()
-                    .map(|w| format!("- {w}"))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            );
-            content.push(ContentBlock::text(note));
+        // 非致命告警与可见性摘要以独立文本块附在末尾（md 模式），不污染首个 Markdown 块或 JSON/JSONL 语法。
+        if format == OutputFormat::Md {
+            let mut notes = Vec::new();
+            if let Some(ref hidden) = output.report.hidden {
+                let mode_suffix = hidden
+                    .body_filtering
+                    .as_deref()
+                    .map(|m| format!(" mode={m}"))
+                    .unwrap_or_default();
+                notes.push(format!(
+                    "[markbrew visibility] policy={} isolated={} ({} chars) kept_suspects={}{mode_suffix}; pass format=\"json\" to inspect locations.",
+                    hidden.policy.as_str(),
+                    hidden.isolated_items,
+                    hidden.isolated_chars,
+                    hidden.kept_suspect_items
+                ));
+            }
+            if !output.document.meta.warnings.is_empty() {
+                notes.push(format!(
+                    "[markbrew warnings]\n{}",
+                    output
+                        .document
+                        .meta
+                        .warnings
+                        .iter()
+                        .map(|w| format!("- {w}"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                ));
+            }
+            if !notes.is_empty() {
+                content.push(ContentBlock::text(notes.join("\n")));
+            }
         }
 
         Ok(CallToolResult::success(content))
+    }
+
+    fn format_convert_error(err: &CoreError, prefix: &str) -> CallToolResult {
+        if let CoreError::HiddenContentDetected {
+            spec_count,
+            heuristic_count,
+            ..
+        } = err
+        {
+            let payload = serde_json::json!({
+                "error_code": "hidden_content_blocked",
+                "spec_items": spec_count,
+                "heuristic_items": heuristic_count,
+                "hint": "Use hidden_policy='isolate' to isolate hidden content or 'strict' for stricter filtering."
+            });
+            return Self::tool_error(payload.to_string());
+        }
+        Self::tool_error(format!("{prefix}：{err}"))
     }
 
     fn tool_error(msg: impl Into<String>) -> CallToolResult {
@@ -678,6 +758,9 @@ impl MarkbrewMcpServer {
             chunk_overlap: args.chunk_overlap,
             max_chars: args.max_chars,
             preserve_tables: args.preserve_tables,
+            hidden_policy: args.hidden_policy.as_deref(),
+            fail_on_hidden: args.fail_on_hidden,
+            exclude_notes: args.exclude_notes,
             text_only: false,
         }) {
             Ok(o) => o,
@@ -692,7 +775,7 @@ impl MarkbrewMcpServer {
         let preserve_tables = opts.preserve_tables;
         let output = match convert_file(&resolved, &opts) {
             Ok(out) => out,
-            Err(err) => return Ok(Self::tool_error(format!("文档转换失败：{err}"))),
+            Err(err) => return Ok(Self::format_convert_error(&err, "文档转换失败")),
         };
 
         match Self::format_tool_result(output_format, &output, preserve_tables) {
@@ -724,6 +807,9 @@ impl MarkbrewMcpServer {
             chunk_overlap: args.chunk_overlap,
             max_chars: args.max_chars,
             preserve_tables: args.preserve_tables,
+            hidden_policy: args.hidden_policy.as_deref(),
+            fail_on_hidden: args.fail_on_hidden,
+            exclude_notes: args.exclude_notes,
             text_only: true,
         }) {
             Ok(o) => o,
@@ -733,7 +819,7 @@ impl MarkbrewMcpServer {
         let preserve_tables = opts.preserve_tables;
         let output = match convert_bytes("inline", args.text.as_bytes(), &opts) {
             Ok(out) => out,
-            Err(err) => return Ok(Self::tool_error(format!("文本转换失败：{err}"))),
+            Err(err) => return Ok(Self::format_convert_error(&err, "文本转换失败")),
         };
 
         match Self::format_tool_result(output_format, &output, preserve_tables) {
@@ -929,7 +1015,11 @@ impl ServerHandler for MarkbrewMcpServer {
 }
 
 /// 启动 `stdio` 模式 MCP Server（铁律：`stdout` 仅输出 JSON-RPC 帧，诊断日志全部写入 `stderr`）。
-pub(crate) fn run_stdio_server(allow_roots: &[PathBuf], max_input_mb: usize) -> Result<()> {
+pub(crate) fn run_stdio_server(
+    allow_roots: &[PathBuf],
+    max_input_mb: usize,
+    allow_hidden_keep: bool,
+) -> Result<()> {
     let max_input_bytes = max_input_mb
         .checked_mul(1024 * 1024)
         .filter(|&n| n > 0)
@@ -942,7 +1032,7 @@ pub(crate) fn run_stdio_server(allow_roots: &[PathBuf], max_input_mb: usize) -> 
         );
     }
 
-    let server = MarkbrewMcpServer::new(guard, max_input_bytes);
+    let server = MarkbrewMcpServer::new(guard, max_input_bytes, allow_hidden_keep);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1056,5 +1146,73 @@ mod tests {
             .resolve_allowed_file("README.md")
             .expect_err("empty guard must reject");
         assert!(err.contains("allow-root"));
+    }
+
+    #[test]
+    fn rejects_hidden_policy_keep_unless_server_allows_it() {
+        let guard = RootGuard {
+            allowed_roots: Vec::new(),
+        };
+        let locked = MarkbrewMcpServer::new(guard.clone(), 1024 * 1024, false);
+        let err = locked
+            .build_pipeline_options(ConvertParams {
+                from: Some("html"),
+                pages: None,
+                strip_links: None,
+                clean_cn: None,
+                redact: None,
+                chunk_tokens: None,
+                chunk_overlap: None,
+                max_chars: None,
+                preserve_tables: None,
+                hidden_policy: Some("keep"),
+                fail_on_hidden: None,
+                exclude_notes: None,
+                text_only: true,
+            })
+            .expect_err("keep must be denied by default");
+        assert!(err.contains("--allow-hidden-keep"));
+
+        let unlocked = MarkbrewMcpServer::new(guard, 1024 * 1024, true);
+        let opts = unlocked
+            .build_pipeline_options(ConvertParams {
+                from: Some("html"),
+                pages: None,
+                strip_links: None,
+                clean_cn: None,
+                redact: None,
+                chunk_tokens: None,
+                chunk_overlap: None,
+                max_chars: None,
+                preserve_tables: None,
+                hidden_policy: Some("keep"),
+                fail_on_hidden: Some(true),
+                exclude_notes: Some(true),
+                text_only: true,
+            })
+            .expect("keep allowed with server flag");
+        assert_eq!(opts.hidden_policy, HiddenPolicy::Keep);
+        assert!(opts.fail_on_hidden);
+        assert!(opts.exclude_notes);
+    }
+
+    #[test]
+    fn formats_hidden_content_blocked_error_as_compact_json() {
+        let err = CoreError::HiddenContentDetected {
+            spec_count: 4,
+            heuristic_count: 2,
+            summary: String::from("no canary here"),
+        };
+        let res = MarkbrewMcpServer::format_convert_error(&err, "文档转换失败");
+        assert_eq!(res.is_error, Some(true));
+        let text = res.content[0]
+            .as_text()
+            .expect("text content block")
+            .text
+            .as_str();
+        let val: serde_json::Value = serde_json::from_str(text).expect("compact json");
+        assert_eq!(val["error_code"], "hidden_content_blocked");
+        assert_eq!(val["spec_items"], 4);
+        assert_eq!(val["heuristic_items"], 2);
     }
 }

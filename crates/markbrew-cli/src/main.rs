@@ -12,8 +12,8 @@ use anyhow::{Context, Result};
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 use markbrew_core::{
-    CoreError, FormatKind, Limits, PipelineOptions, PipelineOutput, TokenEncoding, convert_bytes,
-    convert_file,
+    CoreError, FormatKind, HiddenPolicy, Limits, PipelineOptions, PipelineOutput, TokenEncoding,
+    convert_bytes, convert_file,
 };
 
 use crate::batch::{render_output, run_directory_batch, write_all_stdout_safe};
@@ -27,6 +27,7 @@ const EXIT_RUNTIME_ERROR: u8 = 1;
 const EXIT_USAGE_OR_PARSE_ERROR: u8 = 2;
 const EXIT_UNSUPPORTED_OR_PROTECTED: u8 = 3;
 const EXIT_NEEDS_OCR: u8 = 4;
+const EXIT_HIDDEN_CONTENT_BLOCKED: u8 = 5;
 
 #[derive(Debug)]
 pub(crate) struct CliUsageError(pub(crate) String);
@@ -39,6 +40,27 @@ impl std::fmt::Display for CliUsageError {
 
 impl std::error::Error for CliUsageError {}
 
+/// 隐藏内容处理策略命令行枚举。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum HiddenPolicyArg {
+    /// 保留全部抽取内容，但仍统计并告警
+    Keep,
+    /// 隔离规范确定不可见项（默认），启发式可疑项保留并告警
+    Isolate,
+    /// 规范隐藏项与启发式可疑项一并隔离
+    Strict,
+}
+
+impl From<HiddenPolicyArg> for HiddenPolicy {
+    fn from(arg: HiddenPolicyArg) -> Self {
+        match arg {
+            HiddenPolicyArg::Keep => Self::Keep,
+            HiddenPolicyArg::Isolate => Self::Isolate,
+            HiddenPolicyArg::Strict => Self::Strict,
+        }
+    }
+}
+
 /// 内置场景净化与切块预设。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum Preset {
@@ -46,7 +68,7 @@ pub(crate) enum Preset {
     Llm,
     /// RAG 知识库切块：在 llm 基础上启用 YAML Frontmatter 与 512/64 语义切块
     Rag,
-    /// 安全分享/外部喂料：在 llm 基础上启用 6 类零正则离线脱敏
+    /// 安全分享/外部喂料：在 llm 基础上启用 6 类零正则离线脱敏（隐藏策略保持默认 isolate）
     Safe,
 }
 
@@ -58,8 +80,10 @@ struct ResolvedPipelineFlags {
     redact: bool,
     chunk_tokens: Option<usize>,
     chunk_overlap: usize,
+    hidden_policy: HiddenPolicy,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_preset_flags(
     preset: Option<Preset>,
     frontmatter: bool,
@@ -68,21 +92,46 @@ fn resolve_preset_flags(
     redact: bool,
     chunk_tokens: Option<usize>,
     chunk_overlap: Option<usize>,
+    hidden_policy: Option<HiddenPolicyArg>,
 ) -> ResolvedPipelineFlags {
-    let (p_frontmatter, p_strip_links, p_clean_cn, p_redact, p_chunk_tokens, p_chunk_overlap) =
-        match preset {
-            None => (false, false, false, false, None, None),
-            Some(Preset::Llm) => (false, true, true, false, None, None),
-            Some(Preset::Rag) => (
-                true,
-                true,
-                true,
-                false,
-                Some(RAG_PRESET_CHUNK_TOKENS),
-                Some(RAG_PRESET_CHUNK_OVERLAP),
-            ),
-            Some(Preset::Safe) => (false, true, true, true, None, None),
-        };
+    let (
+        p_frontmatter,
+        p_strip_links,
+        p_clean_cn,
+        p_redact,
+        p_chunk_tokens,
+        p_chunk_overlap,
+        p_hidden_policy,
+    ) = match preset {
+        None => (
+            false,
+            false,
+            false,
+            false,
+            None,
+            None,
+            HiddenPolicy::default(),
+        ),
+        Some(Preset::Llm) => (
+            false,
+            true,
+            true,
+            false,
+            None,
+            None,
+            HiddenPolicy::default(),
+        ),
+        Some(Preset::Rag) => (
+            true,
+            true,
+            true,
+            false,
+            Some(RAG_PRESET_CHUNK_TOKENS),
+            Some(RAG_PRESET_CHUNK_OVERLAP),
+            HiddenPolicy::default(),
+        ),
+        Some(Preset::Safe) => (false, true, true, true, None, None, HiddenPolicy::Isolate),
+    };
 
     let effective_chunk_tokens = chunk_tokens.or(p_chunk_tokens);
     // 仅在用户未显式覆盖 `--chunk-tokens` 时才自动带出预设的 overlap，避免手动调小上限时冲突报错。
@@ -99,6 +148,9 @@ fn resolve_preset_flags(
         redact: redact || p_redact,
         chunk_tokens: effective_chunk_tokens,
         chunk_overlap: effective_chunk_overlap,
+        hidden_policy: hidden_policy
+            .map(HiddenPolicy::from)
+            .unwrap_or(p_hidden_policy),
     }
 }
 
@@ -200,6 +252,22 @@ pub(crate) struct Cli {
     #[arg(long)]
     redact: bool,
 
+    /// 隐藏内容处理策略：keep / isolate（默认）/ strict
+    #[arg(long, value_enum, value_name = "POLICY")]
+    hidden_policy: Option<HiddenPolicyArg>,
+
+    /// 检测到拦截范围内隐藏内容时拒绝输出并返回退出码 5
+    #[arg(long)]
+    fail_on_hidden: bool,
+
+    /// 在 JSON 报告的 hidden findings 中附带预览片段（开启 `--redact` 时强制脱敏）
+    #[arg(long)]
+    show_hidden: bool,
+
+    /// 排除 PPTX 演讲者备注（默认保留）
+    #[arg(long)]
+    exclude_notes: bool,
+
     /// 输出 BPE Token 统计与主流模型上下文／费用估算（写入 stderr，不污染 stdout）
     #[arg(long)]
     tokens: bool,
@@ -250,6 +318,10 @@ pub(crate) struct McpArgs {
     /// 单次输入体积上限（单位：MiB，默认 64）
     #[arg(long, default_value_t = 64, value_name = "MIB")]
     max_input_mb: usize,
+
+    /// 允许 MCP 工具调用方显式将 `hidden_policy` 降级为 `keep`（默认禁止，防提示注入绕过隔离）
+    #[arg(long)]
+    allow_hidden_keep: bool,
 }
 
 fn main() -> ExitCode {
@@ -274,6 +346,9 @@ fn map_exit_code(err: &anyhow::Error) -> u8 {
         }
         if matches!(core_err, CoreError::NeedsOcr { .. }) {
             return EXIT_NEEDS_OCR;
+        }
+        if matches!(core_err, CoreError::HiddenContentDetected { .. }) {
+            return EXIT_HIDDEN_CONTENT_BLOCKED;
         }
         if matches!(
             core_err,
@@ -301,6 +376,7 @@ fn run(cli: &Cli) -> Result<()> {
         cli.redact,
         cli.chunk_tokens,
         cli.chunk_overlap,
+        cli.hidden_policy,
     );
 
     let format_override = match cli.from.as_deref() {
@@ -353,6 +429,10 @@ fn run(cli: &Cli) -> Result<()> {
         token_encoding,
         chunk_tokens: resolved.chunk_tokens,
         chunk_overlap: resolved.chunk_overlap,
+        hidden_policy: resolved.hidden_policy,
+        fail_on_hidden: cli.fail_on_hidden,
+        show_hidden: cli.show_hidden,
+        exclude_notes: cli.exclude_notes,
         limits: Limits {
             max_input_bytes,
             ..Limits::default()
@@ -419,7 +499,7 @@ fn run_completions(args: &CompletionsArgs) -> Result<()> {
 fn run_mcp(args: &McpArgs) -> Result<()> {
     #[cfg(feature = "mcp")]
     {
-        mcp::run_stdio_server(&args.allow_root, args.max_input_mb)
+        mcp::run_stdio_server(&args.allow_root, args.max_input_mb, args.allow_hidden_keep)
     }
     #[cfg(not(feature = "mcp"))]
     {
@@ -536,6 +616,28 @@ fn print_diagnostics(cli: &Cli, resolved: &ResolvedPipelineFlags, output: &Pipel
             redaction.total_redactions
         );
     }
+
+    if !cli.quiet {
+        if let Some(ref hidden) = output.report.hidden {
+            let mode_suffix = hidden
+                .body_filtering
+                .as_deref()
+                .map(|m| format!(" mode={m}"))
+                .unwrap_or_default();
+            eprintln!(
+                "[markbrew] hidden: policy={} spec={} isolated={} suspects={}{mode_suffix}",
+                hidden.policy.as_str(),
+                hidden.spec_detected_items,
+                hidden.isolated_items,
+                hidden.kept_suspect_items
+            );
+        }
+        if cli.show_hidden && cli.format != OutputFormat::Json {
+            eprintln!(
+                "hint: --show-hidden 预览片段仅在 --format json 报告中输出，Markdown/JSONL 正文不附隐藏原文。"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -544,15 +646,56 @@ mod tests {
 
     #[test]
     fn resolves_presets_and_explicit_overrides() {
-        let llm = resolve_preset_flags(Some(Preset::Llm), false, false, false, false, None, None);
+        let llm = resolve_preset_flags(
+            Some(Preset::Llm),
+            false,
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+        );
         assert!(llm.strip_links && llm.clean_cn && !llm.frontmatter && !llm.redact);
         assert_eq!(llm.chunk_tokens, None);
         assert_eq!(llm.chunk_overlap, 0);
+        assert_eq!(llm.hidden_policy, HiddenPolicy::Isolate);
 
-        let safe = resolve_preset_flags(Some(Preset::Safe), false, false, false, false, None, None);
+        let safe = resolve_preset_flags(
+            Some(Preset::Safe),
+            false,
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+        );
         assert!(safe.strip_links && safe.clean_cn && safe.redact && !safe.frontmatter);
+        assert_eq!(safe.hidden_policy, HiddenPolicy::Isolate);
 
-        let rag = resolve_preset_flags(Some(Preset::Rag), false, false, false, false, None, None);
+        let safe_keep = resolve_preset_flags(
+            Some(Preset::Safe),
+            false,
+            false,
+            false,
+            false,
+            None,
+            None,
+            Some(HiddenPolicyArg::Keep),
+        );
+        assert_eq!(safe_keep.hidden_policy, HiddenPolicy::Keep);
+
+        let rag = resolve_preset_flags(
+            Some(Preset::Rag),
+            false,
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+        );
         assert!(rag.strip_links && rag.clean_cn && rag.frontmatter && !rag.redact);
         assert_eq!(rag.chunk_tokens, Some(512));
         assert_eq!(rag.chunk_overlap, 64);
@@ -566,19 +709,49 @@ mod tests {
             false,
             Some(32),
             None,
+            None,
         );
         assert_eq!(rag_small.chunk_tokens, Some(32));
         assert_eq!(rag_small.chunk_overlap, 0);
 
         // 显式指定 `--chunk-overlap 0` 可关闭预设重叠
-        let rag_no_overlap =
-            resolve_preset_flags(Some(Preset::Rag), false, false, false, false, None, Some(0));
+        let rag_no_overlap = resolve_preset_flags(
+            Some(Preset::Rag),
+            false,
+            false,
+            false,
+            false,
+            None,
+            Some(0),
+            None,
+        );
         assert_eq!(rag_no_overlap.chunk_tokens, Some(512));
         assert_eq!(rag_no_overlap.chunk_overlap, 0);
 
         // 正向叠加 `--redact`
-        let rag_safe =
-            resolve_preset_flags(Some(Preset::Rag), false, false, false, true, None, None);
+        let rag_safe = resolve_preset_flags(
+            Some(Preset::Rag),
+            false,
+            false,
+            false,
+            true,
+            None,
+            None,
+            None,
+        );
         assert!(rag_safe.redact && rag_safe.frontmatter);
+    }
+
+    #[test]
+    fn maps_hidden_content_detected_to_exit_code_5_through_context() {
+        let base_err: anyhow::Error = CoreError::HiddenContentDetected {
+            spec_count: 2,
+            heuristic_count: 1,
+            summary: String::from("blocked"),
+        }
+        .into();
+        let wrapped = base_err.context("批处理快速失败：a.docx");
+        assert_eq!(map_exit_code(&wrapped), EXIT_HIDDEN_CONTENT_BLOCKED);
+        assert_eq!(EXIT_HIDDEN_CONTENT_BLOCKED, 5);
     }
 }

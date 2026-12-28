@@ -4,7 +4,8 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use clap::{Args, ValueEnum};
 use markbrew_core::{
-    FormatKind, InspectOptions, InspectReport, Limits, TokenEncoding, inspect_bytes, inspect_file,
+    FormatKind, InspectOptions, InspectReport, Limits, TokenEncoding, build_hidden_blocked_error,
+    inspect_bytes, inspect_file, should_fail_on_hidden,
 };
 
 use crate::{CliUsageError, read_stdin_limited, write_rendered};
@@ -35,7 +36,19 @@ pub(crate) struct InspectArgs {
     #[arg(long)]
     deep: bool,
 
-    /// 仅在 `--deep` 模式下执行离线脱敏计数（仅输出类别与数量，绝不回显原文）
+    /// 执行隐藏内容安全审计（全量扫描并报告规范/启发式计数，不回显正文）
+    #[arg(long)]
+    security: bool,
+
+    /// 仅在 `--security` 模式下附带预览片段（开启 `--redact` 时强制脱敏）
+    #[arg(long)]
+    show_hidden: bool,
+
+    /// 仅在 `--security` 模式下生效：检测到规范隐藏内容时照常输出报告并以退出码 5 退出
+    #[arg(long)]
+    fail_on_hidden: bool,
+
+    /// 仅在 `--deep` 或 `--security` 模式下执行离线脱敏（保护正文统计与预览片段）
     #[arg(long)]
     redact: bool,
 
@@ -53,9 +66,21 @@ pub(crate) struct InspectArgs {
 }
 
 pub(crate) fn run_inspect(args: &InspectArgs) -> Result<()> {
-    if args.redact && !args.deep {
+    if args.redact && !args.deep && !args.security {
         return Err(CliUsageError(String::from(
-            "`inspect --redact` 仅在配合 `--deep` 时生效。",
+            "`inspect --redact` 仅在配合 `--deep` 或 `--security` 时生效。",
+        ))
+        .into());
+    }
+    if args.show_hidden && !args.security {
+        return Err(CliUsageError(String::from(
+            "`inspect --show-hidden` 仅在配合 `--security` 时生效。",
+        ))
+        .into());
+    }
+    if args.fail_on_hidden && !args.security {
+        return Err(CliUsageError(String::from(
+            "`inspect --fail-on-hidden` 仅在配合 `--security` 时生效。",
         ))
         .into());
     }
@@ -82,6 +107,8 @@ pub(crate) fn run_inspect(args: &InspectArgs) -> Result<()> {
     let opts = InspectOptions {
         format_override,
         deep: args.deep,
+        security: args.security,
+        show_hidden: args.show_hidden,
         redact: args.redact,
         count_tokens: true,
         token_encoding,
@@ -128,6 +155,15 @@ pub(crate) fn run_inspect(args: &InspectArgs) -> Result<()> {
     };
 
     write_rendered(None, &rendered)?;
+
+    if args.fail_on_hidden
+        && let Some(ref sec) = report.security
+        && let Some(ref hidden) = sec.hidden
+        && should_fail_on_hidden(hidden, hidden.policy)
+    {
+        return Err(build_hidden_blocked_error(hidden).into());
+    }
+
     Ok(())
 }
 
@@ -218,6 +254,33 @@ pub(crate) fn render_inspect_text(report: &InspectReport) -> String {
             lines.push(String::from("outline:"));
             for entry in &deep.outline {
                 lines.push(format!("  - H{} {}", entry.level, entry.text));
+            }
+        }
+    }
+
+    if let Some(ref security) = report.security {
+        match security.hidden {
+            Some(ref hidden) => {
+                let mode_suffix = hidden
+                    .body_filtering
+                    .as_deref()
+                    .map(|m| format!(" mode={m}"))
+                    .unwrap_or_default();
+                lines.push(format!(
+                    "security: full_scan={} policy={} spec={} heuristic={} isolated={} suspects={}{mode_suffix}",
+                    security.full_scan,
+                    hidden.policy.as_str(),
+                    hidden.spec_detected_items,
+                    hidden.heuristic_detected_items,
+                    hidden.isolated_items,
+                    hidden.kept_suspect_items
+                ));
+            }
+            None => {
+                lines.push(format!(
+                    "security: full_scan={} hidden=none",
+                    security.full_scan
+                ));
             }
         }
     }

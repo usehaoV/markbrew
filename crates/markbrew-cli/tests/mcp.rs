@@ -440,3 +440,165 @@ fn mcp_without_allow_root_allows_text_but_rejects_file() {
         "expected warning on stderr: {stderr}"
     );
 }
+
+#[cfg(feature = "mcp")]
+#[test]
+fn mcp_stdio_visibility_guard_and_fail_on_hidden() {
+    let base = workspace_tmp_dir("mcp-visibility");
+    let html_path = base.join("hidden.html");
+    let html_content = "<html><body><p>PUBLIC_MCP</p><div hidden>MCP_CANARY</div></body></html>";
+    fs::write(&html_path, html_content).expect("write hidden.html");
+
+    let run_session = |extra_args: &[&str]| {
+        let mut cmd = Command::new(bin_path());
+        cmd.args(["mcp", "--allow-root", base.to_str().expect("utf8")])
+            .args(extra_args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().expect("spawn mcp");
+        let stdin = child.stdin.take().expect("stdin");
+        let stdout = child.stdout.take().expect("stdout");
+        (child, stdin, BufReader::new(stdout))
+    };
+    let send = |w: &mut std::process::ChildStdin, val: &Value| {
+        let line = serde_json::to_string(val).expect("json");
+        writeln!(w, "{line}").expect("write");
+        w.flush().expect("flush");
+    };
+    let recv = |r: &mut BufReader<std::process::ChildStdout>| -> Value {
+        let mut line = String::new();
+        let n = r.read_line(&mut line).expect("read");
+        assert!(n > 0, "unexpected EOF");
+        serde_json::from_str(line.trim()).expect("valid json-rpc")
+    };
+    let init = |stdin: &mut std::process::ChildStdin,
+                reader: &mut BufReader<std::process::ChildStdout>| {
+        send(
+            stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": { "name": "markbrew-test", "version": "0.1.0" }
+                }
+            }),
+        );
+        let _ = recv(reader);
+        send(
+            stdin,
+            &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        );
+    };
+
+    // 1. 默认服务端（未加 --allow-hidden-keep）
+    let (mut child, mut stdin, mut reader) = run_session(&[]);
+    init(&mut stdin, &mut reader);
+
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "convert_file",
+                "arguments": { "path": "hidden.html" }
+            }
+        }),
+    );
+    let iso_resp = recv(&mut reader);
+    assert_ne!(iso_resp["result"]["isError"], true);
+    let body = iso_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .replace("\\_", "_");
+    assert!(body.contains("PUBLIC_MCP"), "body: {body}");
+    assert!(!body.contains("MCP_CANARY"), "leaked canary: {body}");
+    let warn_block = iso_resp["result"]["content"][1]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        warn_block.contains("[markbrew visibility]"),
+        "warn_block: {warn_block}"
+    );
+    assert!(
+        !warn_block.contains("MCP_CANARY"),
+        "canary leaked in warning: {warn_block}"
+    );
+
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "convert_file",
+                "arguments": { "path": "hidden.html", "hidden_policy": "keep" }
+            }
+        }),
+    );
+    let keep_denied = recv(&mut reader);
+    assert_eq!(keep_denied["result"]["isError"], true);
+
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "convert_file",
+                "arguments": { "path": "hidden.html", "fail_on_hidden": true }
+            }
+        }),
+    );
+    let blocked = recv(&mut reader);
+    assert_eq!(blocked["result"]["isError"], true);
+    let blocked_text = blocked["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(!blocked_text.contains("MCP_CANARY"));
+    let blocked_json: Value = serde_json::from_str(blocked_text).expect("compact json error");
+    assert_eq!(blocked_json["error_code"], "hidden_content_blocked");
+    assert_eq!(blocked_json["spec_items"], 1);
+
+    drop(stdin);
+    let _ = child.wait().expect("wait mcp exit");
+
+    // 2. 服务端显式传 --allow-hidden-keep 时允许调用方传 keep
+    let (mut child2, mut stdin2, mut reader2) = run_session(&["--allow-hidden-keep"]);
+    init(&mut stdin2, &mut reader2);
+
+    send(
+        &mut stdin2,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "convert_text",
+                "arguments": {
+                    "text": html_content,
+                    "from": "html",
+                    "hidden_policy": "keep"
+                }
+            }
+        }),
+    );
+    let keep_ok = recv(&mut reader2);
+    assert_ne!(keep_ok["result"]["isError"], true);
+    let keep_body = keep_ok["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .replace("\\_", "_");
+    assert!(keep_body.contains("MCP_CANARY"), "keep_body: {keep_body}");
+
+    drop(stdin2);
+    let _ = child2.wait().expect("wait mcp2 exit");
+    let _ = fs::remove_dir_all(&base);
+}

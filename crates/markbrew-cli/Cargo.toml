@@ -1,12 +1,16 @@
 [package]
-name = "markbrew-cli"
+name = "markbrew"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license-file.workspace = true
 repository.workspace = true
-publish = false
-description = "CLI frontend for markbrew document-to-Markdown converter"
+readme = "../../README.en.md"
+description = "Pure-Rust offline document-to-Markdown CLI and stdio MCP server"
+keywords = ["markdown", "cli", "mcp", "pdf", "docx"]
+categories = ["command-line-utilities", "text-processing", "parsing"]
+exclude = ["tests/cli.rs"]
 
 [[bin]]
 name = "markbrew"
@@ -23,7 +27,7 @@ anyhow.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
 ignore.workspace = true
-markbrew-core = { path = "../markbrew-core", default-features = false }
+markbrew-core = { path = "../markbrew-core", version = "0.3.0", default-features = false }
 rayon.workspace = true
 rmcp = { workspace = true, optional = true }
 schemars = { workspace = true, optional = true }

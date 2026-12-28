@@ -1070,3 +1070,144 @@ fn cli_batch_dry_run_previews_without_creating_output_dir_and_rejects_single_fil
     assert!(help_text.contains("fish/completions"));
     assert!(help_text.contains("_markbrew"));
 }
+
+#[test]
+fn cli_html_visibility_policies_inspect_security_and_batch_exit_codes() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let tmp_dir = manifest_dir
+        .join("../../.tmp/tests")
+        .join(format!("a2-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+
+    let html_path = tmp_dir.join("hidden.html");
+    let html_content = "<html><body><p>PUBLIC_BODY</p><div hidden>SECRET_CANARY owner@example.com</div></body></html>";
+    std::fs::write(&html_path, html_content).expect("write html");
+    let html_arg = html_path.to_str().expect("utf8 path");
+
+    // 1. 默认 isolate：隔离隐藏内容并向 stderr 输出摘要（不含原文）
+    let out_iso = Command::new(bin_path())
+        .arg(html_arg)
+        .output()
+        .expect("run default isolate");
+    assert!(out_iso.status.success());
+    let iso_stdout = String::from_utf8_lossy(&out_iso.stdout).replace("\\_", "_");
+    let iso_stderr = String::from_utf8_lossy(&out_iso.stderr);
+    assert!(iso_stdout.contains("PUBLIC_BODY"), "got: {iso_stdout}");
+    assert!(!iso_stdout.contains("SECRET_CANARY"));
+    assert!(!iso_stderr.contains("SECRET_CANARY"));
+    assert!(iso_stderr.contains("hidden:"));
+
+    // 2. --hidden-policy keep：恢复全量输出
+    let out_keep = Command::new(bin_path())
+        .args([html_arg, "--hidden-policy", "keep"])
+        .output()
+        .expect("run keep policy");
+    assert!(out_keep.status.success());
+    let keep_stdout = String::from_utf8_lossy(&out_keep.stdout).replace("\\_", "_");
+    assert!(keep_stdout.contains("SECRET_CANARY"), "got: {keep_stdout}");
+
+    // 3. --fail-on-hidden：触发退出码 5，错误输出不含原文
+    let out_fail = Command::new(bin_path())
+        .args([html_arg, "--fail-on-hidden"])
+        .output()
+        .expect("run fail-on-hidden");
+    assert_eq!(out_fail.status.code(), Some(5));
+    let fail_stderr = String::from_utf8_lossy(&out_fail.stderr);
+    assert!(!fail_stderr.contains("SECRET_CANARY"));
+
+    // 4. --show-hidden --redact --format json：preview 必须脱敏且正文不含原文
+    let out_json = Command::new(bin_path())
+        .args([html_arg, "--show-hidden", "--redact", "--format", "json"])
+        .output()
+        .expect("run json show-hidden redact");
+    assert!(out_json.status.success());
+    let val: serde_json::Value = serde_json::from_slice(&out_json.stdout).expect("valid json");
+    assert!(
+        !val["markdown"]
+            .as_str()
+            .expect("markdown")
+            .replace("\\_", "_")
+            .contains("SECRET_CANARY")
+    );
+    assert_eq!(val["report"]["hidden"]["isolated_items"], 1);
+    let preview = val["report"]["hidden"]["findings"][0]["preview"]
+        .as_str()
+        .expect("preview");
+    assert!(preview.contains("[REDACTED:EMAIL]"));
+    assert!(!preview.contains("owner@example.com"));
+
+    // 5. inspect --security 默认退出 0；--fail-on-hidden 输出 JSON 并退出 5；--show-hidden 单独用退出 2
+    let insp_ok = Command::new(bin_path())
+        .args(["inspect", html_arg, "--security", "--format", "json"])
+        .output()
+        .expect("run inspect --security");
+    assert_eq!(insp_ok.status.code(), Some(0));
+    let insp_json: serde_json::Value = serde_json::from_slice(&insp_ok.stdout).expect("json");
+    assert_eq!(insp_json["security"]["full_scan"], true);
+    assert_eq!(insp_json["security"]["hidden"]["spec_detected_items"], 1);
+
+    let insp_fail = Command::new(bin_path())
+        .args([
+            "inspect",
+            html_arg,
+            "--security",
+            "--fail-on-hidden",
+            "--show-hidden",
+            "--redact",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run inspect --security --fail-on-hidden");
+    assert_eq!(insp_fail.status.code(), Some(5));
+    let insp_fail_json: serde_json::Value =
+        serde_json::from_slice(&insp_fail.stdout).expect("stdout json on exit 5");
+    assert_eq!(insp_fail_json["security"]["full_scan"], true);
+    let insp_preview = insp_fail_json["security"]["hidden"]["findings"][0]["preview"]
+        .as_str()
+        .expect("inspect preview");
+    assert!(insp_preview.contains("[REDACTED:EMAIL]"));
+    assert!(!insp_preview.contains("owner@example.com"));
+
+    let insp_bad = Command::new(bin_path())
+        .args(["inspect", html_arg, "--show-hidden"])
+        .output()
+        .expect("run inspect --show-hidden without --security");
+    assert_eq!(insp_bad.status.code(), Some(2));
+
+    // 6. batch 退出码：全隐藏拦截返回 5，混合失败返回 1，且失败文件不产出脏输出
+    let batch_all_hidden = tmp_dir.join("batch_all_hidden");
+    let batch_out1 = tmp_dir.join("batch_out1");
+    std::fs::create_dir_all(&batch_all_hidden).expect("create batch_all_hidden");
+    std::fs::write(batch_all_hidden.join("a.html"), html_content).expect("write a.html");
+    let b1 = Command::new(bin_path())
+        .args([
+            batch_all_hidden.to_str().expect("utf8"),
+            "--output-dir",
+            batch_out1.to_str().expect("utf8"),
+            "--fail-on-hidden",
+        ])
+        .output()
+        .expect("run batch all hidden");
+    assert_eq!(b1.status.code(), Some(5));
+    assert!(!batch_out1.join("a.md").exists());
+
+    let batch_mixed = tmp_dir.join("batch_mixed");
+    let batch_out2 = tmp_dir.join("batch_out2");
+    std::fs::create_dir_all(&batch_mixed).expect("create batch_mixed");
+    std::fs::write(batch_mixed.join("a.html"), html_content).expect("write a.html");
+    std::fs::write(batch_mixed.join("bad.docx"), b"not a zip").expect("write bad.docx");
+    let b2 = Command::new(bin_path())
+        .args([
+            batch_mixed.to_str().expect("utf8"),
+            "--output-dir",
+            batch_out2.to_str().expect("utf8"),
+            "--fail-on-hidden",
+        ])
+        .output()
+        .expect("run batch mixed");
+    assert_eq!(b2.status.code(), Some(1));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

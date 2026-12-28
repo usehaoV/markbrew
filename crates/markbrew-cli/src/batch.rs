@@ -214,9 +214,36 @@ pub fn run_directory_batch(cli: &Cli, input_dir: &Path, opts: &PipelineOptions) 
         );
     }
 
-    if let Some((first_source, first_err)) = failed_items.into_iter().next() {
+    if !failed_items.is_empty() {
+        let mut hidden_blocked_count = 0usize;
+        let mut total_spec = 0usize;
+        let mut total_heuristic = 0usize;
+        for (_, err) in &failed_items {
+            if let Some(CoreError::HiddenContentDetected {
+                spec_count,
+                heuristic_count,
+                ..
+            }) = err.downcast_ref::<CoreError>()
+            {
+                hidden_blocked_count += 1;
+                total_spec = total_spec.saturating_add(*spec_count);
+                total_heuristic = total_heuristic.saturating_add(*heuristic_count);
+            }
+        }
+
+        let (first_source, first_err) = failed_items.into_iter().next().expect("non-empty");
         if fail_fast {
             return Err(first_err.context(format!("批处理快速失败：{first_source}")));
+        }
+        if hidden_blocked_count == failed_count {
+            return Err(CoreError::HiddenContentDetected {
+                spec_count: total_spec,
+                heuristic_count: total_heuristic,
+                summary: format!(
+                    "批处理中有 {failed_count} 个文件触发隐藏内容策略拦截（首个失败：{first_source}）。"
+                ),
+            }
+            .into());
         }
         return Err(anyhow!(
             "批处理完成，但有 {failed_count} 个文件转换失败（首个失败：{first_source}）。"
