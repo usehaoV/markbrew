@@ -2,23 +2,36 @@ use std::collections::HashMap;
 use std::io::Cursor;
 
 use quick_xml::events::Event;
-use quick_xml::{Reader as XmlReader, XmlVersion};
+use quick_xml::name::ResolveResult;
+use quick_xml::{NsReader, Reader as XmlReader, XmlVersion};
 use zip::ZipArchive;
 
 use crate::error::CoreError;
-use crate::ir::{Block, Document, FormatKind};
+use crate::ir::{
+    Block, Document, FormatKind, HiddenAction, HiddenBasis, HiddenFinding, HiddenKind, HiddenPolicy,
+};
 use crate::limits::Limits;
 use crate::parser::zip_guard::{
     populate_ooxml_core_meta, preflight_zip_archive, read_zip_entry_string,
 };
 use crate::text::sanitize_source_name;
-use crate::traits::FormatParser;
+use crate::traits::{FormatParser, ParseContext};
 
 /// PowerPoint `.pptx` 离线解析器：按放映顺序提取每页标题、正文、多级列表、表格与演讲者备注至 `Document` IR。
 pub struct PptxParser;
 
 impl FormatParser for PptxParser {
     fn parse(&self, bytes: &[u8], name: &str, limits: &Limits) -> Result<Document, CoreError> {
+        self.parse_with_context(bytes, name, limits, &ParseContext::default())
+    }
+
+    fn parse_with_context(
+        &self,
+        bytes: &[u8],
+        name: &str,
+        limits: &Limits,
+        ctx: &ParseContext,
+    ) -> Result<Document, CoreError> {
         preflight_zip_archive(bytes, "ppt/presentation.xml", limits)?;
 
         let mut archive =
@@ -34,6 +47,7 @@ impl FormatParser for PptxParser {
             })?;
         let pres_rels_xml =
             read_zip_entry_string(&mut archive, "ppt/_rels/presentation.xml.rels", limits)?;
+        let slide_size = parse_slide_size(&pres_xml);
 
         let mut slide_paths = resolve_slide_paths(&pres_xml, pres_rels_xml.as_deref());
         if slide_paths.is_empty() {
@@ -42,6 +56,11 @@ impl FormatParser for PptxParser {
 
         let mut doc = Document::new(sanitize_source_name(name), FormatKind::Pptx, bytes.len());
         populate_ooxml_core_meta(&mut archive, limits, &mut doc.meta);
+        if slide_size.is_none() {
+            doc.meta.warnings.push(String::from(
+                "无法确定幻灯片画布尺寸（p:sldSz），已跳过画布外文本检测。",
+            ));
+        }
         if slide_paths.is_empty() {
             doc.meta
                 .warnings
@@ -49,7 +68,12 @@ impl FormatParser for PptxParser {
             return Ok(doc);
         }
 
+        let isolate_hidden = ctx.hidden_policy != HiddenPolicy::Keep;
         let mut rendered_slides = 0usize;
+        let mut isolated_hidden_slides = 0usize;
+        let mut excluded_notes_slides = 0usize;
+        let mut excluded_notes_chars = 0usize;
+
         for (idx, slide_path) in slide_paths.iter().enumerate() {
             let slide_num = idx + 1;
             let Some(slide_xml) = read_zip_entry_string(&mut archive, slide_path, limits)? else {
@@ -58,6 +82,21 @@ impl FormatParser for PptxParser {
                 ));
                 continue;
             };
+
+            let slide_hidden = is_slide_hidden(&slide_xml);
+            if slide_hidden && isolate_hidden {
+                isolated_hidden_slides += 1;
+                doc.pending_hidden.push(HiddenFinding {
+                    kind: HiddenKind::HiddenSlide,
+                    basis: HiddenBasis::SpecRule,
+                    action: HiddenAction::Isolated,
+                    count: 1,
+                    char_count: 0,
+                    location: format!("slide {slide_num} ({slide_path})"),
+                    preview: None,
+                });
+                continue;
+            }
 
             let rels_path = slide_rels_path(slide_path);
             let slide_rels = match read_zip_entry_string(&mut archive, &rels_path, limits)? {
@@ -81,8 +120,16 @@ impl FormatParser for PptxParser {
                 }
             }
 
-            let parsed =
-                parse_slide_xml(&slide_xml, &hyperlink_map, limits, &mut doc.meta.warnings)?;
+            let parsed = parse_slide_xml(
+                slide_num,
+                &slide_xml,
+                &hyperlink_map,
+                slide_size,
+                limits,
+                ctx,
+                &mut doc.meta.warnings,
+                &mut doc.pending_hidden,
+            )?;
             let notes_text = match notes_path.as_deref() {
                 Some(path) => match read_zip_entry_string(&mut archive, path, limits)? {
                     Some(xml) => parse_notes_xml(&xml)?,
@@ -91,8 +138,38 @@ impl FormatParser for PptxParser {
                 None => None,
             };
 
+            if slide_hidden {
+                let mut slide_chars = count_blocks_chars(&parsed.blocks);
+                if let Some(ref title) = parsed.title {
+                    slide_chars = slide_chars.saturating_add(title.chars().count());
+                }
+                if let Some(ref notes) = notes_text {
+                    slide_chars = slide_chars.saturating_add(notes.chars().count());
+                }
+                doc.pending_hidden.push(HiddenFinding {
+                    kind: HiddenKind::HiddenSlide,
+                    basis: HiddenBasis::SpecRule,
+                    action: HiddenAction::Kept,
+                    count: 1,
+                    char_count: slide_chars,
+                    location: format!("slide {slide_num} ({slide_path})"),
+                    preview: None,
+                });
+            }
+
+            let keep_notes = if ctx.exclude_notes {
+                if let Some(ref notes) = notes_text {
+                    excluded_notes_slides += 1;
+                    excluded_notes_chars = excluded_notes_chars
+                        .saturating_add(notes.chars().filter(|c| !c.is_whitespace()).count());
+                }
+                None
+            } else {
+                notes_text
+            };
+
             let has_content =
-                parsed.title.is_some() || !parsed.blocks.is_empty() || notes_text.is_some();
+                parsed.title.is_some() || !parsed.blocks.is_empty() || keep_notes.is_some();
             if !has_content {
                 continue;
             }
@@ -107,9 +184,20 @@ impl FormatParser for PptxParser {
             });
             doc.blocks.extend(parsed.blocks);
 
-            if let Some(notes) = notes_text {
+            if let Some(notes) = keep_notes {
                 doc.blocks.push(Block::Quote(format!("Notes:\n{notes}")));
             }
+        }
+
+        if isolated_hidden_slides > 0 {
+            doc.meta
+                .warnings
+                .push(format!("已隔离 {isolated_hidden_slides} 页隐藏幻灯片。"));
+        }
+        if excluded_notes_slides > 0 {
+            doc.meta.warnings.push(format!(
+                "已按选项排除 {excluded_notes_slides} 页演讲者备注（约 {excluded_notes_chars} 字符）。"
+            ));
         }
 
         doc.meta.section_count = rendered_slides;
@@ -120,6 +208,121 @@ impl FormatParser for PptxParser {
         }
 
         Ok(doc)
+    }
+}
+
+fn parse_slide_size(pres_xml: &str) -> Option<(i64, i64)> {
+    let mut reader = NsReader::from_str(pres_xml);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let Ok((resolved, ev)) = reader.read_resolved_event_into(&mut buf) else {
+            break;
+        };
+        let ns = classify_pptx_ns(&resolved);
+        match ev {
+            Event::Start(e) | Event::Empty(e)
+                if ns == PptxNs::Pml && e.local_name().as_ref() == "sldSz" =>
+            {
+                let cx = find_xml_attr(&e, "cx")?.trim().parse::<i64>().ok()?;
+                let cy = find_xml_attr(&e, "cy")?.trim().parse::<i64>().ok()?;
+                if cx > 0 && cy > 0 {
+                    return Some((cx, cy));
+                }
+                return None;
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn is_slide_hidden(slide_xml: &str) -> bool {
+    let mut reader = NsReader::from_str(slide_xml);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let Ok((resolved, ev)) = reader.read_resolved_event_into(&mut buf) else {
+            return false;
+        };
+        let ns = classify_pptx_ns(&resolved);
+        match ev {
+            Event::Start(e) | Event::Empty(e)
+                if ns == PptxNs::Pml && e.local_name().as_ref() == "sld" =>
+            {
+                return find_xml_attr(&e, "show").is_some_and(|v| {
+                    matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false")
+                });
+            }
+            Event::Start(_) | Event::Empty(_) | Event::Eof => return false,
+            _ => {}
+        }
+    }
+}
+
+fn count_blocks_chars(blocks: &[Block]) -> usize {
+    let mut total = 0usize;
+    for block in blocks {
+        match block {
+            Block::Heading { text, .. } | Block::Paragraph(text) | Block::Quote(text) => {
+                total = total.saturating_add(text.chars().count());
+            }
+            Block::List { items, .. } => {
+                for item in items {
+                    total = total.saturating_add(item.chars().count());
+                }
+            }
+            Block::Table { headers, rows } => {
+                for h in headers {
+                    total = total.saturating_add(h.chars().count());
+                }
+                for row in rows {
+                    for cell in row {
+                        total = total.saturating_add(cell.chars().count());
+                    }
+                }
+            }
+            Block::CodeBlock { code, .. } => {
+                total = total.saturating_add(code.chars().count());
+            }
+            Block::SectionBreak { .. } | Block::ThematicBreak => {}
+        }
+    }
+    total
+}
+
+fn is_attr_hidden_true(e: &quick_xml::events::BytesStart<'_>) -> bool {
+    find_xml_attr(e, "hidden")
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+}
+
+fn is_bbox_off_slide(
+    off: Option<(i64, i64)>,
+    ext: Option<(i64, i64)>,
+    slide_w: i64,
+    slide_h: i64,
+) -> bool {
+    let (Some((x, y)), Some((cx, cy))) = (off, ext) else {
+        return false;
+    };
+    if cx < 0 || cy < 0 {
+        return false;
+    }
+    x.saturating_add(cx) <= 0 || y.saturating_add(cy) <= 0 || x >= slide_w || y >= slide_h
+}
+
+fn append_pptx_preview(buf: &mut String, text: &str, max_chars: usize) {
+    let cur = buf.chars().count();
+    if cur >= max_chars {
+        return;
+    }
+    if !buf.is_empty() {
+        buf.push(' ');
+    }
+    let remain = max_chars.saturating_sub(buf.chars().count());
+    for ch in text.chars().take(remain) {
+        buf.push(ch);
     }
 }
 
@@ -267,24 +470,75 @@ struct ParsedSlide {
     blocks: Vec<Block>,
 }
 
+const MAX_XML_DEPTH: usize = 128;
+
+const PML_NS_TRANSITIONAL: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
+const PML_NS_STRICT: &str = "http://purl.oclc.org/ooxml/presentationml/main";
+const DML_NS_TRANSITIONAL: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+const DML_NS_STRICT: &str = "http://purl.oclc.org/ooxml/drawingml/main";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PptxNs {
+    Pml,
+    Dml,
+    Other,
+}
+
+fn classify_pptx_ns(resolved: &ResolveResult<'_>) -> PptxNs {
+    match resolved {
+        ResolveResult::Bound(ns) => match ns.as_ref() {
+            PML_NS_TRANSITIONAL | PML_NS_STRICT => PptxNs::Pml,
+            DML_NS_TRANSITIONAL | DML_NS_STRICT => PptxNs::Dml,
+            _ => PptxNs::Other,
+        },
+        ResolveResult::Unbound | ResolveResult::Unknown(_) => PptxNs::Other,
+    }
+}
+
+struct ShapeFrame {
+    shape_seq: usize,
+    ph_kind: PlaceholderKind,
+    in_tx_body: bool,
+    in_nv_sp_pr: bool,
+    in_sp_pr: bool,
+    in_xfrm: bool,
+    spec_hidden_shape: bool,
+    is_direct_child: bool,
+    xfrm_off: Option<(i64, i64)>,
+    xfrm_ext: Option<(i64, i64)>,
+    tiny_chars: usize,
+    tiny_preview: String,
+    paras: Vec<SlideParagraph>,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn parse_slide_xml(
+    slide_num: usize,
     xml: &str,
     hyperlink_map: &HashMap<String, String>,
+    slide_size: Option<(i64, i64)>,
     limits: &Limits,
+    ctx: &ParseContext,
     warnings: &mut Vec<String>,
+    pending_hidden: &mut Vec<HiddenFinding>,
 ) -> Result<ParsedSlide, CoreError> {
-    let mut reader = XmlReader::from_str(xml);
+    let mut reader = NsReader::from_str(xml);
     reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
+    let mut tag_stack: Vec<String> = Vec::new();
 
     let mut title: Option<String> = None;
     let mut blocks: Vec<Block> = Vec::new();
 
-    // 形状状态
-    let mut in_sp = false;
-    let mut ph_kind = PlaceholderKind::Body;
-    let mut in_tx_body = false;
-    let mut shape_paras: Vec<SlideParagraph> = Vec::new();
+    let isolate_hidden = ctx.hidden_policy != HiddenPolicy::Keep;
+    let strict_isolate = ctx.hidden_policy == HiddenPolicy::Strict;
+    let preview_cap = limits.max_hidden_preview_chars.saturating_mul(2).max(256);
+
+    // 形状帧栈（支持组合形状 p:grpSp 内嵌套多个 p:sp 互不覆盖，并传递组级 hidden）
+    let mut shape_stack: Vec<ShapeFrame> = Vec::new();
+    let mut group_hidden_stack: Vec<bool> = Vec::new();
+    let mut in_nv_grp_sp_pr = false;
+    let mut shape_seq = 0usize;
 
     // 表格状态
     let mut in_tbl = false;
@@ -304,39 +558,235 @@ fn parse_slide_xml(
     let mut run_bold = false;
     let mut run_italic = false;
     let mut run_mono = false;
+    let mut run_tiny_font = false;
     let mut run_hyperlink: Option<String> = None;
     let mut run_text = String::new();
 
     loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) => match e.local_name().as_ref() {
-                "sp" if !in_tbl => {
-                    in_sp = true;
-                    ph_kind = PlaceholderKind::Body;
-                    shape_paras.clear();
+        buf.clear();
+        let (resolved, ev) =
+            reader
+                .read_resolved_event_into(&mut buf)
+                .map_err(|err| CoreError::ParseError {
+                    format: "PPTX",
+                    detail: format!("幻灯片 XML 解析失败：{err}"),
+                })?;
+        let ns = classify_pptx_ns(&resolved);
+
+        match ev {
+            Event::Start(e) => {
+                if tag_stack.len() >= MAX_XML_DEPTH {
+                    return Err(CoreError::ParseError {
+                        format: "PPTX",
+                        detail: format!("XML 嵌套层级超过安全上限（{MAX_XML_DEPTH}）。"),
+                    });
                 }
-                "ph" if in_sp => {
-                    ph_kind = classify_placeholder(find_xml_attr(&e, "type").as_deref());
+                tag_stack.push(e.name().as_ref().to_string());
+                match (ns, e.local_name().as_ref()) {
+                    (PptxNs::Pml, "grpSp") if !in_tbl => {
+                        let inherited = group_hidden_stack.last().copied().unwrap_or(false);
+                        group_hidden_stack.push(inherited);
+                    }
+                    (PptxNs::Pml, "nvGrpSpPr") if shape_stack.is_empty() => {
+                        in_nv_grp_sp_pr = true;
+                    }
+                    (PptxNs::Pml, "sp") if !in_tbl => {
+                        shape_seq = shape_seq.saturating_add(1);
+                        let inherited_hidden = group_hidden_stack.last().copied().unwrap_or(false);
+                        let is_direct_child = group_hidden_stack.is_empty();
+                        shape_stack.push(ShapeFrame {
+                            shape_seq,
+                            ph_kind: PlaceholderKind::Body,
+                            in_tx_body: false,
+                            in_nv_sp_pr: false,
+                            in_sp_pr: false,
+                            in_xfrm: false,
+                            spec_hidden_shape: inherited_hidden,
+                            is_direct_child,
+                            xfrm_off: None,
+                            xfrm_ext: None,
+                            tiny_chars: 0,
+                            tiny_preview: String::new(),
+                            paras: Vec::new(),
+                        });
+                    }
+                    (PptxNs::Pml, "nvSpPr") => {
+                        if let Some(frame) = shape_stack.last_mut() {
+                            frame.in_nv_sp_pr = true;
+                        }
+                    }
+                    (PptxNs::Pml, "spPr") => {
+                        if let Some(frame) = shape_stack.last_mut() {
+                            frame.in_sp_pr = true;
+                        }
+                    }
+                    (PptxNs::Dml, "xfrm") => {
+                        if let Some(frame) = shape_stack.last_mut()
+                            && frame.in_sp_pr
+                        {
+                            frame.in_xfrm = true;
+                        }
+                    }
+                    (PptxNs::Dml, "off") => {
+                        if let Some(frame) = shape_stack.last_mut()
+                            && frame.in_xfrm
+                            && let (Some(x), Some(y)) = (
+                                find_xml_attr(&e, "x").and_then(|v| v.parse::<i64>().ok()),
+                                find_xml_attr(&e, "y").and_then(|v| v.parse::<i64>().ok()),
+                            )
+                        {
+                            frame.xfrm_off = Some((x, y));
+                        }
+                    }
+                    (PptxNs::Dml, "ext") => {
+                        if let Some(frame) = shape_stack.last_mut()
+                            && frame.in_xfrm
+                            && let (Some(cx), Some(cy)) = (
+                                find_xml_attr(&e, "cx").and_then(|v| v.parse::<i64>().ok()),
+                                find_xml_attr(&e, "cy").and_then(|v| v.parse::<i64>().ok()),
+                            )
+                        {
+                            frame.xfrm_ext = Some((cx, cy));
+                        }
+                    }
+                    (PptxNs::Pml, "cNvPr") => {
+                        if is_attr_hidden_true(&e) {
+                            if let Some(frame) = shape_stack.last_mut()
+                                && frame.in_nv_sp_pr
+                            {
+                                frame.spec_hidden_shape = true;
+                            } else if in_nv_grp_sp_pr
+                                && let Some(flag) = group_hidden_stack.last_mut()
+                            {
+                                *flag = true;
+                            }
+                        }
+                    }
+                    (PptxNs::Pml, "ph") => {
+                        if let Some(frame) = shape_stack.last_mut() {
+                            frame.ph_kind =
+                                classify_placeholder(find_xml_attr(&e, "type").as_deref());
+                        }
+                    }
+                    (PptxNs::Pml, "txBody") => {
+                        if let Some(frame) = shape_stack.last_mut() {
+                            frame.in_tx_body = true;
+                        }
+                    }
+                    (PptxNs::Dml, "tbl") => {
+                        in_tbl = true;
+                        table_rows.clear();
+                    }
+                    (PptxNs::Dml, "tr") if in_tbl => {
+                        cur_row.clear();
+                    }
+                    (PptxNs::Dml, "tc") if in_tbl => {
+                        in_tc = true;
+                        cell_paras.clear();
+                    }
+                    (PptxNs::Dml, "p")
+                        if in_tc || shape_stack.last().is_some_and(|f| f.in_tx_body) =>
+                    {
+                        cur_para = Some(SlideParagraph::default());
+                    }
+                    (PptxNs::Dml, "pPr") if cur_para.is_some() => {
+                        in_p_pr = true;
+                        if let Some(lvl_str) = find_xml_attr(&e, "lvl")
+                            && let Ok(lvl) = lvl_str.parse::<usize>()
+                            && let Some(p) = cur_para.as_mut()
+                        {
+                            p.list_level = lvl.min(4);
+                        }
+                    }
+                    (PptxNs::Dml, "buNone") if in_p_pr => {
+                        if let Some(p) = cur_para.as_mut() {
+                            p.bullet_none = true;
+                        }
+                    }
+                    (PptxNs::Dml, "buAutoNum") if in_p_pr => {
+                        if let Some(p) = cur_para.as_mut() {
+                            p.explicit_bullet = Some(true);
+                        }
+                    }
+                    (PptxNs::Dml, "buChar") if in_p_pr => {
+                        if let Some(p) = cur_para.as_mut() {
+                            p.explicit_bullet = Some(false);
+                        }
+                    }
+                    (PptxNs::Dml, "r") if cur_para.is_some() => {
+                        in_r = true;
+                        run_bold = false;
+                        run_italic = false;
+                        run_mono = false;
+                        run_tiny_font = false;
+                        run_hyperlink = None;
+                        run_text.clear();
+                    }
+                    (PptxNs::Dml, "rPr") if in_r => {
+                        in_r_pr = true;
+                        apply_run_pr_attrs(&e, &mut run_bold, &mut run_italic, &mut run_tiny_font);
+                    }
+                    (PptxNs::Dml, "latin" | "cs") if in_r_pr => {
+                        if let Some(face) = find_xml_attr(&e, "typeface")
+                            && is_monospace_font(&face)
+                        {
+                            run_mono = true;
+                        }
+                    }
+                    (PptxNs::Dml, "hlinkClick") if in_r_pr => {
+                        if let Some(rel_id) = find_rel_id_attr(&e)
+                            && let Some(url) = hyperlink_map.get(&rel_id)
+                        {
+                            run_hyperlink = Some(url.clone());
+                        }
+                    }
+                    (PptxNs::Dml, "t") if in_r => {
+                        in_t = true;
+                    }
+                    _ => {}
                 }
-                "txBody" if in_sp => {
-                    in_tx_body = true;
+            }
+            Event::Empty(e) => match (ns, e.local_name().as_ref()) {
+                (PptxNs::Dml, "off") => {
+                    if let Some(frame) = shape_stack.last_mut()
+                        && frame.in_xfrm
+                        && let (Some(x), Some(y)) = (
+                            find_xml_attr(&e, "x").and_then(|v| v.parse::<i64>().ok()),
+                            find_xml_attr(&e, "y").and_then(|v| v.parse::<i64>().ok()),
+                        )
+                    {
+                        frame.xfrm_off = Some((x, y));
+                    }
                 }
-                "tbl" => {
-                    in_tbl = true;
-                    table_rows.clear();
+                (PptxNs::Dml, "ext") => {
+                    if let Some(frame) = shape_stack.last_mut()
+                        && frame.in_xfrm
+                        && let (Some(cx), Some(cy)) = (
+                            find_xml_attr(&e, "cx").and_then(|v| v.parse::<i64>().ok()),
+                            find_xml_attr(&e, "cy").and_then(|v| v.parse::<i64>().ok()),
+                        )
+                    {
+                        frame.xfrm_ext = Some((cx, cy));
+                    }
                 }
-                "tr" if in_tbl => {
-                    cur_row.clear();
+                (PptxNs::Pml, "cNvPr") => {
+                    if is_attr_hidden_true(&e) {
+                        if let Some(frame) = shape_stack.last_mut()
+                            && frame.in_nv_sp_pr
+                        {
+                            frame.spec_hidden_shape = true;
+                        } else if in_nv_grp_sp_pr && let Some(flag) = group_hidden_stack.last_mut()
+                        {
+                            *flag = true;
+                        }
+                    }
                 }
-                "tc" if in_tbl => {
-                    in_tc = true;
-                    cell_paras.clear();
+                (PptxNs::Pml, "ph") => {
+                    if let Some(frame) = shape_stack.last_mut() {
+                        frame.ph_kind = classify_placeholder(find_xml_attr(&e, "type").as_deref());
+                    }
                 }
-                "p" if in_tx_body || in_tc => {
-                    cur_para = Some(SlideParagraph::default());
-                }
-                "pPr" if cur_para.is_some() => {
-                    in_p_pr = true;
+                (PptxNs::Dml, "pPr") if cur_para.is_some() => {
                     if let Some(lvl_str) = find_xml_attr(&e, "lvl")
                         && let Ok(lvl) = lvl_str.parse::<usize>()
                         && let Some(p) = cur_para.as_mut()
@@ -344,104 +794,46 @@ fn parse_slide_xml(
                         p.list_level = lvl.min(4);
                     }
                 }
-                "buNone" if in_p_pr => {
+                (PptxNs::Dml, "buNone") if in_p_pr => {
                     if let Some(p) = cur_para.as_mut() {
                         p.bullet_none = true;
                     }
                 }
-                "buAutoNum" if in_p_pr => {
+                (PptxNs::Dml, "buAutoNum") if in_p_pr => {
                     if let Some(p) = cur_para.as_mut() {
                         p.explicit_bullet = Some(true);
                     }
                 }
-                "buChar" if in_p_pr => {
+                (PptxNs::Dml, "buChar") if in_p_pr => {
                     if let Some(p) = cur_para.as_mut() {
                         p.explicit_bullet = Some(false);
                     }
                 }
-                "r" if cur_para.is_some() => {
-                    in_r = true;
-                    run_bold = false;
-                    run_italic = false;
-                    run_mono = false;
-                    run_hyperlink = None;
-                    run_text.clear();
+                (PptxNs::Dml, "rPr") if in_r => {
+                    apply_run_pr_attrs(&e, &mut run_bold, &mut run_italic, &mut run_tiny_font);
                 }
-                "rPr" if in_r => {
-                    in_r_pr = true;
-                    apply_run_pr_attrs(&e, &mut run_bold, &mut run_italic);
-                }
-                "latin" | "cs" if in_r_pr => {
+                (PptxNs::Dml, "latin" | "cs") if in_r_pr => {
                     if let Some(face) = find_xml_attr(&e, "typeface")
                         && is_monospace_font(&face)
                     {
                         run_mono = true;
                     }
                 }
-                "hlinkClick" if in_r_pr => {
+                (PptxNs::Dml, "hlinkClick") if in_r_pr => {
                     if let Some(rel_id) = find_rel_id_attr(&e)
                         && let Some(url) = hyperlink_map.get(&rel_id)
                     {
                         run_hyperlink = Some(url.clone());
                     }
                 }
-                "t" if in_r => {
-                    in_t = true;
-                }
-                _ => {}
-            },
-            Ok(Event::Empty(e)) => match e.local_name().as_ref() {
-                "ph" if in_sp => {
-                    ph_kind = classify_placeholder(find_xml_attr(&e, "type").as_deref());
-                }
-                "pPr" if cur_para.is_some() => {
-                    if let Some(lvl_str) = find_xml_attr(&e, "lvl")
-                        && let Ok(lvl) = lvl_str.parse::<usize>()
-                        && let Some(p) = cur_para.as_mut()
-                    {
-                        p.list_level = lvl.min(4);
-                    }
-                }
-                "buNone" if in_p_pr => {
-                    if let Some(p) = cur_para.as_mut() {
-                        p.bullet_none = true;
-                    }
-                }
-                "buAutoNum" if in_p_pr => {
-                    if let Some(p) = cur_para.as_mut() {
-                        p.explicit_bullet = Some(true);
-                    }
-                }
-                "buChar" if in_p_pr => {
-                    if let Some(p) = cur_para.as_mut() {
-                        p.explicit_bullet = Some(false);
-                    }
-                }
-                "rPr" if in_r => {
-                    apply_run_pr_attrs(&e, &mut run_bold, &mut run_italic);
-                }
-                "latin" | "cs" if in_r_pr => {
-                    if let Some(face) = find_xml_attr(&e, "typeface")
-                        && is_monospace_font(&face)
-                    {
-                        run_mono = true;
-                    }
-                }
-                "hlinkClick" if in_r_pr => {
-                    if let Some(rel_id) = find_rel_id_attr(&e)
-                        && let Some(url) = hyperlink_map.get(&rel_id)
-                    {
-                        run_hyperlink = Some(url.clone());
-                    }
-                }
-                "br" if cur_para.is_some() => {
+                (PptxNs::Dml, "br") if cur_para.is_some() => {
                     if in_r {
                         run_text.push('\n');
                     } else if let Some(p) = cur_para.as_mut() {
                         p.text.push('\n');
                     }
                 }
-                "tab" if cur_para.is_some() => {
+                (PptxNs::Dml, "tab") if cur_para.is_some() => {
                     if in_r {
                         run_text.push('\t');
                     } else if let Some(p) = cur_para.as_mut() {
@@ -450,11 +842,11 @@ fn parse_slide_xml(
                 }
                 _ => {}
             },
-            Ok(Event::Text(e)) if in_t => {
+            Event::Text(e) if in_t => {
                 let decoded = e.xml_content(XmlVersion::Implicit1_0);
                 run_text.push_str(&decoded);
             }
-            Ok(Event::GeneralRef(e)) if in_t => {
+            Event::GeneralRef(e) if in_t => {
                 if let Ok(Some(ch)) = e.resolve_char_ref() {
                     run_text.push(ch);
                 } else {
@@ -464,85 +856,238 @@ fn parse_slide_xml(
                     }
                 }
             }
-            Ok(Event::End(e)) => match e.local_name().as_ref() {
-                "t" => in_t = false,
-                "rPr" => in_r_pr = false,
-                "r" if in_r => {
-                    in_r = false;
-                    let mut styled = format_pptx_run(&run_text, run_bold, run_italic, run_mono);
-                    if let Some(url) = run_hyperlink.take() {
-                        let label = styled.trim();
-                        if !label.is_empty() {
-                            styled = format!("[{label}]({url})");
-                        }
-                    }
-                    if let Some(p) = cur_para.as_mut() {
-                        p.text.push_str(&styled);
-                    }
-                    run_text.clear();
+            Event::End(e) => {
+                let name_buf = e.name();
+                let qname = name_buf.as_ref();
+                if tag_stack.last().is_some_and(|open| open.as_str() == qname) {
+                    tag_stack.pop();
                 }
-                "pPr" => in_p_pr = false,
-                "p" => {
-                    if let Some(p) = cur_para.take() {
-                        let trimmed = p.text.trim();
-                        if !trimmed.is_empty() {
-                            if in_tc {
-                                cell_paras.push(trimmed.to_string());
-                            } else if in_tx_body {
-                                shape_paras.push(p);
+                match (ns, e.local_name().as_ref()) {
+                    (PptxNs::Dml, "t") => in_t = false,
+                    (PptxNs::Dml, "rPr") => in_r_pr = false,
+                    (PptxNs::Dml, "r") if in_r => {
+                        in_r = false;
+                        let trimmed_run = run_text.trim();
+                        let mut skip_run = false;
+                        if run_tiny_font && !trimmed_run.is_empty() && !in_tc {
+                            if let Some(frame) = shape_stack.last_mut()
+                                && !frame.spec_hidden_shape
+                            {
+                                frame.tiny_chars =
+                                    frame.tiny_chars.saturating_add(trimmed_run.chars().count());
+                                if ctx.capture_hidden_preview {
+                                    append_pptx_preview(
+                                        &mut frame.tiny_preview,
+                                        trimmed_run,
+                                        preview_cap,
+                                    );
+                                }
+                            }
+                            if strict_isolate {
+                                skip_run = true;
+                            }
+                        }
+
+                        if !skip_run {
+                            let mut styled =
+                                format_pptx_run(&run_text, run_bold, run_italic, run_mono);
+                            if let Some(url) = run_hyperlink.take() {
+                                let label = styled.trim();
+                                if !label.is_empty() {
+                                    styled = format!("[{label}]({url})");
+                                }
+                            }
+                            if let Some(p) = cur_para.as_mut() {
+                                p.text.push_str(&styled);
+                            }
+                        } else {
+                            run_hyperlink = None;
+                        }
+                        run_text.clear();
+                    }
+                    (PptxNs::Dml, "pPr") => in_p_pr = false,
+                    (PptxNs::Dml, "p") => {
+                        if let Some(p) = cur_para.take() {
+                            let trimmed = p.text.trim();
+                            if !trimmed.is_empty() {
+                                if in_tc {
+                                    cell_paras.push(trimmed.to_string());
+                                } else if let Some(frame) = shape_stack.last_mut()
+                                    && frame.in_tx_body
+                                {
+                                    frame.paras.push(p);
+                                }
                             }
                         }
                     }
-                }
-                "tc" if in_tbl => {
-                    in_tc = false;
-                    if cur_row.len() < limits.max_table_cols {
-                        cur_row.push(cell_paras.join("\n"));
-                    } else {
-                        truncated_cols = true;
-                    }
-                    cell_paras.clear();
-                }
-                "tr" if in_tbl => {
-                    if !cur_row.is_empty() {
-                        if table_rows.len() < limits.max_table_rows {
-                            table_rows.push(std::mem::take(&mut cur_row));
+                    (PptxNs::Dml, "tc") if in_tbl => {
+                        in_tc = false;
+                        if cur_row.len() < limits.max_table_cols {
+                            cur_row.push(cell_paras.join("\n"));
                         } else {
-                            truncated_rows = true;
-                            cur_row.clear();
+                            truncated_cols = true;
+                        }
+                        cell_paras.clear();
+                    }
+                    (PptxNs::Dml, "tr") if in_tbl => {
+                        if !cur_row.is_empty() {
+                            if table_rows.len() < limits.max_table_rows {
+                                table_rows.push(std::mem::take(&mut cur_row));
+                            } else {
+                                truncated_rows = true;
+                                cur_row.clear();
+                            }
                         }
                     }
-                }
-                "tbl" if in_tbl => {
-                    in_tbl = false;
-                    if !table_rows.is_empty() {
-                        let mut iter = table_rows.drain(..);
-                        if let Some(headers) = iter.next() {
-                            blocks.push(Block::Table {
-                                headers,
-                                rows: iter.collect(),
-                            });
+                    (PptxNs::Dml, "tbl") if in_tbl => {
+                        in_tbl = false;
+                        if !table_rows.is_empty() {
+                            let mut iter = table_rows.drain(..);
+                            if let Some(headers) = iter.next() {
+                                blocks.push(Block::Table {
+                                    headers,
+                                    rows: iter.collect(),
+                                });
+                            }
                         }
                     }
+                    (PptxNs::Pml, "nvSpPr") => {
+                        if let Some(frame) = shape_stack.last_mut() {
+                            frame.in_nv_sp_pr = false;
+                        }
+                    }
+                    (PptxNs::Pml, "spPr") => {
+                        if let Some(frame) = shape_stack.last_mut() {
+                            frame.in_sp_pr = false;
+                        }
+                    }
+                    (PptxNs::Dml, "xfrm") => {
+                        if let Some(frame) = shape_stack.last_mut() {
+                            frame.in_xfrm = false;
+                        }
+                    }
+                    (PptxNs::Pml, "nvGrpSpPr") if shape_stack.is_empty() => {
+                        in_nv_grp_sp_pr = false;
+                    }
+                    (PptxNs::Pml, "grpSp") if !in_tbl => {
+                        group_hidden_stack.pop();
+                    }
+                    (PptxNs::Pml, "txBody") => {
+                        if let Some(frame) = shape_stack.last_mut() {
+                            frame.in_tx_body = false;
+                        }
+                    }
+                    (PptxNs::Pml, "sp") if !in_tbl => {
+                        if let Some(mut frame) = shape_stack.pop() {
+                            let is_off_slide = frame.is_direct_child
+                                && !frame.spec_hidden_shape
+                                && slide_size.is_some_and(|(sw, sh)| {
+                                    is_bbox_off_slide(frame.xfrm_off, frame.xfrm_ext, sw, sh)
+                                });
+                            let frame_text: String = frame
+                                .paras
+                                .iter()
+                                .map(|p| p.text.trim())
+                                .filter(|s| !s.is_empty())
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            let frame_chars = frame_text.chars().count();
+
+                            if frame.spec_hidden_shape {
+                                if frame_chars > 0 {
+                                    let preview = if ctx.capture_hidden_preview {
+                                        let mut buf = String::new();
+                                        append_pptx_preview(&mut buf, &frame_text, preview_cap);
+                                        (!buf.is_empty()).then_some(buf)
+                                    } else {
+                                        None
+                                    };
+                                    pending_hidden.push(HiddenFinding {
+                                        kind: HiddenKind::HiddenShape,
+                                        basis: HiddenBasis::SpecRule,
+                                        action: if isolate_hidden {
+                                            HiddenAction::Isolated
+                                        } else {
+                                            HiddenAction::Kept
+                                        },
+                                        count: 1,
+                                        char_count: frame_chars,
+                                        location: format!(
+                                            "slide {slide_num} shape #{}",
+                                            frame.shape_seq
+                                        ),
+                                        preview,
+                                    });
+                                }
+                                if isolate_hidden {
+                                    continue;
+                                }
+                            } else if is_off_slide {
+                                if frame_chars > 0 {
+                                    let preview = if ctx.capture_hidden_preview {
+                                        let mut buf = String::new();
+                                        append_pptx_preview(&mut buf, &frame_text, preview_cap);
+                                        (!buf.is_empty()).then_some(buf)
+                                    } else {
+                                        None
+                                    };
+                                    let action = match ctx.hidden_policy {
+                                        HiddenPolicy::Keep => HiddenAction::Kept,
+                                        HiddenPolicy::Isolate => HiddenAction::KeptSuspect,
+                                        HiddenPolicy::Strict => HiddenAction::Isolated,
+                                    };
+                                    pending_hidden.push(HiddenFinding {
+                                        kind: HiddenKind::OffSlideText,
+                                        basis: HiddenBasis::Heuristic,
+                                        action,
+                                        count: 1,
+                                        char_count: frame_chars,
+                                        location: format!(
+                                            "slide {slide_num} shape #{} (off-slide)",
+                                            frame.shape_seq
+                                        ),
+                                        preview,
+                                    });
+                                }
+                                if strict_isolate {
+                                    continue;
+                                }
+                            } else if frame.tiny_chars > 0 {
+                                let action = match ctx.hidden_policy {
+                                    HiddenPolicy::Keep => HiddenAction::Kept,
+                                    HiddenPolicy::Isolate => HiddenAction::KeptSuspect,
+                                    HiddenPolicy::Strict => HiddenAction::Isolated,
+                                };
+                                pending_hidden.push(HiddenFinding {
+                                    kind: HiddenKind::TinyFontText,
+                                    basis: HiddenBasis::Heuristic,
+                                    action,
+                                    count: 1,
+                                    char_count: frame.tiny_chars,
+                                    location: format!(
+                                        "slide {slide_num} shape #{} (tiny-font)",
+                                        frame.shape_seq
+                                    ),
+                                    preview: (ctx.capture_hidden_preview
+                                        && !frame.tiny_preview.is_empty())
+                                    .then_some(frame.tiny_preview),
+                                });
+                            }
+
+                            flush_shape_paragraphs(
+                                frame.ph_kind,
+                                &mut frame.paras,
+                                &mut title,
+                                &mut blocks,
+                            );
+                        }
+                    }
+                    _ => {}
                 }
-                "txBody" => in_tx_body = false,
-                "sp" if in_sp => {
-                    in_sp = false;
-                    in_tx_body = false;
-                    flush_shape_paragraphs(ph_kind, &mut shape_paras, &mut title, &mut blocks);
-                }
-                _ => {}
-            },
-            Ok(Event::Eof) => break,
-            Err(err) => {
-                return Err(CoreError::ParseError {
-                    format: "PPTX",
-                    detail: format!("幻灯片 XML 解析失败：{err}"),
-                });
             }
+            Event::Eof => break,
             _ => {}
         }
-        buf.clear();
     }
 
     if truncated_rows {
@@ -762,12 +1307,20 @@ fn classify_placeholder(ph_type: Option<&str>) -> PlaceholderKind {
     }
 }
 
-fn apply_run_pr_attrs(e: &quick_xml::events::BytesStart<'_>, bold: &mut bool, italic: &mut bool) {
+fn apply_run_pr_attrs(
+    e: &quick_xml::events::BytesStart<'_>,
+    bold: &mut bool,
+    italic: &mut bool,
+    tiny_font: &mut bool,
+) {
     if let Some(b) = find_xml_attr(e, "b") {
         *bold = !matches!(b.to_ascii_lowercase().as_str(), "0" | "false");
     }
     if let Some(i) = find_xml_attr(e, "i") {
         *italic = !matches!(i.to_ascii_lowercase().as_str(), "0" | "false");
+    }
+    if let Some(sz) = find_xml_attr(e, "sz").and_then(|v| v.trim().parse::<u32>().ok()) {
+        *tiny_font = sz < 150;
     }
 }
 
@@ -1039,5 +1592,305 @@ mod tests {
             .parse(&bomb, "bomb.pptx", &limits)
             .expect_err("zip bomb should be blocked");
         assert!(matches!(err, CoreError::SecurityLimitExceeded(_)));
+    }
+
+    #[test]
+    fn group_shape_preserves_nested_shapes_without_overwrite() {
+        let pres_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst>
+</p:presentation>"#;
+        let pres_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+</Relationships>"#;
+        let slide1_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+       xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree>
+    <p:grpSp>
+      <p:sp><p:txBody><a:p><a:r><a:t>Shape A</a:t></a:r></a:p></p:txBody></p:sp>
+      <p:sp><p:txBody><a:p><a:r><a:t>Shape B</a:t></a:r></a:p></p:txBody></p:sp>
+      <p:grpSp>
+        <p:sp><p:txBody><a:p><a:r><a:t>Nested Shape C</a:t></a:r></a:p></p:txBody></p:sp>
+      </p:grpSp>
+    </p:grpSp>
+  </p:spTree></p:cSld>
+</p:sld>"#;
+        let bytes = make_zip(&[
+            ("ppt/presentation.xml", pres_xml.as_bytes()),
+            ("ppt/_rels/presentation.xml.rels", pres_rels.as_bytes()),
+            ("ppt/slides/slide1.xml", slide1_xml.as_bytes()),
+        ]);
+        let doc = PptxParser
+            .parse(&bytes, "group.pptx", &Limits::default())
+            .expect("pptx parses");
+        assert!(
+            doc.blocks
+                .contains(&Block::Paragraph(String::from("Shape A")))
+        );
+        assert!(
+            doc.blocks
+                .contains(&Block::Paragraph(String::from("Shape B")))
+        );
+        assert!(
+            doc.blocks
+                .contains(&Block::Paragraph(String::from("Nested Shape C")))
+        );
+    }
+
+    #[test]
+    fn parses_strict_ooxml_namespace_pptx() {
+        let pres_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<p:presentation xmlns:p="http://purl.oclc.org/ooxml/presentationml/main"
+                xmlns:r="http://purl.oclc.org/ooxml/officeDocument/relationships">
+  <p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst>
+</p:presentation>"#;
+        let pres_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/slide" Target="slides/slide1.xml"/>
+</Relationships>"#;
+        let slide1_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<p:sld xmlns:p="http://purl.oclc.org/ooxml/presentationml/main"
+       xmlns:a="http://purl.oclc.org/ooxml/drawingml/main">
+  <p:cSld><p:spTree>
+    <p:sp><p:txBody><a:p><a:r><a:t>Strict Slide Text</a:t></a:r></a:p></p:txBody></p:sp>
+  </p:spTree></p:cSld>
+</p:sld>"#;
+        let bytes = make_zip(&[
+            ("ppt/presentation.xml", pres_xml.as_bytes()),
+            ("ppt/_rels/presentation.xml.rels", pres_rels.as_bytes()),
+            ("ppt/slides/slide1.xml", slide1_xml.as_bytes()),
+        ]);
+        let doc = PptxParser
+            .parse(&bytes, "strict.pptx", &Limits::default())
+            .expect("strict pptx parses");
+        assert!(
+            doc.blocks
+                .contains(&Block::Paragraph(String::from("Strict Slide Text")))
+        );
+    }
+
+    #[test]
+    fn rejects_excessive_xml_depth_in_pptx() {
+        let pres_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst>
+</p:presentation>"#;
+        let pres_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+</Relationships>"#;
+        let mut slide = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree>"#,
+        );
+        for _ in 0..130 {
+            slide.push_str("<p:grpSp>");
+        }
+        slide.push_str("<p:sp><p:txBody><a:p><a:r><a:t>deep</a:t></a:r></a:p></p:txBody></p:sp>");
+        for _ in 0..130 {
+            slide.push_str("</p:grpSp>");
+        }
+        slide.push_str("</p:spTree></p:cSld></p:sld>");
+
+        let bytes = make_zip(&[
+            ("ppt/presentation.xml", pres_xml.as_bytes()),
+            ("ppt/_rels/presentation.xml.rels", pres_rels.as_bytes()),
+            ("ppt/slides/slide1.xml", slide.as_bytes()),
+        ]);
+        let err = PptxParser
+            .parse(&bytes, "deep.pptx", &Limits::default())
+            .expect_err("deep pptx must fail");
+        match err {
+            CoreError::ParseError { format, detail } => {
+                assert_eq!(format, "PPTX");
+                assert!(detail.contains("128"), "unexpected detail: {detail}");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn isolates_hidden_slide_hidden_shape_and_hidden_group_preserving_numbers() {
+        let pres_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <p:sldIdLst>
+    <p:sldId id="256" r:id="rId1"/>
+    <p:sldId id="257" r:id="rId2"/>
+    <p:sldId id="258" r:id="rId3"/>
+  </p:sldIdLst>
+  <p:sldSz cx="9144000" cy="6858000"/>
+</p:presentation>"#;
+        let pres_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide3.xml"/>
+</Relationships>"#;
+        let slide1 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+       xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree>
+    <p:sp><p:txBody><a:p><a:r><a:t>SLIDE1_OK</a:t></a:r></a:p></p:txBody></p:sp>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="2" name="h" hidden="1"/></p:nvSpPr>
+      <p:txBody><a:p><a:r><a:t>HID_SHAPE</a:t></a:r></a:p></p:txBody>
+    </p:sp>
+    <p:grpSp>
+      <p:nvGrpSpPr><p:cNvPr id="3" name="g" hidden="true"/></p:nvGrpSpPr>
+      <p:sp><p:txBody><a:p><a:r><a:t>HID_GROUP_CHILD</a:t></a:r></a:p></p:txBody></p:sp>
+    </p:grpSp>
+  </p:spTree></p:cSld>
+</p:sld>"#;
+        let slide2 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+       xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" show="0">
+  <p:cSld><p:spTree>
+    <p:sp><p:txBody><a:p><a:r><a:t>HID_SLIDE_BODY</a:t></a:r></a:p></p:txBody></p:sp>
+  </p:spTree></p:cSld>
+</p:sld>"#;
+        let slide2_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdN" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide2.xml"/>
+</Relationships>"#;
+        let notes2 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+         xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>HID_SLIDE_NOTE</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld>
+</p:notes>"#;
+        let slide3 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+       xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree>
+    <p:sp><p:txBody><a:p><a:r><a:t>SLIDE3_OK</a:t></a:r></a:p></p:txBody></p:sp>
+  </p:spTree></p:cSld>
+</p:sld>"#;
+
+        let bytes = make_zip(&[
+            ("ppt/presentation.xml", pres_xml.as_bytes()),
+            ("ppt/_rels/presentation.xml.rels", pres_rels.as_bytes()),
+            ("ppt/slides/slide1.xml", slide1.as_bytes()),
+            ("ppt/slides/slide2.xml", slide2.as_bytes()),
+            ("ppt/slides/_rels/slide2.xml.rels", slide2_rels.as_bytes()),
+            ("ppt/notesSlides/notesSlide2.xml", notes2.as_bytes()),
+            ("ppt/slides/slide3.xml", slide3.as_bytes()),
+        ]);
+
+        let doc = PptxParser
+            .parse_with_context(
+                &bytes,
+                "deck.pptx",
+                &Limits::default(),
+                &ParseContext::default(),
+            )
+            .expect("pptx isolate");
+        let rendered = format!("{:?}", doc.blocks);
+        assert!(rendered.contains("SLIDE1_OK"));
+        assert!(rendered.contains("Slide 3"));
+        assert!(!rendered.contains("Slide 2"));
+        assert!(rendered.contains("SLIDE3_OK"));
+        for secret in [
+            "HID_SHAPE",
+            "HID_GROUP_CHILD",
+            "HID_SLIDE_BODY",
+            "HID_SLIDE_NOTE",
+        ] {
+            assert!(!rendered.contains(secret), "leaked {secret}");
+        }
+        assert_eq!(doc.meta.section_count, 2);
+        assert_eq!(doc.pending_hidden.len(), 3);
+        assert!(
+            doc.pending_hidden.iter().all(|f| {
+                f.basis == HiddenBasis::SpecRule && f.action == HiddenAction::Isolated
+            })
+        );
+        assert!(doc.meta.warnings.iter().any(|w| w.contains("隐藏幻灯片")));
+    }
+
+    #[test]
+    fn pptx_heuristics_and_exclude_notes() {
+        let pres_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst>
+  <p:sldSz cx="9144000" cy="6858000"/>
+</p:presentation>"#;
+        let pres_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+</Relationships>"#;
+        let slide1 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+       xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree>
+    <p:sp>
+      <p:spPr><a:xfrm><a:off x="-5000000" y="100"/><a:ext cx="1000000" cy="500000"/></a:xfrm></p:spPr>
+      <p:txBody><a:p><a:r><a:t>OFF_SLIDE_TXT</a:t></a:r></a:p></p:txBody>
+    </p:sp>
+    <p:sp>
+      <p:spPr><a:xfrm><a:off x="-100000" y="100"/><a:ext cx="1000000" cy="500000"/></a:xfrm></p:spPr>
+      <p:txBody><a:p><a:r><a:t>PARTIAL_BLEED_OK</a:t></a:r></a:p></p:txBody>
+    </p:sp>
+    <p:sp>
+      <p:txBody><a:p><a:r><a:rPr sz="100"/><a:t>TINY_SLIDE_TXT</a:t></a:r></a:p></p:txBody>
+    </p:sp>
+    <p:sp>
+      <p:txBody><a:p><a:r><a:rPr><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill></a:rPr><a:t>WHITE_DARK_CARD_OK</a:t></a:r></a:p></p:txBody>
+    </p:sp>
+  </p:spTree></p:cSld>
+</p:sld>"#;
+        let slide1_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdN" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml"/>
+</Relationships>"#;
+        let notes1 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+         xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>SPEAKER_NOTE</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld>
+</p:notes>"#;
+
+        let bytes = make_zip(&[
+            ("ppt/presentation.xml", pres_xml.as_bytes()),
+            ("ppt/_rels/presentation.xml.rels", pres_rels.as_bytes()),
+            ("ppt/slides/slide1.xml", slide1.as_bytes()),
+            ("ppt/slides/_rels/slide1.xml.rels", slide1_rels.as_bytes()),
+            ("ppt/notesSlides/notesSlide1.xml", notes1.as_bytes()),
+        ]);
+
+        let iso_ctx = ParseContext {
+            exclude_notes: true,
+            ..ParseContext::default()
+        };
+        let iso = PptxParser
+            .parse_with_context(&bytes, "heur.pptx", &Limits::default(), &iso_ctx)
+            .expect("pptx iso");
+        let iso_rendered = format!("{:?}", iso.blocks);
+        assert!(iso_rendered.contains("PARTIAL_BLEED_OK"));
+        assert!(iso_rendered.contains("WHITE_DARK_CARD_OK"));
+        assert!(iso_rendered.contains("OFF_SLIDE_TXT"));
+        assert!(iso_rendered.contains("TINY_SLIDE_TXT"));
+        assert!(!iso_rendered.contains("SPEAKER_NOTE"));
+        assert!(iso.meta.warnings.iter().any(|w| w.contains("演讲者备注")));
+        assert_eq!(iso.pending_hidden.len(), 2);
+        assert!(iso.pending_hidden.iter().all(|f| {
+            f.basis == HiddenBasis::Heuristic && f.action == HiddenAction::KeptSuspect
+        }));
+
+        let strict_ctx = ParseContext {
+            hidden_policy: HiddenPolicy::Strict,
+            ..ParseContext::default()
+        };
+        let strict = PptxParser
+            .parse_with_context(&bytes, "heur.pptx", &Limits::default(), &strict_ctx)
+            .expect("pptx strict");
+        let strict_rendered = format!("{:?}", strict.blocks);
+        assert!(strict_rendered.contains("PARTIAL_BLEED_OK"));
+        assert!(strict_rendered.contains("WHITE_DARK_CARD_OK"));
+        assert!(strict_rendered.contains("SPEAKER_NOTE"));
+        assert!(!strict_rendered.contains("OFF_SLIDE_TXT"));
+        assert!(!strict_rendered.contains("TINY_SLIDE_TXT"));
     }
 }

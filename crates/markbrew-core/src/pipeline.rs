@@ -5,14 +5,15 @@ use std::time::Instant;
 use crate::chunker::{ChunkOptions, chunk_document};
 use crate::emitter::markdown::MarkdownEmitter;
 use crate::error::CoreError;
-use crate::ir::{Chunk, Document, FormatKind, PipelineReport};
+use crate::hidden::{build_hidden_blocked_error, should_fail_on_hidden, summarize_hidden};
+use crate::ir::{Chunk, Document, FormatKind, HiddenPolicy, PipelineReport};
 use crate::limits::Limits;
-use crate::parser::parse_by_format_with_pages;
+use crate::parser::parse_by_format_with_context;
 use crate::parser::pdf::parse_page_ranges;
 use crate::sniffer::detect_format;
 use crate::text::sha256_hex;
 use crate::tokens::{TokenEncoding, meter_tokens};
-use crate::traits::{Emitter, TransformPass};
+use crate::traits::{Emitter, ParseContext, TransformPass};
 use crate::transform::cn_format::{CnFormatOptions, CnFormatPass};
 use crate::transform::redact::RedactPass;
 use crate::transform::strip_links::StripLinksPass;
@@ -32,6 +33,10 @@ pub struct PipelineOptions {
     pub token_encoding: TokenEncoding,
     pub chunk_tokens: Option<usize>,
     pub chunk_overlap: usize,
+    pub hidden_policy: HiddenPolicy,
+    pub fail_on_hidden: bool,
+    pub show_hidden: bool,
+    pub exclude_notes: bool,
     pub limits: Limits,
 }
 
@@ -50,6 +55,10 @@ impl Default for PipelineOptions {
             token_encoding: TokenEncoding::default(),
             chunk_tokens: None,
             chunk_overlap: 0,
+            hidden_policy: HiddenPolicy::default(),
+            fail_on_hidden: false,
+            show_hidden: false,
+            exclude_notes: false,
             limits: Limits::default(),
         }
     }
@@ -91,15 +100,37 @@ pub fn convert_bytes(
         None => None,
     };
     let format = detect_format(source_name, bytes, opts.format_override)?;
-    let mut doc = parse_by_format_with_pages(
+    let parse_ctx = ParseContext {
+        hidden_policy: opts.hidden_policy,
+        capture_hidden_preview: opts.show_hidden,
+        exclude_notes: opts.exclude_notes,
+    };
+    let mut doc = parse_by_format_with_context(
         format,
         bytes,
         source_name,
         &opts.limits,
         parsed_pages.as_deref(),
+        &parse_ctx,
     )?;
     doc.meta.sha256 = Some(sha256_hex(bytes));
     let mut report = PipelineReport::default();
+
+    // 在任何正文 Pass / Chunk 之前结算隐藏发现并执行 `--fail-on-hidden` 拦截，避免无效计算与原文泄漏。
+    let pending_hidden = std::mem::take(&mut doc.pending_hidden);
+    let hidden_summary = summarize_hidden(
+        pending_hidden,
+        opts.hidden_policy,
+        opts.redact,
+        &opts.limits,
+    );
+    if opts.fail_on_hidden
+        && let Some(ref summary) = hidden_summary
+        && should_fail_on_hidden(summary, opts.hidden_policy)
+    {
+        return Err(build_hidden_blocked_error(summary));
+    }
+    report.hidden = hidden_summary;
 
     // 按固定语义顺序执行 TransformPass：剥离外链 -> 中文排版净化 -> 隐私脱敏
     if opts.strip_links {
@@ -244,6 +275,22 @@ mod tests {
                 actual: 16
             }
         ));
+    }
+
+    #[test]
+    fn json_emitter_omits_hidden_field_for_clean_document() {
+        let out = convert_bytes(
+            "clean.txt",
+            b"Hello clean world",
+            &PipelineOptions::default(),
+        )
+        .expect("clean pipeline");
+        assert!(out.report.hidden.is_none());
+        let json_str = crate::emitter::json::JsonEmitter::default()
+            .emit(&out.document, out.chunks.as_deref(), &out.report)
+            .expect("emit json");
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).expect("valid json");
+        assert!(parsed["report"].get("hidden").is_none());
     }
 
     #[test]

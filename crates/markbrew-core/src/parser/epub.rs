@@ -8,10 +8,10 @@ use zip::ZipArchive;
 use crate::error::CoreError;
 use crate::ir::{Block, Document, FormatKind};
 use crate::limits::Limits;
-use crate::parser::html::{convert_html_to_blocks, extract_html_title};
+use crate::parser::html::{convert_html_to_blocks_with_ctx, extract_html_title};
 use crate::parser::zip_guard::{preflight_zip_archive, read_zip_entry_string};
 use crate::text::sanitize_source_name;
-use crate::traits::FormatParser;
+use crate::traits::{FormatParser, ParseContext};
 
 const MAX_XML_DEPTH: usize = 128;
 
@@ -20,6 +20,16 @@ pub struct EpubParser;
 
 impl FormatParser for EpubParser {
     fn parse(&self, bytes: &[u8], name: &str, limits: &Limits) -> Result<Document, CoreError> {
+        self.parse_with_context(bytes, name, limits, &ParseContext::default())
+    }
+
+    fn parse_with_context(
+        &self,
+        bytes: &[u8],
+        name: &str,
+        limits: &Limits,
+        ctx: &ParseContext,
+    ) -> Result<Document, CoreError> {
         preflight_zip_archive(bytes, "META-INF/container.xml", limits)?;
 
         let mut archive =
@@ -67,7 +77,12 @@ impl FormatParser for EpubParser {
                 continue;
             };
 
-            let chapter_blocks = convert_html_to_blocks(&xhtml)?;
+            let (chapter_blocks, mut chapter_findings) =
+                convert_html_to_blocks_with_ctx(&xhtml, limits, ctx)?;
+            for finding in &mut chapter_findings {
+                finding.location = format!("{chapter_path}: {}", finding.location);
+            }
+            doc.pending_hidden.extend(chapter_findings);
             if chapter_blocks.is_empty() {
                 continue;
             }
@@ -473,6 +488,54 @@ mod tests {
         assert_eq!(
             resolve_safe_zip_path("OEBPS", "../shared/ch1.xhtml").expect("valid relative"),
             "shared/ch1.xhtml"
+        );
+    }
+
+    #[test]
+    fn epub_isolates_hidden_html_in_chapter_with_chapter_location() {
+        let bytes = build_zip(&[
+            ("mimetype", b"application/epub+zip"),
+            (
+                "META-INF/container.xml",
+                br#"<?xml version="1.0"?>
+                <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                  <rootfiles>
+                    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+                  </rootfiles>
+                </container>"#,
+            ),
+            (
+                "OEBPS/content.opf",
+                br#"<?xml version="1.0"?>
+                <package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+                  <manifest>
+                    <item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+                  </manifest>
+                  <spine><itemref idref="ch1"/></spine>
+                </package>"#,
+            ),
+            (
+                "OEBPS/text/ch1.xhtml",
+                br#"<html><body><p>VISIBLE_CH</p><div hidden>EPUB_CANARY</div></body></html>"#,
+            ),
+        ]);
+
+        let doc = EpubParser
+            .parse_with_context(
+                &bytes,
+                "book.epub",
+                &Limits::default(),
+                &ParseContext::default(),
+            )
+            .expect("epub parses");
+        let rendered = format!("{:?}", doc.blocks).replace("\\\\_", "_");
+        assert!(rendered.contains("VISIBLE_CH"), "got: {rendered}");
+        assert!(!rendered.contains("EPUB_CANARY"));
+        assert_eq!(doc.pending_hidden.len(), 1);
+        assert!(
+            doc.pending_hidden[0]
+                .location
+                .starts_with("OEBPS/text/ch1.xhtml:")
         );
     }
 }

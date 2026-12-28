@@ -118,11 +118,146 @@ pub enum Block {
     ThematicBreak,
 }
 
+/// 隐藏内容处理策略（CLI 参数名 `--hidden-policy`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HiddenPolicy {
+    /// 输出全部抽取内容（保留隐藏项），但仍记录隐藏统计并在 stderr / MCP warnings 提醒。
+    Keep,
+    /// 隔离规范确定不可见项（SpecRule）；版式启发式可疑项（Heuristic）保留在正文但报告计数并告警。
+    #[default]
+    Isolate,
+    /// 规范确定不可见项与启发式可疑项一并隔离。
+    Strict,
+}
+
+impl HiddenPolicy {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Keep => "keep",
+            Self::Isolate => "isolate",
+            Self::Strict => "strict",
+        }
+    }
+
+    #[must_use]
+    pub fn parse_label(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "keep" => Some(Self::Keep),
+            "isolate" => Some(Self::Isolate),
+            "strict" => Some(Self::Strict),
+            _ => None,
+        }
+    }
+}
+
+/// 隐藏内容判定依据。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HiddenBasis {
+    /// 规范明确声明不可见（vanish、hidden sheet/row/col、display:none、render_mode 3/7、show=0 等）。
+    SpecRule,
+    /// 依赖版式或视觉推断（画板外坐标、极小字号、白字等），存在误报可能。
+    Heuristic,
+}
+
+/// 隐藏内容最终处置动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HiddenAction {
+    /// 保留在正文中。
+    Kept,
+    /// 保留在正文中但属可疑提示（Isolate 模式下的 Heuristic）。
+    KeptSuspect,
+    /// 已从正文隔离，仅出现在统计报告中。
+    Isolated,
+}
+
+/// 隐藏内容通道类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HiddenKind {
+    HiddenRun,
+    WhiteFontText,
+    TinyFontText,
+    HiddenSheet,
+    HiddenRow,
+    HiddenColumn,
+    HiddenSlide,
+    HiddenShape,
+    OffSlideText,
+    HiddenHtmlElement,
+    PdfInvisibleMode,
+    PdfClippedText,
+    PdfOffPageText,
+}
+
+impl HiddenKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HiddenRun => "hidden_run",
+            Self::WhiteFontText => "white_font_text",
+            Self::TinyFontText => "tiny_font_text",
+            Self::HiddenSheet => "hidden_sheet",
+            Self::HiddenRow => "hidden_row",
+            Self::HiddenColumn => "hidden_column",
+            Self::HiddenSlide => "hidden_slide",
+            Self::HiddenShape => "hidden_shape",
+            Self::OffSlideText => "off_slide_text",
+            Self::HiddenHtmlElement => "hidden_html_element",
+            Self::PdfInvisibleMode => "pdf_invisible_mode",
+            Self::PdfClippedText => "pdf_clipped_text",
+            Self::PdfOffPageText => "pdf_off_page_text",
+        }
+    }
+}
+
+/// 单类位置的聚合记录。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HiddenFinding {
+    pub kind: HiddenKind,
+    pub basis: HiddenBasis,
+    pub action: HiddenAction,
+    pub count: usize,
+    pub char_count: usize,
+    /// 仅含位置元数据，绝不含隐藏原文；长度截断至 120 字符。
+    pub location: String,
+    /// 仅显式 `--show-hidden` 时填充；开启 `--redact` 时一律先脱敏。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+}
+
+/// 隐藏内容汇总报告（分项记录超上限省略数以保证账目严格闭合）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HiddenSummary {
+    pub policy: HiddenPolicy,
+    pub spec_detected_items: usize,
+    pub spec_detected_chars: usize,
+    pub heuristic_detected_items: usize,
+    pub isolated_items: usize,
+    pub isolated_chars: usize,
+    pub kept_suspect_items: usize,
+    pub omitted_isolated_items: usize,
+    pub omitted_isolated_chars: usize,
+    pub omitted_suspect_items: usize,
+    pub omitted_suspect_chars: usize,
+    pub findings_truncated: bool,
+    /// 正文过滤模式标记（当前仅 PDF 在 `isolate`/`strict` 遇到无法安全剥离的隐藏层时填 `"audit_only"`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_filtering: Option<String>,
+    pub findings: Vec<HiddenFinding>,
+}
+
 /// 统一文档中间表示（Document IR）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Document {
     pub meta: DocMeta,
     pub blocks: Vec<Block>,
+    /// 解析器到 Pipeline 的内部隐藏发现传递通道（Pipeline 汇总后清空，不污染常规输出）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_hidden: Vec<HiddenFinding>,
 }
 
 impl Document {
@@ -142,6 +277,7 @@ impl Document {
                 warnings: Vec::new(),
             },
             blocks: Vec::new(),
+            pending_hidden: Vec::new(),
         }
     }
 
@@ -237,4 +373,6 @@ pub struct PipelineReport {
     pub cn_format: Option<CnFormatStats>,
     pub redaction: Option<RedactionReport>,
     pub tokens: Option<TokenReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<HiddenSummary>,
 }

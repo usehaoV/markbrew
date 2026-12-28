@@ -1,6 +1,7 @@
 pub mod chunker;
 pub mod emitter;
 pub mod error;
+pub mod hidden;
 pub mod inspect;
 pub mod ir;
 pub mod limits;
@@ -17,19 +18,21 @@ pub use emitter::json::JsonEmitter;
 pub use emitter::jsonl::JsonlEmitter;
 pub use emitter::markdown::MarkdownEmitter;
 pub use error::CoreError;
+pub use hidden::{build_hidden_blocked_error, should_fail_on_hidden, summarize_hidden};
 pub use inspect::{
-    InspectDeepInfo, InspectOptions, InspectReport, OutlineEntry, PdfInspectInfo, ZipInspectInfo,
-    inspect_bytes, inspect_file,
+    InspectDeepInfo, InspectOptions, InspectReport, OutlineEntry, PdfInspectInfo,
+    SecurityInspectInfo, ZipInspectInfo, inspect_bytes, inspect_file,
 };
 pub use ir::{
-    Block, Chunk, CnFormatStats, DocMeta, Document, FormatKind, ModelEstimate, PipelineReport,
+    Block, Chunk, CnFormatStats, DocMeta, Document, FormatKind, HiddenAction, HiddenBasis,
+    HiddenFinding, HiddenKind, HiddenPolicy, HiddenSummary, ModelEstimate, PipelineReport,
     RedactionFinding, RedactionReport, TokenReport,
 };
 pub use limits::Limits;
 pub use parser::pdf::{PageRange, parse_page_ranges};
 pub use pipeline::{PipelineOptions, PipelineOutput, convert_bytes, convert_file};
 pub use tokens::{TokenEncoding, count_tokens_for_chunking, meter_tokens};
-pub use traits::{Emitter, FormatParser, TransformPass};
+pub use traits::{Emitter, FormatParser, ParseContext, TransformPass};
 pub use transform::cn_format::{CnFormatOptions, CnFormatPass, format_chinese_text};
 pub use transform::redact::{RedactPass, redact_sensitive_data};
 pub use transform::strip_links::{StripLinksPass, strip_markdown_links};

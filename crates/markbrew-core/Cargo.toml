@@ -2,11 +2,14 @@
 name = "markbrew-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license-file.workspace = true
 repository.workspace = true
-publish = false
+readme = "../../README.en.md"
 description = "Core offline document-to-Markdown parsers, IR, LLM transform passes, and token metering"
+keywords = ["markdown", "pdf", "docx", "llm", "offline"]
+categories = ["text-processing", "parsing"]
 
 [features]
 default = ["tokens", "pdf"]
@@ -19,6 +22,8 @@ chardetng.workspace = true
 csv.workspace = true
 encoding_rs.workspace = true
 htmd.workspace = true
+html5ever.workspace = true
+markup5ever_rcdom.workspace = true
 pdf_oxide = { workspace = true, optional = true }
 quick-xml.workspace = true
 serde.workspace = true

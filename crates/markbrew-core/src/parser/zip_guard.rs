@@ -162,6 +162,35 @@ pub fn read_zip_entry_string(
         })
 }
 
+/// 纯内存规范化 OOXML 内部相对路径（支持 `../` 与前导 `/`），拒绝越界目录穿越。
+pub(crate) fn resolve_ooxml_part_path(base_dir: &str, target: &str) -> Option<String> {
+    let cleaned = target.replace('\\', "/");
+    if cleaned.is_empty() {
+        return None;
+    }
+
+    let mut parts: Vec<&str> = if cleaned.starts_with('/') {
+        Vec::new()
+    } else {
+        base_dir.split('/').filter(|s| !s.is_empty()).collect()
+    };
+
+    for seg in cleaned.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
 /// 从 OOXML `docProps/core.xml` 中提取标题、作者与创建日期（缺失或异常时静默跳过）。
 pub fn populate_ooxml_core_meta(
     archive: &mut ZipArchive<Cursor<&[u8]>>,

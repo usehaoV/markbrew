@@ -15,6 +15,12 @@ pub struct Limits {
     pub max_table_cols: usize,
     /// 可选输出最大字符数（默认 `None` 不截断）。
     pub max_output_chars: Option<usize>,
+    /// 隐藏内容明细数组最大保留条数（默认 512；超出部分仍计入总数量与 omitted 分项）。
+    pub max_hidden_findings: usize,
+    /// 单条隐藏预览片段最大字符数（默认 160）。
+    pub max_hidden_preview_chars: usize,
+    /// 单文档隐藏预览片段累计最大字符数（默认 32,768）。
+    pub max_hidden_preview_total_chars: usize,
 }
 
 impl Default for Limits {
@@ -27,6 +33,9 @@ impl Default for Limits {
             max_table_rows: 10_000,
             max_table_cols: 128,
             max_output_chars: None,
+            max_hidden_findings: 512,
+            max_hidden_preview_chars: 160,
+            max_hidden_preview_total_chars: 32_768,
         }
     }
 }

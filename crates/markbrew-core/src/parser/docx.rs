@@ -2,23 +2,36 @@ use std::collections::HashMap;
 use std::io::Cursor;
 
 use quick_xml::events::Event;
-use quick_xml::{Reader as XmlReader, XmlVersion};
+use quick_xml::name::ResolveResult;
+use quick_xml::{NsReader, Reader as XmlReader, XmlVersion};
 use zip::ZipArchive;
 
 use crate::error::CoreError;
-use crate::ir::{Block, Document, FormatKind};
+use crate::ir::{
+    Block, Document, FormatKind, HiddenAction, HiddenBasis, HiddenFinding, HiddenKind, HiddenPolicy,
+};
 use crate::limits::Limits;
 use crate::parser::zip_guard::{
     populate_ooxml_core_meta, preflight_zip_archive, read_zip_entry_string,
 };
 use crate::text::sanitize_source_name;
-use crate::traits::FormatParser;
+use crate::traits::{FormatParser, ParseContext};
 
 /// Word `.docx` 离线解析器：提取标题、行内格式、关系表超链接、有序／无序列表与表格至 `Document` IR。
 pub struct DocxParser;
 
 impl FormatParser for DocxParser {
     fn parse(&self, bytes: &[u8], name: &str, limits: &Limits) -> Result<Document, CoreError> {
+        self.parse_with_context(bytes, name, limits, &ParseContext::default())
+    }
+
+    fn parse_with_context(
+        &self,
+        bytes: &[u8],
+        name: &str,
+        limits: &Limits,
+        ctx: &ParseContext,
+    ) -> Result<Document, CoreError> {
         preflight_zip_archive(bytes, "word/document.xml", limits)?;
 
         let mut archive =
@@ -46,7 +59,7 @@ impl FormatParser for DocxParser {
 
         let mut doc = Document::new(sanitize_source_name(name), FormatKind::Docx, bytes.len());
         populate_ooxml_core_meta(&mut archive, limits, &mut doc.meta);
-        parse_docx_document_xml(&doc_xml, &rels_map, &ordered_nums, limits, &mut doc)?;
+        parse_docx_document_xml(&doc_xml, &rels_map, &ordered_nums, limits, ctx, &mut doc)?;
         Ok(doc)
     }
 }
@@ -217,282 +230,1248 @@ fn is_truthy_word_flag(val: Option<String>) -> bool {
     }
 }
 
+const MAX_XML_DEPTH: usize = 128;
+const MAX_ALT_CONTENT_EVENTS: usize = 50_000;
+
+const WORD_NS_TRANSITIONAL: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+const WORD_NS_STRICT: &str = "http://purl.oclc.org/ooxml/wordprocessingml/main";
+const MATH_NS_TRANSITIONAL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/math";
+const MATH_NS_STRICT: &str = "http://purl.oclc.org/ooxml/officeDocument/math";
+const MC_NS: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DocxNs {
+    Word,
+    Math,
+    Mc,
+    Other,
+}
+
+fn classify_docx_ns(resolved: &ResolveResult<'_>) -> DocxNs {
+    match resolved {
+        ResolveResult::Bound(ns) => match ns.as_ref() {
+            WORD_NS_TRANSITIONAL | WORD_NS_STRICT => DocxNs::Word,
+            MATH_NS_TRANSITIONAL | MATH_NS_STRICT => DocxNs::Math,
+            MC_NS => DocxNs::Mc,
+            _ => DocxNs::Other,
+        },
+        ResolveResult::Unbound | ResolveResult::Unknown(_) => DocxNs::Other,
+    }
+}
+
+#[derive(Debug, Clone)]
+enum BufferedDocxEvent {
+    Start {
+        ns: DocxNs,
+        local: String,
+        attrs: Vec<(String, String)>,
+    },
+    Empty {
+        ns: DocxNs,
+        local: String,
+        attrs: Vec<(String, String)>,
+    },
+    End {
+        ns: DocxNs,
+        local: String,
+    },
+    Text(String),
+}
+
+impl BufferedDocxEvent {
+    fn attr(&self, local_name: &str) -> Option<&str> {
+        let attrs = match self {
+            Self::Start { attrs, .. } | Self::Empty { attrs, .. } => attrs,
+            _ => return None,
+        };
+        attrs
+            .iter()
+            .find(|(k, _)| k == local_name)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+#[derive(Default)]
+struct HiddenBucket {
+    char_count: usize,
+    preview: String,
+}
+
+impl HiddenBucket {
+    fn record(&mut self, text: &str, capture_preview: bool, preview_cap: usize) {
+        self.char_count = self.char_count.saturating_add(text.chars().count());
+        if capture_preview && self.preview.chars().count() < preview_cap {
+            if !self.preview.is_empty() {
+                self.preview.push(' ');
+            }
+            let remain = preview_cap.saturating_sub(self.preview.chars().count());
+            for ch in text.chars().take(remain) {
+                self.preview.push(ch);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct ParaHiddenAccum {
+    vanish: HiddenBucket,
+    web_hidden: HiddenBucket,
+    white_font: HiddenBucket,
+    tiny_font: HiddenBucket,
+}
+
+impl ParaHiddenAccum {
+    fn flush_into(
+        self,
+        out: &mut Vec<HiddenFinding>,
+        base_location: &str,
+        policy: HiddenPolicy,
+        capture_preview: bool,
+    ) {
+        let spec_action = match policy {
+            HiddenPolicy::Keep => HiddenAction::Kept,
+            HiddenPolicy::Isolate | HiddenPolicy::Strict => HiddenAction::Isolated,
+        };
+        let heuristic_action = match policy {
+            HiddenPolicy::Keep => HiddenAction::Kept,
+            HiddenPolicy::Isolate => HiddenAction::KeptSuspect,
+            HiddenPolicy::Strict => HiddenAction::Isolated,
+        };
+        let entries = [
+            (
+                self.vanish,
+                HiddenKind::HiddenRun,
+                HiddenBasis::SpecRule,
+                spec_action,
+                base_location.to_string(),
+            ),
+            (
+                self.web_hidden,
+                HiddenKind::HiddenRun,
+                HiddenBasis::Heuristic,
+                heuristic_action,
+                format!("{base_location} (webHidden)"),
+            ),
+            (
+                self.white_font,
+                HiddenKind::WhiteFontText,
+                HiddenBasis::Heuristic,
+                heuristic_action,
+                base_location.to_string(),
+            ),
+            (
+                self.tiny_font,
+                HiddenKind::TinyFontText,
+                HiddenBasis::Heuristic,
+                heuristic_action,
+                base_location.to_string(),
+            ),
+        ];
+
+        for (bucket, kind, basis, action, location) in entries {
+            if bucket.char_count == 0 {
+                continue;
+            }
+            out.push(HiddenFinding {
+                kind,
+                basis,
+                action,
+                count: 1,
+                char_count: bucket.char_count,
+                location,
+                preview: (capture_preview && !bucket.preview.is_empty()).then_some(bucket.preview),
+            });
+        }
+    }
+}
+
+fn is_non_white_hex_fill(val: &str) -> bool {
+    let upper = val.trim().to_ascii_uppercase();
+    if upper.is_empty() || upper == "AUTO" || upper == "NONE" || upper == "FFFFFF" {
+        return false;
+    }
+    upper.len() == 6 && upper.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+struct ParaFrame {
+    para: DocxParagraph,
+    para_seq: usize,
+    in_p_pr: bool,
+    in_p_r_pr: bool,
+    para_shd_dark: bool,
+    para_default_vanish: bool,
+    para_default_web_hidden: bool,
+    para_default_color: Option<String>,
+    para_default_sz_half_pt: Option<u32>,
+    in_num_pr: bool,
+    in_r: bool,
+    in_r_pr: bool,
+    in_t: bool,
+    run_bold: bool,
+    run_italic: bool,
+    run_mono: bool,
+    run_vanish: bool,
+    run_web_hidden: bool,
+    run_color: Option<String>,
+    run_shd_dark: bool,
+    run_sz_half_pt: Option<u32>,
+    run_text: String,
+    active_hyperlink_url: Option<String>,
+    hyperlink_text: String,
+    hidden_acc: ParaHiddenAccum,
+    pending_textbox_blocks: Vec<Block>,
+    table_depth_at_open: usize,
+    in_tc_at_open: bool,
+    in_txbx_at_open: bool,
+}
+
+impl ParaFrame {
+    fn new(
+        para_seq: usize,
+        table_depth_at_open: usize,
+        in_tc_at_open: bool,
+        in_txbx_at_open: bool,
+    ) -> Self {
+        Self {
+            para: DocxParagraph::default(),
+            para_seq,
+            in_p_pr: false,
+            in_p_r_pr: false,
+            para_shd_dark: false,
+            para_default_vanish: false,
+            para_default_web_hidden: false,
+            para_default_color: None,
+            para_default_sz_half_pt: None,
+            in_num_pr: false,
+            in_r: false,
+            in_r_pr: false,
+            in_t: false,
+            run_bold: false,
+            run_italic: false,
+            run_mono: false,
+            run_vanish: false,
+            run_web_hidden: false,
+            run_color: None,
+            run_shd_dark: false,
+            run_sz_half_pt: None,
+            run_text: String::new(),
+            active_hyperlink_url: None,
+            hyperlink_text: String::new(),
+            hidden_acc: ParaHiddenAccum::default(),
+            pending_textbox_blocks: Vec::new(),
+            table_depth_at_open,
+            in_tc_at_open,
+            in_txbx_at_open,
+        }
+    }
+
+    fn location_label(&self) -> String {
+        if self.in_txbx_at_open {
+            format!("textbox p#{}", self.para_seq)
+        } else if self.in_tc_at_open && self.table_depth_at_open == 1 {
+            format!("table cell p#{}", self.para_seq)
+        } else {
+            format!("body p#{}", self.para_seq)
+        }
+    }
+}
+
+struct DocxParseState<'a> {
+    rels_map: &'a HashMap<String, String>,
+    ordered_nums: &'a HashMap<String, bool>,
+    limits: &'a Limits,
+    ctx: &'a ParseContext,
+    preview_cap: usize,
+    doc: &'a mut Document,
+    doc_bg_dark: bool,
+    del_depth: usize,
+    para_seq: usize,
+    para_stack: Vec<ParaFrame>,
+    txbx_stack: Vec<Vec<Block>>,
+    omath_depth: usize,
+    omath_in_t: bool,
+    omath_text: String,
+    table_depth: usize,
+    table_rows: Vec<Vec<String>>,
+    cur_row: Vec<String>,
+    cur_cell_paras: Vec<String>,
+    in_tc: bool,
+    in_tc_pr: bool,
+    cell_shd_dark: bool,
+    truncated_table_rows: bool,
+    truncated_table_cols: bool,
+}
+
+impl<'a> DocxParseState<'a> {
+    fn new(
+        rels_map: &'a HashMap<String, String>,
+        ordered_nums: &'a HashMap<String, bool>,
+        limits: &'a Limits,
+        ctx: &'a ParseContext,
+        doc: &'a mut Document,
+    ) -> Self {
+        Self {
+            rels_map,
+            ordered_nums,
+            limits,
+            ctx,
+            preview_cap: limits.max_hidden_preview_chars.saturating_mul(2).max(256),
+            doc,
+            doc_bg_dark: false,
+            del_depth: 0,
+            para_seq: 0,
+            para_stack: Vec::new(),
+            txbx_stack: Vec::new(),
+            omath_depth: 0,
+            omath_in_t: false,
+            omath_text: String::new(),
+            table_depth: 0,
+            table_rows: Vec::new(),
+            cur_row: Vec::new(),
+            cur_cell_paras: Vec::new(),
+            in_tc: false,
+            in_tc_pr: false,
+            cell_shd_dark: false,
+            truncated_table_rows: false,
+            truncated_table_cols: false,
+        }
+    }
+
+    fn append_text_to_active_para(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(frame) = self.para_stack.last_mut() {
+            if frame.active_hyperlink_url.is_some() {
+                frame.hyperlink_text.push_str(text);
+            } else {
+                frame.para.text.push_str(text);
+            }
+        } else {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                if let Some(txbx) = self.txbx_stack.last_mut() {
+                    txbx.push(Block::Paragraph(trimmed.to_string()));
+                } else {
+                    self.doc.blocks.push(Block::Paragraph(trimmed.to_string()));
+                }
+            }
+        }
+    }
+
+    fn apply_event(&mut self, event: &BufferedDocxEvent) {
+        match event {
+            BufferedDocxEvent::Start { ns, local, .. } => match (ns, local.as_str()) {
+                (DocxNs::Word, "del") => {
+                    self.del_depth += 1;
+                }
+                _ if self.del_depth > 0 => {}
+                (DocxNs::Word, "background") => {
+                    if let Some(color) = event.attr("color")
+                        && is_non_white_hex_fill(color)
+                    {
+                        self.doc_bg_dark = true;
+                    }
+                }
+                (DocxNs::Math, "oMath" | "oMathPara") => {
+                    if self.omath_depth == 0 {
+                        self.omath_text.clear();
+                        self.omath_in_t = false;
+                    }
+                    self.omath_depth += 1;
+                }
+                (DocxNs::Math, "t") if self.omath_depth > 0 => {
+                    self.omath_in_t = true;
+                }
+                _ if self.omath_depth > 0 => {}
+                (DocxNs::Word, "txbxContent") => {
+                    self.txbx_stack.push(Vec::new());
+                }
+                (DocxNs::Word, "tbl") if self.txbx_stack.is_empty() => {
+                    self.table_depth += 1;
+                    if self.table_depth == 1 {
+                        self.table_rows.clear();
+                    }
+                }
+                (DocxNs::Word, "tr") if self.txbx_stack.is_empty() && self.table_depth == 1 => {
+                    self.cur_row.clear();
+                }
+                (DocxNs::Word, "tc") if self.txbx_stack.is_empty() && self.table_depth == 1 => {
+                    self.in_tc = true;
+                    self.in_tc_pr = false;
+                    self.cell_shd_dark = false;
+                    self.cur_cell_paras.clear();
+                }
+                (DocxNs::Word, "tcPr") if self.in_tc && self.txbx_stack.is_empty() => {
+                    self.in_tc_pr = true;
+                }
+                (DocxNs::Word, "p") => {
+                    self.para_seq = self.para_seq.saturating_add(1);
+                    let in_txbx = !self.txbx_stack.is_empty();
+                    self.para_stack.push(ParaFrame::new(
+                        self.para_seq,
+                        self.table_depth,
+                        self.in_tc,
+                        in_txbx,
+                    ));
+                }
+                (DocxNs::Word, "pPr") => {
+                    if let Some(frame) = self.para_stack.last_mut() {
+                        frame.in_p_pr = true;
+                    }
+                }
+                (DocxNs::Word, "numPr") => {
+                    if let Some(frame) = self.para_stack.last_mut()
+                        && frame.in_p_pr
+                    {
+                        frame.in_num_pr = true;
+                        frame.para.is_list_item = true;
+                    }
+                }
+                (DocxNs::Word, "hyperlink") => {
+                    if let Some(frame) = self.para_stack.last_mut() {
+                        frame.active_hyperlink_url = event
+                            .attr("id")
+                            .and_then(|id| self.rels_map.get(id).cloned());
+                        frame.hyperlink_text.clear();
+                    }
+                }
+                (DocxNs::Word, "r") => {
+                    if let Some(frame) = self.para_stack.last_mut() {
+                        frame.in_r = true;
+                        frame.run_bold = false;
+                        frame.run_italic = false;
+                        frame.run_mono = false;
+                        frame.run_vanish = frame.para_default_vanish;
+                        frame.run_web_hidden = frame.para_default_web_hidden;
+                        frame.run_color = frame.para_default_color.clone();
+                        frame.run_shd_dark = false;
+                        frame.run_sz_half_pt = frame.para_default_sz_half_pt;
+                        frame.run_text.clear();
+                    }
+                }
+                (DocxNs::Word, "rPr") => {
+                    if let Some(frame) = self.para_stack.last_mut() {
+                        if frame.in_r {
+                            frame.in_r_pr = true;
+                        } else if frame.in_p_pr {
+                            frame.in_p_r_pr = true;
+                        }
+                    }
+                }
+                (DocxNs::Word, "t") => {
+                    if let Some(frame) = self.para_stack.last_mut()
+                        && frame.in_r
+                    {
+                        frame.in_t = true;
+                    }
+                }
+                (DocxNs::Word, "b") => {
+                    if let Some(frame) = self.para_stack.last_mut()
+                        && frame.in_r_pr
+                    {
+                        frame.run_bold = is_truthy_word_flag(event.attr("val").map(str::to_owned));
+                    }
+                }
+                (DocxNs::Word, "i") => {
+                    if let Some(frame) = self.para_stack.last_mut()
+                        && frame.in_r_pr
+                    {
+                        frame.run_italic =
+                            is_truthy_word_flag(event.attr("val").map(str::to_owned));
+                    }
+                }
+                (DocxNs::Word, "vanish") => self.apply_vanish(event),
+                (DocxNs::Word, "webHidden") => self.apply_web_hidden(event),
+                (DocxNs::Word, "color") => self.apply_color(event),
+                (DocxNs::Word, "sz") => self.apply_sz(event),
+                (DocxNs::Word, "shd") => self.apply_shd(event),
+                (DocxNs::Word, "pStyle") => self.apply_p_style(event),
+                (DocxNs::Word, "outlineLvl") => self.apply_outline_lvl(event),
+                (DocxNs::Word, "ilvl") => self.apply_ilvl(event),
+                (DocxNs::Word, "numId") => self.apply_num_id(event),
+                (DocxNs::Word, "rFonts") => self.apply_r_fonts(event),
+                _ => {}
+            },
+            BufferedDocxEvent::Empty { ns, local, .. } => match (ns, local.as_str()) {
+                _ if self.del_depth > 0 || self.omath_depth > 0 => {}
+                (DocxNs::Word, "background") => {
+                    if let Some(color) = event.attr("color")
+                        && is_non_white_hex_fill(color)
+                    {
+                        self.doc_bg_dark = true;
+                    }
+                }
+                (DocxNs::Word, "pStyle") => self.apply_p_style(event),
+                (DocxNs::Word, "outlineLvl") => self.apply_outline_lvl(event),
+                (DocxNs::Word, "ilvl") => self.apply_ilvl(event),
+                (DocxNs::Word, "numId") => self.apply_num_id(event),
+                (DocxNs::Word, "b") => {
+                    if let Some(frame) = self.para_stack.last_mut()
+                        && frame.in_r_pr
+                    {
+                        frame.run_bold = is_truthy_word_flag(event.attr("val").map(str::to_owned));
+                    }
+                }
+                (DocxNs::Word, "i") => {
+                    if let Some(frame) = self.para_stack.last_mut()
+                        && frame.in_r_pr
+                    {
+                        frame.run_italic =
+                            is_truthy_word_flag(event.attr("val").map(str::to_owned));
+                    }
+                }
+                (DocxNs::Word, "vanish") => self.apply_vanish(event),
+                (DocxNs::Word, "webHidden") => self.apply_web_hidden(event),
+                (DocxNs::Word, "color") => self.apply_color(event),
+                (DocxNs::Word, "sz") => self.apply_sz(event),
+                (DocxNs::Word, "shd") => self.apply_shd(event),
+                (DocxNs::Word, "rFonts") => self.apply_r_fonts(event),
+                (DocxNs::Word, "tab") => {
+                    if let Some(frame) = self.para_stack.last_mut()
+                        && frame.in_r
+                    {
+                        frame.run_text.push('\t');
+                    }
+                }
+                (DocxNs::Word, "br" | "cr") => {
+                    if let Some(frame) = self.para_stack.last_mut()
+                        && frame.in_r
+                    {
+                        frame.run_text.push('\n');
+                    }
+                }
+                _ => {}
+            },
+            BufferedDocxEvent::Text(text) => {
+                if self.del_depth > 0 {
+                    return;
+                }
+                if self.omath_depth > 0 {
+                    if self.omath_in_t {
+                        self.omath_text.push_str(text);
+                    }
+                } else if let Some(frame) = self.para_stack.last_mut()
+                    && frame.in_t
+                {
+                    frame.run_text.push_str(text);
+                }
+            }
+            BufferedDocxEvent::End { ns, local } => match (ns, local.as_str()) {
+                (DocxNs::Word, "del") => {
+                    self.del_depth = self.del_depth.saturating_sub(1);
+                }
+                _ if self.del_depth > 0 => {}
+                (DocxNs::Math, "t") if self.omath_depth > 0 => {
+                    self.omath_in_t = false;
+                }
+                (DocxNs::Math, "oMath" | "oMathPara") if self.omath_depth > 0 => {
+                    self.omath_depth -= 1;
+                    if self.omath_depth == 0 {
+                        let formula = std::mem::take(&mut self.omath_text);
+                        self.append_text_to_active_para(&formula);
+                    }
+                }
+                _ if self.omath_depth > 0 => {}
+                (DocxNs::Word, "t") => {
+                    if let Some(frame) = self.para_stack.last_mut() {
+                        frame.in_t = false;
+                    }
+                }
+                (DocxNs::Word, "rPr") => {
+                    if let Some(frame) = self.para_stack.last_mut() {
+                        if frame.in_r_pr {
+                            frame.in_r_pr = false;
+                        } else if frame.in_p_r_pr {
+                            frame.in_p_r_pr = false;
+                        }
+                    }
+                }
+                (DocxNs::Word, "r") => {
+                    if let Some(frame) = self.para_stack.last_mut()
+                        && frame.in_r
+                    {
+                        frame.in_r = false;
+                        let policy = self.ctx.hidden_policy;
+                        let capture = self.ctx.capture_hidden_preview;
+                        let preview_cap = self.preview_cap;
+                        let trimmed_run = frame.run_text.trim();
+                        let mut skip_output = false;
+
+                        if !trimmed_run.is_empty() {
+                            if frame.run_vanish {
+                                frame
+                                    .hidden_acc
+                                    .vanish
+                                    .record(trimmed_run, capture, preview_cap);
+                                if policy != HiddenPolicy::Keep {
+                                    skip_output = true;
+                                }
+                            } else if frame.run_web_hidden {
+                                frame.hidden_acc.web_hidden.record(
+                                    trimmed_run,
+                                    capture,
+                                    preview_cap,
+                                );
+                                if policy == HiddenPolicy::Strict {
+                                    skip_output = true;
+                                }
+                            } else if frame.run_color.as_deref() == Some("FFFFFF")
+                                && !self.doc_bg_dark
+                                && !self.cell_shd_dark
+                                && !frame.para_shd_dark
+                                && !frame.run_shd_dark
+                            {
+                                frame.hidden_acc.white_font.record(
+                                    trimmed_run,
+                                    capture,
+                                    preview_cap,
+                                );
+                                if policy == HiddenPolicy::Strict {
+                                    skip_output = true;
+                                }
+                            } else if frame.run_sz_half_pt.is_some_and(|v| v <= 2) {
+                                frame.hidden_acc.tiny_font.record(
+                                    trimmed_run,
+                                    capture,
+                                    preview_cap,
+                                );
+                                if policy == HiddenPolicy::Strict {
+                                    skip_output = true;
+                                }
+                            }
+                        }
+
+                        if !skip_output {
+                            let styled = format_docx_run(
+                                &frame.run_text,
+                                frame.run_bold,
+                                frame.run_italic,
+                                frame.run_mono,
+                            );
+                            if frame.active_hyperlink_url.is_some() {
+                                frame.hyperlink_text.push_str(&styled);
+                            } else {
+                                frame.para.text.push_str(&styled);
+                            }
+                        }
+                        frame.run_text.clear();
+                    }
+                }
+                (DocxNs::Word, "hyperlink") => {
+                    if let Some(frame) = self.para_stack.last_mut() {
+                        if let Some(url) = frame.active_hyperlink_url.take() {
+                            let label = frame.hyperlink_text.trim();
+                            if !label.is_empty() {
+                                frame.para.text.push_str(&format!("[{label}]({url})"));
+                            }
+                        } else if !frame.hyperlink_text.is_empty() {
+                            frame.para.text.push_str(&frame.hyperlink_text);
+                        }
+                        frame.hyperlink_text.clear();
+                    }
+                }
+                (DocxNs::Word, "numPr") => {
+                    if let Some(frame) = self.para_stack.last_mut() {
+                        frame.in_num_pr = false;
+                    }
+                }
+                (DocxNs::Word, "pPr") => {
+                    if let Some(frame) = self.para_stack.last_mut() {
+                        frame.in_p_pr = false;
+                    }
+                }
+                (DocxNs::Word, "txbxContent") => {
+                    if let Some(blocks) = self.txbx_stack.pop() {
+                        if let Some(outer) = self.para_stack.last_mut() {
+                            outer.pending_textbox_blocks.extend(blocks);
+                        } else {
+                            self.doc.blocks.extend(blocks);
+                        }
+                    }
+                }
+                (DocxNs::Word, "p") => {
+                    if let Some(frame) = self.para_stack.pop() {
+                        let base_loc = frame.location_label();
+                        frame.hidden_acc.flush_into(
+                            &mut self.doc.pending_hidden,
+                            &base_loc,
+                            self.ctx.hidden_policy,
+                            self.ctx.capture_hidden_preview,
+                        );
+                        let trimmed = frame.para.text.trim();
+                        if !trimmed.is_empty() {
+                            if frame.in_txbx_at_open {
+                                if let Some(txbx) = self.txbx_stack.last_mut() {
+                                    push_docx_paragraph(txbx, &frame.para, self.ordered_nums);
+                                }
+                            } else if frame.in_tc_at_open && frame.table_depth_at_open == 1 {
+                                self.cur_cell_paras.push(trimmed.to_string());
+                            } else if frame.table_depth_at_open == 0 {
+                                push_docx_paragraph(
+                                    &mut self.doc.blocks,
+                                    &frame.para,
+                                    self.ordered_nums,
+                                );
+                            }
+                        }
+                        if !frame.pending_textbox_blocks.is_empty() {
+                            if let Some(txbx) = self.txbx_stack.last_mut() {
+                                txbx.extend(frame.pending_textbox_blocks);
+                            } else {
+                                self.doc.blocks.extend(frame.pending_textbox_blocks);
+                            }
+                        }
+                    }
+                }
+                (DocxNs::Word, "tcPr") => {
+                    self.in_tc_pr = false;
+                }
+                (DocxNs::Word, "tc") if self.txbx_stack.is_empty() && self.table_depth == 1 => {
+                    self.in_tc = false;
+                    self.in_tc_pr = false;
+                    self.cell_shd_dark = false;
+                    if self.cur_row.len() < self.limits.max_table_cols {
+                        self.cur_row.push(self.cur_cell_paras.join("\n"));
+                    } else {
+                        self.truncated_table_cols = true;
+                    }
+                    self.cur_cell_paras.clear();
+                }
+                (DocxNs::Word, "tr") if self.txbx_stack.is_empty() && self.table_depth == 1 => {
+                    if !self.cur_row.is_empty() {
+                        if self.table_rows.len() < self.limits.max_table_rows {
+                            self.table_rows.push(std::mem::take(&mut self.cur_row));
+                        } else {
+                            self.truncated_table_rows = true;
+                            self.cur_row.clear();
+                        }
+                    }
+                }
+                (DocxNs::Word, "tbl") if self.txbx_stack.is_empty() => {
+                    if self.table_depth == 1 && !self.table_rows.is_empty() {
+                        let mut iter = self.table_rows.drain(..);
+                        if let Some(headers) = iter.next() {
+                            let rows: Vec<Vec<String>> = iter.collect();
+                            self.doc.blocks.push(Block::Table { headers, rows });
+                        }
+                    }
+                    self.table_depth = self.table_depth.saturating_sub(1);
+                }
+                _ => {}
+            },
+        }
+    }
+
+    fn apply_p_style(&mut self, event: &BufferedDocxEvent) {
+        if let Some(frame) = self.para_stack.last_mut()
+            && frame.in_p_pr
+            && let Some(val) = event.attr("val")
+            && let Some(level) = parse_heading_style(val)
+        {
+            frame.para.heading_level = Some(level);
+        }
+    }
+
+    fn apply_outline_lvl(&mut self, event: &BufferedDocxEvent) {
+        if let Some(frame) = self.para_stack.last_mut()
+            && frame.in_p_pr
+            && let Some(val) = event.attr("val")
+            && let Ok(lvl) = val.parse::<u8>()
+            && lvl < 6
+            && frame.para.heading_level.is_none()
+        {
+            frame.para.heading_level = Some(lvl + 1);
+        }
+    }
+
+    fn apply_ilvl(&mut self, event: &BufferedDocxEvent) {
+        if let Some(frame) = self.para_stack.last_mut()
+            && frame.in_num_pr
+            && let Some(val) = event.attr("val")
+            && let Ok(lvl) = val.parse::<usize>()
+        {
+            frame.para.list_level = lvl.min(4);
+        }
+    }
+
+    fn apply_num_id(&mut self, event: &BufferedDocxEvent) {
+        if let Some(frame) = self.para_stack.last_mut()
+            && frame.in_num_pr
+            && let Some(val) = event.attr("val")
+        {
+            if val == "0" {
+                frame.para.is_list_item = false;
+            } else {
+                frame.para.list_num_id = Some(val.to_string());
+            }
+        }
+    }
+
+    fn apply_r_fonts(&mut self, event: &BufferedDocxEvent) {
+        if let Some(frame) = self.para_stack.last_mut()
+            && frame.in_r_pr
+            && let Some(font) = event.attr("ascii").or_else(|| event.attr("hAnsi"))
+            && is_monospace_font(font)
+        {
+            frame.run_mono = true;
+        }
+    }
+
+    fn apply_vanish(&mut self, event: &BufferedDocxEvent) {
+        let val = is_truthy_word_flag(event.attr("val").map(str::to_owned));
+        if let Some(frame) = self.para_stack.last_mut() {
+            if frame.in_r_pr {
+                frame.run_vanish = val;
+            } else if frame.in_p_r_pr {
+                frame.para_default_vanish = val;
+            }
+        }
+    }
+
+    fn apply_web_hidden(&mut self, event: &BufferedDocxEvent) {
+        let val = is_truthy_word_flag(event.attr("val").map(str::to_owned));
+        if let Some(frame) = self.para_stack.last_mut() {
+            if frame.in_r_pr {
+                frame.run_web_hidden = val;
+            } else if frame.in_p_r_pr {
+                frame.para_default_web_hidden = val;
+            }
+        }
+    }
+
+    fn apply_color(&mut self, event: &BufferedDocxEvent) {
+        let Some(raw) = event.attr("val") else {
+            return;
+        };
+        let upper = raw.trim().to_ascii_uppercase();
+        if let Some(frame) = self.para_stack.last_mut() {
+            if frame.in_r_pr {
+                frame.run_color = Some(upper);
+            } else if frame.in_p_r_pr {
+                frame.para_default_color = Some(upper);
+            }
+        }
+    }
+
+    fn apply_sz(&mut self, event: &BufferedDocxEvent) {
+        let Some(raw) = event.attr("val") else {
+            return;
+        };
+        let Ok(sz) = raw.trim().parse::<u32>() else {
+            return;
+        };
+        if let Some(frame) = self.para_stack.last_mut() {
+            if frame.in_r_pr {
+                frame.run_sz_half_pt = Some(sz);
+            } else if frame.in_p_r_pr {
+                frame.para_default_sz_half_pt = Some(sz);
+            }
+        }
+    }
+
+    fn apply_shd(&mut self, event: &BufferedDocxEvent) {
+        let Some(fill) = event.attr("fill") else {
+            return;
+        };
+        if !is_non_white_hex_fill(fill) {
+            return;
+        }
+        if let Some(frame) = self.para_stack.last_mut() {
+            if frame.in_r_pr {
+                frame.run_shd_dark = true;
+                return;
+            }
+            if frame.in_p_pr && !frame.in_p_r_pr {
+                frame.para_shd_dark = true;
+                return;
+            }
+        }
+        if self.in_tc_pr && self.txbx_stack.is_empty() {
+            self.cell_shd_dark = true;
+        }
+    }
+}
+
+fn collect_attrs(e: &quick_xml::events::BytesStart<'_>) -> Vec<(String, String)> {
+    let mut attrs = Vec::new();
+    for attr in e.attributes().flatten() {
+        if let Ok(val) = attr.normalized_value(XmlVersion::Implicit1_0) {
+            attrs.push((attr.key.local_name().as_ref().to_string(), val.into_owned()));
+        }
+    }
+    attrs
+}
+
+#[derive(Default)]
+struct BranchStats {
+    has_textbox: bool,
+    has_omath: bool,
+    has_text: bool,
+}
+
+fn record_branch_stat(stats: &mut BranchStats, event: &BufferedDocxEvent) {
+    match event {
+        BufferedDocxEvent::Start { ns, local, .. } | BufferedDocxEvent::Empty { ns, local, .. } => {
+            match (ns, local.as_str()) {
+                (DocxNs::Word, "txbxContent") => stats.has_textbox = true,
+                (DocxNs::Math, "oMath" | "oMathPara") => stats.has_omath = true,
+                _ => {}
+            }
+        }
+        BufferedDocxEvent::Text(t) if !t.trim().is_empty() => stats.has_text = true,
+        _ => {}
+    }
+}
+
+fn choose_alternate_branch(
+    first_choice: Option<(Vec<BufferedDocxEvent>, BranchStats)>,
+    fallback: Option<(Vec<BufferedDocxEvent>, BranchStats)>,
+) -> Vec<BufferedDocxEvent> {
+    match (first_choice, fallback) {
+        (Some((c_events, c_stats)), Some((f_events, f_stats))) => {
+            if c_stats.has_textbox && f_stats.has_textbox {
+                return f_events;
+            }
+            let f_has_content = f_stats.has_textbox || f_stats.has_omath || f_stats.has_text;
+            let c_has_content = c_stats.has_textbox || c_stats.has_omath || c_stats.has_text;
+            if f_has_content || !c_has_content {
+                f_events
+            } else {
+                c_events
+            }
+        }
+        (None, Some((f_events, _))) => f_events,
+        (Some((c_events, _)), None) => c_events,
+        (None, None) => Vec::new(),
+    }
+}
+
+fn read_alternate_content_events(
+    reader: &mut NsReader<&[u8]>,
+    buf: &mut Vec<u8>,
+    tag_stack: &mut Vec<String>,
+    total_events: &mut usize,
+) -> Result<Vec<BufferedDocxEvent>, CoreError> {
+    let mut first_choice: Option<(Vec<BufferedDocxEvent>, BranchStats)> = None;
+    let mut fallback: Option<(Vec<BufferedDocxEvent>, BranchStats)> = None;
+
+    enum ActiveBranch {
+        None,
+        CaptureChoice(Vec<BufferedDocxEvent>, BranchStats),
+        SkipChoice,
+        CaptureFallback(Vec<BufferedDocxEvent>, BranchStats),
+    }
+
+    let mut active = ActiveBranch::None;
+    let base_depth = tag_stack.len();
+
+    loop {
+        buf.clear();
+        let (resolved, ev) =
+            reader
+                .read_resolved_event_into(buf)
+                .map_err(|err| CoreError::ParseError {
+                    format: "DOCX",
+                    detail: format!("正文 XML 解析失败：{err}"),
+                })?;
+
+        match ev {
+            Event::Start(e) => {
+                if tag_stack.len() >= MAX_XML_DEPTH {
+                    return Err(CoreError::ParseError {
+                        format: "DOCX",
+                        detail: format!("XML 嵌套层级超过安全上限（{MAX_XML_DEPTH}）。"),
+                    });
+                }
+                let qname = e.name().as_ref().to_string();
+                let ns = classify_docx_ns(&resolved);
+                let local = e.local_name().as_ref().to_string();
+                tag_stack.push(qname);
+
+                if tag_stack.len() == base_depth + 1 && ns == DocxNs::Mc {
+                    match local.as_str() {
+                        "Choice" => {
+                            active = if first_choice.is_none() {
+                                ActiveBranch::CaptureChoice(Vec::new(), BranchStats::default())
+                            } else {
+                                ActiveBranch::SkipChoice
+                            };
+                            continue;
+                        }
+                        "Fallback" => {
+                            active = if fallback.is_none() {
+                                ActiveBranch::CaptureFallback(Vec::new(), BranchStats::default())
+                            } else {
+                                ActiveBranch::SkipChoice
+                            };
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+
+                if ns == DocxNs::Mc && local == "AlternateContent" {
+                    let nested =
+                        read_alternate_content_events(reader, buf, tag_stack, total_events)?;
+                    match &mut active {
+                        ActiveBranch::CaptureChoice(list, stats)
+                        | ActiveBranch::CaptureFallback(list, stats) => {
+                            for ne in nested {
+                                record_branch_stat(stats, &ne);
+                                list.push(ne);
+                            }
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+
+                let buffered = BufferedDocxEvent::Start {
+                    ns,
+                    local,
+                    attrs: collect_attrs(&e),
+                };
+                match &mut active {
+                    ActiveBranch::CaptureChoice(list, stats)
+                    | ActiveBranch::CaptureFallback(list, stats) => {
+                        *total_events += 1;
+                        if *total_events > MAX_ALT_CONTENT_EVENTS {
+                            return Err(CoreError::ParseError {
+                                format: "DOCX",
+                                detail: format!(
+                                    "mc:AlternateContent 事件数量超过安全上限（{MAX_ALT_CONTENT_EVENTS}）。"
+                                ),
+                            });
+                        }
+                        record_branch_stat(stats, &buffered);
+                        list.push(buffered);
+                    }
+                    _ => {}
+                }
+            }
+            Event::Empty(e) => {
+                let ns = classify_docx_ns(&resolved);
+                let local = e.local_name().as_ref().to_string();
+                let buffered = BufferedDocxEvent::Empty {
+                    ns,
+                    local,
+                    attrs: collect_attrs(&e),
+                };
+                match &mut active {
+                    ActiveBranch::CaptureChoice(list, stats)
+                    | ActiveBranch::CaptureFallback(list, stats) => {
+                        *total_events += 1;
+                        if *total_events > MAX_ALT_CONTENT_EVENTS {
+                            return Err(CoreError::ParseError {
+                                format: "DOCX",
+                                detail: format!(
+                                    "mc:AlternateContent 事件数量超过安全上限（{MAX_ALT_CONTENT_EVENTS}）。"
+                                ),
+                            });
+                        }
+                        record_branch_stat(stats, &buffered);
+                        list.push(buffered);
+                    }
+                    _ => {}
+                }
+            }
+            Event::Text(e) => {
+                let text = e.xml_content(XmlVersion::Implicit1_0).into_owned();
+                let buffered = BufferedDocxEvent::Text(text);
+                match &mut active {
+                    ActiveBranch::CaptureChoice(list, stats)
+                    | ActiveBranch::CaptureFallback(list, stats) => {
+                        record_branch_stat(stats, &buffered);
+                        list.push(buffered);
+                    }
+                    _ => {}
+                }
+            }
+            Event::GeneralRef(e) => {
+                let text = if let Ok(Some(ch)) = e.resolve_char_ref() {
+                    Some(ch.to_string())
+                } else {
+                    let name = e.xml_content(XmlVersion::Implicit1_0);
+                    quick_xml::escape::resolve_xml_entity(&name).map(str::to_owned)
+                };
+                if let Some(t) = text {
+                    let buffered = BufferedDocxEvent::Text(t);
+                    match &mut active {
+                        ActiveBranch::CaptureChoice(list, stats)
+                        | ActiveBranch::CaptureFallback(list, stats) => {
+                            record_branch_stat(stats, &buffered);
+                            list.push(buffered);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Event::End(e) => {
+                let name_buf = e.name();
+                let qname = name_buf.as_ref();
+                if tag_stack.last().is_some_and(|open| open.as_str() == qname) {
+                    tag_stack.pop();
+                }
+                let ns = classify_docx_ns(&resolved);
+                let local = e.local_name().as_ref().to_string();
+
+                if tag_stack.len() == base_depth - 1
+                    && ns == DocxNs::Mc
+                    && local == "AlternateContent"
+                {
+                    break;
+                }
+                if tag_stack.len() == base_depth && ns == DocxNs::Mc {
+                    match local.as_str() {
+                        "Choice" => {
+                            if let ActiveBranch::CaptureChoice(list, stats) =
+                                std::mem::replace(&mut active, ActiveBranch::None)
+                            {
+                                first_choice = Some((list, stats));
+                            } else {
+                                active = ActiveBranch::None;
+                            }
+                            continue;
+                        }
+                        "Fallback" => {
+                            if let ActiveBranch::CaptureFallback(list, stats) =
+                                std::mem::replace(&mut active, ActiveBranch::None)
+                            {
+                                fallback = Some((list, stats));
+                            } else {
+                                active = ActiveBranch::None;
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+
+                let buffered = BufferedDocxEvent::End { ns, local };
+                match &mut active {
+                    ActiveBranch::CaptureChoice(list, _)
+                    | ActiveBranch::CaptureFallback(list, _) => {
+                        list.push(buffered);
+                    }
+                    _ => {}
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    Ok(choose_alternate_branch(first_choice, fallback))
+}
+
 fn parse_docx_document_xml(
     xml: &str,
     rels_map: &HashMap<String, String>,
     ordered_nums: &HashMap<String, bool>,
     limits: &Limits,
+    ctx: &ParseContext,
     doc: &mut Document,
 ) -> Result<(), CoreError> {
-    let mut reader = XmlReader::from_str(xml);
+    let mut reader = NsReader::from_str(xml);
     reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
-
-    let mut cur_para: Option<DocxParagraph> = None;
-    let mut in_p_pr = false;
-    let mut in_num_pr = false;
-    let mut in_r = false;
-    let mut in_r_pr = false;
-    let mut in_t = false;
-    let mut run_bold = false;
-    let mut run_italic = false;
-    let mut run_mono = false;
-    let mut run_text = String::new();
-
-    let mut active_hyperlink_url: Option<String> = None;
-    let mut hyperlink_text = String::new();
-
-    let mut table_depth = 0usize;
-    let mut table_rows: Vec<Vec<String>> = Vec::new();
-    let mut cur_row: Vec<String> = Vec::new();
-    let mut cur_cell_paras: Vec<String> = Vec::new();
-    let mut in_tc = false;
-    let mut truncated_table_rows = false;
-    let mut truncated_table_cols = false;
+    let mut tag_stack: Vec<String> = Vec::new();
+    let mut state = DocxParseState::new(rels_map, ordered_nums, limits, ctx, doc);
 
     loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) => match e.local_name().as_ref() {
-                "tbl" => {
-                    table_depth += 1;
-                    if table_depth == 1 {
-                        table_rows.clear();
-                    }
-                }
-                "tr" if table_depth == 1 => cur_row.clear(),
-                "tc" if table_depth == 1 => {
-                    in_tc = true;
-                    cur_cell_paras.clear();
-                }
-                "p" => cur_para = Some(DocxParagraph::default()),
-                "pPr" if cur_para.is_some() => in_p_pr = true,
-                "numPr" if in_p_pr => {
-                    in_num_pr = true;
-                    if let Some(p) = cur_para.as_mut() {
-                        p.is_list_item = true;
-                    }
-                }
-                "hyperlink" if cur_para.is_some() => {
-                    let rel_id = find_xml_attr(&e, "id");
-                    active_hyperlink_url = rel_id.and_then(|id| rels_map.get(&id).cloned());
-                    hyperlink_text.clear();
-                }
-                "r" if cur_para.is_some() => {
-                    in_r = true;
-                    run_bold = false;
-                    run_italic = false;
-                    run_mono = false;
-                    run_text.clear();
-                }
-                "rPr" if in_r => in_r_pr = true,
-                "t" if in_r => in_t = true,
-                "b" if in_r_pr => run_bold = is_truthy_word_flag(find_xml_attr(&e, "val")),
-                "i" if in_r_pr => run_italic = is_truthy_word_flag(find_xml_attr(&e, "val")),
-                "pStyle" if in_p_pr => {
-                    if let Some(val) = find_xml_attr(&e, "val")
-                        && let Some(level) = parse_heading_style(&val)
-                        && let Some(p) = cur_para.as_mut()
-                    {
-                        p.heading_level = Some(level);
-                    }
-                }
-                "outlineLvl" if in_p_pr => {
-                    if let Some(val) = find_xml_attr(&e, "val")
-                        && let Ok(lvl) = val.parse::<u8>()
-                        && lvl < 6
-                        && let Some(p) = cur_para.as_mut()
-                        && p.heading_level.is_none()
-                    {
-                        p.heading_level = Some(lvl + 1);
-                    }
-                }
-                "ilvl" if in_num_pr => {
-                    if let Some(val) = find_xml_attr(&e, "val")
-                        && let Ok(lvl) = val.parse::<usize>()
-                        && let Some(p) = cur_para.as_mut()
-                    {
-                        p.list_level = lvl.min(4);
-                    }
-                }
-                "numId" if in_num_pr => {
-                    if let Some(val) = find_xml_attr(&e, "val")
-                        && let Some(p) = cur_para.as_mut()
-                    {
-                        if val == "0" {
-                            p.is_list_item = false;
-                        } else {
-                            p.list_num_id = Some(val);
-                        }
-                    }
-                }
-                "rFonts" if in_r_pr => {
-                    if let Some(font) =
-                        find_xml_attr(&e, "ascii").or_else(|| find_xml_attr(&e, "hAnsi"))
-                        && is_monospace_font(&font)
-                    {
-                        run_mono = true;
-                    }
-                }
-                _ => {}
-            },
-            Ok(Event::Empty(e)) => match e.local_name().as_ref() {
-                "pStyle" if in_p_pr => {
-                    if let Some(val) = find_xml_attr(&e, "val")
-                        && let Some(level) = parse_heading_style(&val)
-                        && let Some(p) = cur_para.as_mut()
-                    {
-                        p.heading_level = Some(level);
-                    }
-                }
-                "outlineLvl" if in_p_pr => {
-                    if let Some(val) = find_xml_attr(&e, "val")
-                        && let Ok(lvl) = val.parse::<u8>()
-                        && lvl < 6
-                        && let Some(p) = cur_para.as_mut()
-                        && p.heading_level.is_none()
-                    {
-                        p.heading_level = Some(lvl + 1);
-                    }
-                }
-                "ilvl" if in_num_pr => {
-                    if let Some(val) = find_xml_attr(&e, "val")
-                        && let Ok(lvl) = val.parse::<usize>()
-                        && let Some(p) = cur_para.as_mut()
-                    {
-                        p.list_level = lvl.min(4);
-                    }
-                }
-                "numId" if in_num_pr => {
-                    if let Some(val) = find_xml_attr(&e, "val")
-                        && let Some(p) = cur_para.as_mut()
-                    {
-                        if val == "0" {
-                            p.is_list_item = false;
-                        } else {
-                            p.list_num_id = Some(val);
-                        }
-                    }
-                }
-                "b" if in_r_pr => run_bold = is_truthy_word_flag(find_xml_attr(&e, "val")),
-                "i" if in_r_pr => run_italic = is_truthy_word_flag(find_xml_attr(&e, "val")),
-                "rFonts" if in_r_pr => {
-                    if let Some(font) =
-                        find_xml_attr(&e, "ascii").or_else(|| find_xml_attr(&e, "hAnsi"))
-                        && is_monospace_font(&font)
-                    {
-                        run_mono = true;
-                    }
-                }
-                "tab" if in_r => run_text.push('\t'),
-                "br" | "cr" if in_r => run_text.push('\n'),
-                _ => {}
-            },
-            Ok(Event::Text(e)) if in_t => {
-                let decoded = e.xml_content(XmlVersion::Implicit1_0);
-                run_text.push_str(&decoded);
-            }
-            Ok(Event::GeneralRef(e)) if in_t => {
-                if let Ok(Some(ch)) = e.resolve_char_ref() {
-                    run_text.push(ch);
-                } else {
-                    let name = e.xml_content(XmlVersion::Implicit1_0);
-                    if let Some(resolved) = quick_xml::escape::resolve_xml_entity(&name) {
-                        run_text.push_str(resolved);
-                    }
-                }
-            }
-            Ok(Event::End(e)) => match e.local_name().as_ref() {
-                "t" => in_t = false,
-                "rPr" => in_r_pr = false,
-                "r" if in_r => {
-                    in_r = false;
-                    let styled = format_docx_run(&run_text, run_bold, run_italic, run_mono);
-                    if active_hyperlink_url.is_some() {
-                        hyperlink_text.push_str(&styled);
-                    } else if let Some(p) = cur_para.as_mut() {
-                        p.text.push_str(&styled);
-                    }
-                    run_text.clear();
-                }
-                "hyperlink" => {
-                    if let Some(url) = active_hyperlink_url.take() {
-                        let label = hyperlink_text.trim();
-                        if !label.is_empty()
-                            && let Some(p) = cur_para.as_mut()
-                        {
-                            p.text.push_str(&format!("[{label}]({url})"));
-                        }
-                    } else if !hyperlink_text.is_empty()
-                        && let Some(p) = cur_para.as_mut()
-                    {
-                        p.text.push_str(&hyperlink_text);
-                    }
-                    hyperlink_text.clear();
-                }
-                "numPr" => in_num_pr = false,
-                "pPr" => in_p_pr = false,
-                "p" => {
-                    if let Some(p) = cur_para.take() {
-                        let trimmed = p.text.trim();
-                        if !trimmed.is_empty() {
-                            if in_tc && table_depth == 1 {
-                                cur_cell_paras.push(trimmed.to_string());
-                            } else if table_depth == 0 {
-                                push_docx_paragraph(&mut doc.blocks, &p, ordered_nums);
-                            }
-                        }
-                    }
-                }
-                "tc" if table_depth == 1 => {
-                    in_tc = false;
-                    if cur_row.len() < limits.max_table_cols {
-                        cur_row.push(cur_cell_paras.join("\n"));
-                    } else {
-                        truncated_table_cols = true;
-                    }
-                    cur_cell_paras.clear();
-                }
-                "tr" if table_depth == 1 => {
-                    if !cur_row.is_empty() {
-                        if table_rows.len() < limits.max_table_rows {
-                            table_rows.push(std::mem::take(&mut cur_row));
-                        } else {
-                            truncated_table_rows = true;
-                            cur_row.clear();
-                        }
-                    }
-                }
-                "tbl" => {
-                    if table_depth == 1 && !table_rows.is_empty() {
-                        let mut iter = table_rows.drain(..);
-                        if let Some(headers) = iter.next() {
-                            let rows: Vec<Vec<String>> = iter.collect();
-                            doc.blocks.push(Block::Table { headers, rows });
-                        }
-                    }
-                    table_depth = table_depth.saturating_sub(1);
-                }
-                _ => {}
-            },
-            Ok(Event::Eof) => break,
-            Err(err) => {
-                return Err(CoreError::ParseError {
+        buf.clear();
+        let (resolved, ev) =
+            reader
+                .read_resolved_event_into(&mut buf)
+                .map_err(|err| CoreError::ParseError {
                     format: "DOCX",
                     detail: format!("正文 XML 解析失败：{err}"),
-                });
+                })?;
+
+        match ev {
+            Event::Start(e) => {
+                if tag_stack.len() >= MAX_XML_DEPTH {
+                    return Err(CoreError::ParseError {
+                        format: "DOCX",
+                        detail: format!("XML 嵌套层级超过安全上限（{MAX_XML_DEPTH}）。"),
+                    });
+                }
+                let qname = e.name().as_ref().to_string();
+                let ns = classify_docx_ns(&resolved);
+                let local = e.local_name().as_ref().to_string();
+                tag_stack.push(qname);
+
+                if ns == DocxNs::Mc && local == "AlternateContent" {
+                    let mut total_events = 0usize;
+                    let selected = read_alternate_content_events(
+                        &mut reader,
+                        &mut buf,
+                        &mut tag_stack,
+                        &mut total_events,
+                    )?;
+                    for se in &selected {
+                        state.apply_event(se);
+                    }
+                    continue;
+                }
+
+                let buffered = BufferedDocxEvent::Start {
+                    ns,
+                    local,
+                    attrs: collect_attrs(&e),
+                };
+                state.apply_event(&buffered);
             }
+            Event::Empty(e) => {
+                let buffered = BufferedDocxEvent::Empty {
+                    ns: classify_docx_ns(&resolved),
+                    local: e.local_name().as_ref().to_string(),
+                    attrs: collect_attrs(&e),
+                };
+                state.apply_event(&buffered);
+            }
+            Event::Text(e) => {
+                let text = e.xml_content(XmlVersion::Implicit1_0).into_owned();
+                state.apply_event(&BufferedDocxEvent::Text(text));
+            }
+            Event::GeneralRef(e) => {
+                let text = if let Ok(Some(ch)) = e.resolve_char_ref() {
+                    Some(ch.to_string())
+                } else {
+                    let name = e.xml_content(XmlVersion::Implicit1_0);
+                    quick_xml::escape::resolve_xml_entity(&name).map(str::to_owned)
+                };
+                if let Some(t) = text {
+                    state.apply_event(&BufferedDocxEvent::Text(t));
+                }
+            }
+            Event::End(e) => {
+                let name_buf = e.name();
+                let qname = name_buf.as_ref();
+                if tag_stack.last().is_some_and(|open| open.as_str() == qname) {
+                    tag_stack.pop();
+                }
+                let buffered = BufferedDocxEvent::End {
+                    ns: classify_docx_ns(&resolved),
+                    local: e.local_name().as_ref().to_string(),
+                };
+                state.apply_event(&buffered);
+            }
+            Event::Eof => break,
             _ => {}
         }
-        buf.clear();
     }
 
-    if truncated_table_rows {
+    let truncated_rows = state.truncated_table_rows;
+    let truncated_cols = state.truncated_table_cols;
+    if truncated_rows {
         doc.meta.warnings.push(format!(
             "Word 表格超过 {} 行上限，超出部分已自动截断。",
             limits.max_table_rows
         ));
     }
-    if truncated_table_cols {
+    if truncated_cols {
         doc.meta.warnings.push(format!(
             "Word 表格超过 {} 列上限，超出列已自动截断。",
             limits.max_table_cols
@@ -709,5 +1688,310 @@ mod tests {
             .parse(&bomb, "bomb.docx", &limits)
             .expect_err("zip bomb should be blocked");
         assert!(matches!(err, CoreError::SecurityLimitExceeded(_)));
+    }
+
+    #[test]
+    fn nested_textbox_preserves_outer_paragraph_before_and_after() {
+        let doc_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:r><w:t xml:space="preserve">before </w:t></w:r>
+      <w:drawing>
+        <w:txbxContent>
+          <w:p><w:r><w:t>inside box</w:t></w:r></w:p>
+        </w:txbxContent>
+      </w:drawing>
+      <w:r><w:t xml:space="preserve">after</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        let bytes = make_zip(&[("word/document.xml", doc_xml.as_bytes())]);
+        let doc = DocxParser
+            .parse(&bytes, "textbox.docx", &Limits::default())
+            .expect("docx parses");
+
+        assert_eq!(
+            doc.blocks,
+            vec![
+                Block::Paragraph(String::from("before after")),
+                Block::Paragraph(String::from("inside box")),
+            ]
+        );
+    }
+
+    #[test]
+    fn alternate_content_picks_single_branch_by_content() {
+        let doc_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+            xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+  <w:body>
+    <mc:AlternateContent>
+      <mc:Choice Requires="wps">
+        <w:p><w:txbxContent><w:p><w:r><w:t>ChoiceBox</w:t></w:r></w:p></w:txbxContent></w:p>
+      </mc:Choice>
+      <mc:Fallback>
+        <w:p><w:txbxContent><w:p><w:r><w:t>FallbackBox</w:t></w:r></w:p></w:txbxContent></w:p>
+      </mc:Fallback>
+    </mc:AlternateContent>
+    <mc:AlternateContent>
+      <mc:Choice Requires="wps">
+        <w:p><w:r><w:t>OnlyChoice</w:t></w:r></w:p>
+      </mc:Choice>
+      <mc:Fallback>
+        <w:p><w:r><w:t></w:t></w:r></w:p>
+      </mc:Fallback>
+    </mc:AlternateContent>
+    <mc:AlternateContent>
+      <mc:Choice Requires="m">
+        <w:p><m:oMath><m:r><m:t>a+b</m:t></m:r></m:oMath></w:p>
+      </mc:Choice>
+      <mc:Fallback>
+        <w:p/>
+      </mc:Fallback>
+    </mc:AlternateContent>
+  </w:body>
+</w:document>"#;
+        let bytes = make_zip(&[("word/document.xml", doc_xml.as_bytes())]);
+        let doc = DocxParser
+            .parse(&bytes, "alt.docx", &Limits::default())
+            .expect("docx parses");
+
+        assert_eq!(
+            doc.blocks,
+            vec![
+                Block::Paragraph(String::from("FallbackBox")),
+                Block::Paragraph(String::from("OnlyChoice")),
+                Block::Paragraph(String::from("a+b")),
+            ]
+        );
+    }
+
+    #[test]
+    fn omml_math_preserves_outer_paragraph_and_inline_text() {
+        let doc_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+  <w:body>
+    <w:p>
+      <w:r><w:t xml:space="preserve">Formula </w:t></w:r>
+      <m:oMath>
+        <m:r><m:t>E=</m:t></m:r>
+        <m:r><m:t>mc^2</m:t></m:r>
+      </m:oMath>
+      <w:r><w:t xml:space="preserve"> done</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        let bytes = make_zip(&[("word/document.xml", doc_xml.as_bytes())]);
+        let doc = DocxParser
+            .parse(&bytes, "math.docx", &Limits::default())
+            .expect("docx parses");
+
+        assert_eq!(
+            doc.blocks,
+            vec![Block::Paragraph(String::from("Formula E=mc^2 done"))]
+        );
+    }
+
+    #[test]
+    fn rejects_excessive_xml_depth_guardrail() {
+        let mut xml = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+        );
+        for _ in 0..130 {
+            xml.push_str("<w:sdt>");
+        }
+        xml.push_str("<w:p><w:r><w:t>deep</w:t></w:r></w:p>");
+        for _ in 0..130 {
+            xml.push_str("</w:sdt>");
+        }
+        xml.push_str("</w:body></w:document>");
+
+        let bytes = make_zip(&[("word/document.xml", xml.as_bytes())]);
+        let err = DocxParser
+            .parse(&bytes, "deep.docx", &Limits::default())
+            .expect_err("deep nesting must fail");
+        match err {
+            CoreError::ParseError { format, detail } => {
+                assert_eq!(format, "DOCX");
+                assert!(detail.contains("128"), "unexpected detail: {detail}");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_strict_ooxml_namespace_docx() {
+        let doc_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://purl.oclc.org/ooxml/wordprocessingml/main">
+  <w:body>
+    <w:p><w:r><w:t>Strict Word</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#;
+        let bytes = make_zip(&[("word/document.xml", doc_xml.as_bytes())]);
+        let doc = DocxParser
+            .parse(&bytes, "strict.docx", &Limits::default())
+            .expect("strict docx parses");
+        assert_eq!(
+            doc.blocks,
+            vec![Block::Paragraph(String::from("Strict Word"))]
+        );
+    }
+
+    #[test]
+    fn isolates_vanish_aggregates_runs_cleans_hyperlinks_and_blocks_del() {
+        let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <w:body>
+    <w:p>
+      <w:r><w:t>Hello </w:t></w:r>
+      <w:r><w:rPr><w:vanish/></w:rPr><w:t>VAN1 </w:t></w:r>
+      <w:r><w:rPr><w:vanish/></w:rPr><w:t>VAN2</w:t></w:r>
+      <w:del><w:r><w:delText>DEL_TEXT</w:delText></w:r><w:r><w:t>DEL_T</w:t></w:r></w:del>
+      <w:ins><w:r><w:t>INS_OK</w:t></w:r></w:ins>
+    </w:p>
+    <w:p>
+      <w:pPr><w:rPr><w:vanish/></w:rPr></w:pPr>
+      <w:r><w:t>INHERITED_VAN</w:t></w:r>
+      <w:r><w:rPr><w:vanish w:val="0"/></w:rPr><w:t>OVERRIDE_OK</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:hyperlink r:id="rId1">
+        <w:r><w:rPr><w:vanish/></w:rPr><w:t>SECRET_LINK</w:t></w:r>
+      </w:hyperlink>
+      <w:hyperlink r:id="rId1">
+        <w:r><w:rPr><w:vanish/></w:rPr><w:t>HID_</w:t></w:r>
+        <w:r><w:t>VisibleLink</w:t></w:r>
+      </w:hyperlink>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        let rels_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com"/>
+</Relationships>"#;
+        let bytes = make_zip(&[
+            ("word/document.xml", doc_xml.as_bytes()),
+            ("word/_rels/document.xml.rels", rels_xml.as_bytes()),
+        ]);
+
+        let isolated = DocxParser
+            .parse_with_context(
+                &bytes,
+                "vanish.docx",
+                &Limits::default(),
+                &ParseContext::default(),
+            )
+            .expect("docx isolate");
+        let rendered = format!("{:?}", isolated.blocks);
+        assert!(rendered.contains("Hello INS_OK"), "got: {rendered}");
+        assert!(rendered.contains("OVERRIDE_OK"), "got: {rendered}");
+        assert!(
+            rendered.contains("[VisibleLink](https://example.com)"),
+            "got: {rendered}"
+        );
+        assert!(!rendered.contains("[]("), "empty link leaked: {rendered}");
+        for secret in [
+            "VAN1",
+            "VAN2",
+            "DEL_TEXT",
+            "DEL_T",
+            "INHERITED_VAN",
+            "SECRET_LINK",
+            "HID_",
+        ] {
+            assert!(!rendered.contains(secret), "leaked {secret}: {rendered}");
+        }
+        // 按段落聚合：3 个段落各 1 条 HiddenRun（SpecRule），不会按碎片 run 拆分
+        assert_eq!(isolated.pending_hidden.len(), 3);
+        assert!(isolated.pending_hidden.iter().all(|f| {
+            f.kind == HiddenKind::HiddenRun
+                && f.basis == HiddenBasis::SpecRule
+                && f.action == HiddenAction::Isolated
+                && f.preview.is_none()
+        }));
+
+        let keep_ctx = ParseContext {
+            hidden_policy: HiddenPolicy::Keep,
+            ..ParseContext::default()
+        };
+        let kept = DocxParser
+            .parse_with_context(&bytes, "vanish.docx", &Limits::default(), &keep_ctx)
+            .expect("docx keep");
+        let kept_rendered = format!("{:?}", kept.blocks);
+        assert!(kept_rendered.contains("VAN1"));
+        assert!(!kept_rendered.contains("DEL_TEXT"));
+        assert!(
+            kept.pending_hidden
+                .iter()
+                .all(|f| f.action == HiddenAction::Kept)
+        );
+    }
+
+    #[test]
+    fn docx_heuristics_respect_dark_shading_and_strict_mode() {
+        let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:rPr><w:color w:val="FFFFFF"/></w:rPr><w:t>WHITE_SUSPECT</w:t></w:r></w:p>
+    <w:p><w:r><w:rPr><w:webHidden/></w:rPr><w:t>WEB_HID</w:t></w:r></w:p>
+    <w:p><w:r><w:rPr><w:sz w:val="2"/></w:rPr><w:t>TINY_TXT</w:t></w:r></w:p>
+    <w:p>
+      <w:pPr><w:shd w:val="clear" w:fill="333333"/></w:pPr>
+      <w:r><w:rPr><w:color w:val="FFFFFF"/></w:rPr><w:t>DARK_PARA_OK</w:t></w:r>
+    </w:p>
+    <w:tbl><w:tr><w:tc>
+      <w:tcPr><w:shd w:val="clear" w:fill="1F4E79"/></w:tcPr>
+      <w:p><w:r><w:rPr><w:color w:val="FFFFFF"/></w:rPr><w:t>DARK_HDR_OK</w:t></w:r></w:p>
+    </w:tc></w:tr></w:tbl>
+  </w:body>
+</w:document>"#;
+        let bytes = make_zip(&[("word/document.xml", doc_xml.as_bytes())]);
+
+        let isolated = DocxParser
+            .parse_with_context(
+                &bytes,
+                "heur.docx",
+                &Limits::default(),
+                &ParseContext::default(),
+            )
+            .expect("docx isolate");
+        let iso_rendered = format!("{:?}", isolated.blocks);
+        for text in [
+            "WHITE_SUSPECT",
+            "WEB_HID",
+            "TINY_TXT",
+            "DARK_PARA_OK",
+            "DARK_HDR_OK",
+        ] {
+            assert!(iso_rendered.contains(text), "missing {text}");
+        }
+        assert_eq!(isolated.pending_hidden.len(), 3);
+        assert!(isolated.pending_hidden.iter().all(|f| {
+            f.basis == HiddenBasis::Heuristic && f.action == HiddenAction::KeptSuspect
+        }));
+
+        let strict_ctx = ParseContext {
+            hidden_policy: HiddenPolicy::Strict,
+            ..ParseContext::default()
+        };
+        let strict = DocxParser
+            .parse_with_context(&bytes, "heur.docx", &Limits::default(), &strict_ctx)
+            .expect("docx strict");
+        let strict_rendered = format!("{:?}", strict.blocks);
+        assert!(strict_rendered.contains("DARK_PARA_OK"));
+        assert!(strict_rendered.contains("DARK_HDR_OK"));
+        for secret in ["WHITE_SUSPECT", "WEB_HID", "TINY_TXT"] {
+            assert!(!strict_rendered.contains(secret), "leaked {secret}");
+        }
+        assert!(
+            strict
+                .pending_hidden
+                .iter()
+                .all(|f| f.action == HiddenAction::Isolated)
+        );
     }
 }

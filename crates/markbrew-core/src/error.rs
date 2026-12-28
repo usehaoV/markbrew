@@ -36,6 +36,13 @@ pub enum CoreError {
     #[error("PDF 包含 {pages} 页但未提取到可用文本层（疑似纯图像扫描件）：{hint}")]
     NeedsOcr { pages: usize, hint: String },
 
+    #[error("隐藏内容策略拦截：{summary}")]
+    HiddenContentDetected {
+        spec_count: usize,
+        heuristic_count: usize,
+        summary: String,
+    },
+
     #[error("参数或选项无效：{0}")]
     InvalidOption(String),
 

@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use zip::ZipArchive;
 
 use crate::error::CoreError;
-use crate::ir::{Block, Document, FormatKind, RedactionReport, TokenReport};
+use crate::ir::{
+    Block, Document, FormatKind, HiddenPolicy, HiddenSummary, RedactionReport, TokenReport,
+};
 use crate::limits::Limits;
 use crate::parser::zip_guard::populate_ooxml_core_meta;
 use crate::pipeline::{PipelineOptions, convert_bytes};
@@ -23,6 +25,8 @@ const PDF_SAMPLE_HEAD_PAGES: usize = 3;
 pub struct InspectOptions {
     pub format_override: Option<FormatKind>,
     pub deep: bool,
+    pub security: bool,
+    pub show_hidden: bool,
     pub redact: bool,
     pub count_tokens: bool,
     pub token_encoding: TokenEncoding,
@@ -35,6 +39,8 @@ impl Default for InspectOptions {
         Self {
             format_override: None,
             deep: false,
+            security: false,
+            show_hidden: false,
             redact: false,
             count_tokens: true,
             token_encoding: TokenEncoding::default(),
@@ -99,6 +105,14 @@ pub struct InspectDeepInfo {
     pub tokens: Option<TokenReport>,
 }
 
+/// `--security` 隐藏内容安全体检结果（不回显正文 Markdown）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecurityInspectInfo {
+    pub full_scan: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<HiddenSummary>,
+}
+
 /// `markbrew inspect` 结构化诊断报告。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InspectReport {
@@ -126,6 +140,8 @@ pub struct InspectReport {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deep: Option<InspectDeepInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security: Option<SecurityInspectInfo>,
 }
 
 /// 对内存字节流执行离线轻量体检（可选 `--deep` 触发完整解析与统计）。
@@ -161,6 +177,7 @@ pub fn inspect_bytes(
         warnings: Vec::new(),
         error: None,
         deep: None,
+        security: None,
     };
 
     let format = match detect_format(source_name, bytes, opts.format_override) {
@@ -192,6 +209,10 @@ pub fn inspect_bytes(
 
     if opts.deep && report.supported && !report.encrypted {
         run_deep_inspect(source_name, bytes, opts, &mut report);
+    }
+
+    if opts.security && report.supported && !report.encrypted {
+        run_security_inspect(source_name, bytes, opts, &mut report);
     }
 
     Ok(report)
@@ -544,6 +565,89 @@ fn run_deep_inspect(
                 created_at: output.document.meta.created_at,
                 redaction: output.report.redaction,
                 tokens: output.report.tokens,
+            });
+        }
+        Err(CoreError::NeedsOcr { hint, pages }) => {
+            report.needs_ocr = true;
+            if let Some(ref mut pdf) = report.pdf {
+                pdf.text_layer_detected = Some(false);
+            }
+            let msg = format!("PDF 包含 {pages} 页但未提取到可用文本层：{hint}");
+            if !report.warnings.contains(&msg) {
+                report.warnings.push(msg.clone());
+            }
+            report.error = Some(msg);
+        }
+        Err(CoreError::EncryptedOrProtected(msg)) => {
+            report.encrypted = true;
+            report.supported = false;
+            if !report.warnings.contains(&msg) {
+                report.warnings.push(msg.clone());
+            }
+            report.error = Some(msg);
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            report.supported = false;
+            if !report.warnings.contains(&msg) {
+                report.warnings.push(msg.clone());
+            }
+            report.error = Some(msg);
+        }
+    }
+}
+
+fn run_security_inspect(
+    source_name: &str,
+    bytes: &[u8],
+    opts: &InspectOptions,
+    report: &mut InspectReport,
+) {
+    let supports_layout_audit = matches!(
+        report.format,
+        Some(
+            FormatKind::Docx
+                | FormatKind::Xlsx
+                | FormatKind::Pptx
+                | FormatKind::Html
+                | FormatKind::Epub
+                | FormatKind::Pdf
+        )
+    );
+
+    if !supports_layout_audit {
+        report.security = Some(SecurityInspectInfo {
+            full_scan: false,
+            hidden: None,
+        });
+        let msg = String::from("该格式不支持版式隐藏审计（纯文本或结构化文本按原样处理）。");
+        if !report.warnings.contains(&msg) {
+            report.warnings.push(msg);
+        }
+        return;
+    }
+
+    let pipeline_opts = PipelineOptions {
+        format_override: opts.format_override,
+        pages: opts.pages.clone(),
+        hidden_policy: HiddenPolicy::Keep,
+        show_hidden: opts.show_hidden,
+        redact: opts.redact,
+        count_tokens: false,
+        limits: opts.limits,
+        ..PipelineOptions::default()
+    };
+
+    match convert_bytes(source_name, bytes, &pipeline_opts) {
+        Ok(output) => {
+            for w in &output.document.meta.warnings {
+                if !report.warnings.contains(w) {
+                    report.warnings.push(w.clone());
+                }
+            }
+            report.security = Some(SecurityInspectInfo {
+                full_scan: true,
+                hidden: output.report.hidden,
             });
         }
         Err(CoreError::NeedsOcr { hint, pages }) => {

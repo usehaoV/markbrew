@@ -6,8 +6,9 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
+rust-version = "1.92"
 authors = ["markbrew contributors"]
 license-file = "LICENSE"
 repository = "https://github.com/usehaoV/markbrew"
@@ -20,8 +21,10 @@ clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 csv = "1.4"
 encoding_rs = "0.8"
-htmd = "0.8"
+htmd = { version = "0.8", features = ["rcdom"] }
+html5ever = "0.40"
 ignore = "0.4"
+markup5ever_rcdom = "0.40"
 pdf_oxide = { version = "0.3", default-features = false, features = ["legacy-crypto"] }
 quick-xml = "0.43"
 rayon = "1"

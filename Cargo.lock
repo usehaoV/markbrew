@@ -796,6 +796,7 @@ checksum = "501a40656eea1339ac031895b1a4b4d4bf89c9411228a3dafe01e3db68c0e593"
 dependencies = [
  "ego-tree",
  "html5ever",
+ "markup5ever_rcdom",
 ]
 
 [[package]]
@@ -997,8 +998,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
-name = "markbrew-cli"
-version = "0.2.1"
+name = "markbrew"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1016,13 +1017,15 @@ dependencies = [
 
 [[package]]
 name = "markbrew-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "calamine",
  "chardetng",
  "csv",
  "encoding_rs",
  "htmd",
+ "html5ever",
+ "markup5ever_rcdom",
  "pdf_oxide",
  "quick-xml 0.43.0",
  "serde",
@@ -1042,6 +1045,18 @@ dependencies = [
  "log",
  "tendril",
  "web_atoms",
+]
+
+[[package]]
+name = "markup5ever_rcdom"
+version = "0.40.1+unofficial"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "64206f12eb431c03d9b6f293846f8b0517578905b6c0cac266aa52f09c11ad7c"
+dependencies = [
+ "html5ever",
+ "markup5ever",
+ "tendril",
+ "xml5ever",
 ]
 
 [[package]]
@@ -1704,6 +1719,7 @@ dependencies = [
  "parking_lot",
  "phf_shared",
  "precomputed-hash",
+ "serde",
 ]
 
 [[package]]
@@ -2135,6 +2151,16 @@ dependencies = [
  "kurbo",
  "log",
  "read-fonts",
+]
+
+[[package]]
+name = "xml5ever"
+version = "0.40.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "73290529dc9bc6c6155bf77fdd70ce0061f98ad387586aa3104cddab29206961"
+dependencies = [
+ "log",
+ "markup5ever",
 ]
 
 [[package]]

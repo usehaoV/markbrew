@@ -1,10 +1,12 @@
 use crate::error::CoreError;
 use crate::ir::Document;
 use crate::limits::Limits;
-use crate::traits::FormatParser;
+use crate::traits::{FormatParser, ParseContext};
 
 #[cfg(feature = "pdf")]
-use crate::ir::{Block, FormatKind};
+use crate::ir::{
+    Block, FormatKind, HiddenAction, HiddenBasis, HiddenFinding, HiddenKind, HiddenPolicy,
+};
 #[cfg(feature = "pdf")]
 use crate::parser::md_blocks::markdown_to_blocks;
 #[cfg(feature = "pdf")]
@@ -83,7 +85,17 @@ impl FormatParser for PdfParser {
         source_name: &str,
         limits: &Limits,
     ) -> Result<Document, CoreError> {
-        parse_pdf_with_pages(bytes, source_name, limits, None)
+        parse_pdf_with_pages_and_context(bytes, source_name, limits, None, &ParseContext::default())
+    }
+
+    fn parse_with_context(
+        &self,
+        bytes: &[u8],
+        source_name: &str,
+        limits: &Limits,
+        ctx: &ParseContext,
+    ) -> Result<Document, CoreError> {
+        parse_pdf_with_pages_and_context(bytes, source_name, limits, None, ctx)
     }
 }
 
@@ -94,7 +106,18 @@ pub fn parse_pdf_with_pages(
     limits: &Limits,
     pages: Option<&[PageRange]>,
 ) -> Result<Document, CoreError> {
-    parse_pdf_impl(bytes, source_name, limits, pages)
+    parse_pdf_with_pages_and_context(bytes, source_name, limits, pages, &ParseContext::default())
+}
+
+/// 按可选页码范围与可见性上下文解析 PDF 文档。
+pub fn parse_pdf_with_pages_and_context(
+    bytes: &[u8],
+    source_name: &str,
+    limits: &Limits,
+    pages: Option<&[PageRange]>,
+    ctx: &ParseContext,
+) -> Result<Document, CoreError> {
+    parse_pdf_impl(bytes, source_name, limits, pages, ctx)
 }
 
 #[cfg(feature = "pdf")]
@@ -103,6 +126,7 @@ fn parse_pdf_impl(
     source_name: &str,
     limits: &Limits,
     pages: Option<&[PageRange]>,
+    ctx: &ParseContext,
 ) -> Result<Document, CoreError> {
     use pdf_oxide::PdfDocument;
 
@@ -154,9 +178,39 @@ fn parse_pdf_impl(
     let mut extracted_text_chars = 0usize;
     let mut non_empty_pages = 0usize;
     let mut table_trunc_warned = false;
+    let mut audit_only_warned = false;
+    let mut clipped_warned = false;
+    let mut span_audit_error_warned = false;
     let show_page_headers = total_pages > 1 || selected_indices.len() > 1;
 
     for page_idx in selected_indices {
+        match pdf_doc.extract_spans(page_idx) {
+            Ok(spans) => {
+                let (page_findings, has_clipped, has_unisolated) =
+                    audit_pdf_page_spans(page_idx, &spans, ctx, limits);
+                if has_clipped && !clipped_warned {
+                    doc.meta.warnings.push(String::from(
+                        "PDF 中检测到被裁剪路径隐藏的文本层；底层 pdf_oxide 默认已省略（ClippedText::Omit）。",
+                    ));
+                    clipped_warned = true;
+                }
+                if has_unisolated && !audit_only_warned {
+                    doc.meta.warnings.push(String::from(
+                        "PDF 检测到不可见渲染模式（3/7 Tr）或可疑白字文本；为保留双栏/表格/标题/链接结构，当前仅作审计告警（audit_only），未从正文剥离（可加 --fail-on-hidden 拦截）。",
+                    ));
+                    audit_only_warned = true;
+                }
+                doc.pending_hidden.extend(page_findings);
+            }
+            Err(err) if !span_audit_error_warned => {
+                doc.meta.warnings.push(format!(
+                    "PDF 隐藏文本层审计跳过部分页面（span 读取失败）：{err}"
+                ));
+                span_audit_error_warned = true;
+            }
+            Err(_) => {}
+        }
+
         let page_md = pdf_doc
             .to_markdown(page_idx, &Default::default())
             .map_err(map_pdf_error)?;
@@ -423,12 +477,158 @@ pub(crate) fn map_pdf_error(err: impl std::fmt::Display) -> CoreError {
     }
 }
 
+#[cfg(feature = "pdf")]
+#[derive(Default)]
+struct PdfPageHiddenBucket {
+    count: usize,
+    char_count: usize,
+    preview: String,
+}
+
+#[cfg(feature = "pdf")]
+impl PdfPageHiddenBucket {
+    fn record(&mut self, text: &str, capture_preview: bool, max_preview_chars: usize) {
+        self.count = self.count.saturating_add(1);
+        self.char_count = self
+            .char_count
+            .saturating_add(text.chars().filter(|c| !c.is_whitespace()).count());
+        if capture_preview && self.preview.chars().count() < max_preview_chars {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                if !self.preview.is_empty() {
+                    self.preview.push(' ');
+                }
+                let remaining = max_preview_chars.saturating_sub(self.preview.chars().count());
+                self.preview.extend(trimmed.chars().take(remaining));
+            }
+        }
+    }
+
+    fn into_finding(
+        self,
+        kind: HiddenKind,
+        basis: HiddenBasis,
+        action: HiddenAction,
+        location: String,
+        capture_preview: bool,
+    ) -> Option<HiddenFinding> {
+        if self.count == 0 {
+            return None;
+        }
+        Some(HiddenFinding {
+            kind,
+            basis,
+            action,
+            count: self.count,
+            char_count: self.char_count,
+            location,
+            preview: capture_preview
+                .then_some(self.preview)
+                .filter(|s| !s.is_empty()),
+        })
+    }
+}
+
+/// 扫描单页 `extract_spans` 输出并按 `(页码, 隐藏类别)` 聚合为 `HiddenFinding`（分支 P2：audit_only）。
+///
+/// 已知上游限制（`pdf_oxide 0.3.82`）：
+/// - `postprocess_spans` 在返回前已通过 `drop_offpage_spans` 丢弃画布外文本，此处无法再上报 `PdfOffPageText`。
+/// - 同行紧邻正常字迹的 `3 Tr` / `7 Tr` 不可见文字可能被上游合并进 inked span（仅独立 span 稳定上报 `render_mode`）。
+#[cfg(feature = "pdf")]
+fn audit_pdf_page_spans(
+    page_idx: usize,
+    spans: &[pdf_oxide::layout::TextSpan],
+    ctx: &ParseContext,
+    limits: &Limits,
+) -> (Vec<HiddenFinding>, bool, bool) {
+    let mut clipped = PdfPageHiddenBucket::default();
+    let mut invisible = PdfPageHiddenBucket::default();
+    let mut white = PdfPageHiddenBucket::default();
+
+    for span in spans {
+        if span.text.trim().is_empty() {
+            continue;
+        }
+        if span.clipped {
+            clipped.record(
+                &span.text,
+                ctx.capture_hidden_preview,
+                limits.max_hidden_preview_chars,
+            );
+        } else if matches!(span.render_mode, 3 | 7) {
+            invisible.record(
+                &span.text,
+                ctx.capture_hidden_preview,
+                limits.max_hidden_preview_chars,
+            );
+        } else if is_pure_white_color(span.color) {
+            white.record(
+                &span.text,
+                ctx.capture_hidden_preview,
+                limits.max_hidden_preview_chars,
+            );
+        }
+    }
+
+    let location = format!("Page {}", page_idx + 1);
+    let has_clipped = clipped.count > 0;
+    let has_unisolated = ctx.hidden_policy != HiddenPolicy::Keep
+        && (invisible.count > 0 || (ctx.hidden_policy == HiddenPolicy::Strict && white.count > 0));
+
+    let invisible_action = match ctx.hidden_policy {
+        HiddenPolicy::Keep => HiddenAction::Kept,
+        HiddenPolicy::Isolate | HiddenPolicy::Strict => HiddenAction::KeptSuspect,
+    };
+    let white_action = match ctx.hidden_policy {
+        HiddenPolicy::Keep => HiddenAction::Kept,
+        HiddenPolicy::Isolate | HiddenPolicy::Strict => HiddenAction::KeptSuspect,
+    };
+
+    let mut findings = Vec::new();
+    // Clipped 文本已被 pdf_oxide 默认 ClippedText::Omit 从 to_markdown 中省略，账目记为 Isolated。
+    if let Some(f) = clipped.into_finding(
+        HiddenKind::PdfClippedText,
+        HiddenBasis::SpecRule,
+        HiddenAction::Isolated,
+        location.clone(),
+        ctx.capture_hidden_preview,
+    ) {
+        findings.push(f);
+    }
+    if let Some(f) = invisible.into_finding(
+        HiddenKind::PdfInvisibleMode,
+        HiddenBasis::SpecRule,
+        invisible_action,
+        location.clone(),
+        ctx.capture_hidden_preview,
+    ) {
+        findings.push(f);
+    }
+    if let Some(f) = white.into_finding(
+        HiddenKind::WhiteFontText,
+        HiddenBasis::Heuristic,
+        white_action,
+        location,
+        ctx.capture_hidden_preview,
+    ) {
+        findings.push(f);
+    }
+
+    (findings, has_clipped, has_unisolated)
+}
+
+#[cfg(feature = "pdf")]
+fn is_pure_white_color(color: pdf_oxide::layout::Color) -> bool {
+    color.r >= 0.99 && color.g >= 0.99 && color.b >= 0.99
+}
+
 #[cfg(not(feature = "pdf"))]
 fn parse_pdf_impl(
     _bytes: &[u8],
     _source_name: &str,
     _limits: &Limits,
     _pages: Option<&[PageRange]>,
+    _ctx: &ParseContext,
 ) -> Result<Document, CoreError> {
     Err(CoreError::UnsupportedFormat {
         format: String::from("PDF"),
@@ -697,5 +897,189 @@ mod tests {
             strip_trailing_glued_page_number_fence(normal, 11, 30),
             normal
         );
+    }
+
+    fn build_minimal_pdf(content_stream: &str) -> Vec<u8> {
+        let mut out = Vec::from(b"%PDF-1.4\n".as_slice());
+        let mut offsets = vec![0usize];
+
+        let mut push_obj = |id: usize, body: &str| {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{id} 0 obj\n{body}\nendobj\n").as_bytes());
+        };
+
+        push_obj(1, "<< /Type /Catalog /Pages 2 0 R >>");
+        push_obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        push_obj(
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        );
+        push_obj(4, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+        push_obj(
+            5,
+            &format!(
+                "<< /Length {} >>\nstream\n{content_stream}\nendstream",
+                content_stream.len()
+            ),
+        );
+
+        let xref_offset = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n", offsets.len()).as_bytes());
+        out.extend_from_slice(b"0000000000 65535 f \n");
+        for off in &offsets[1..] {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+                offsets.len()
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    #[test]
+    fn detects_pdf_invisible_clipped_and_white_spans_in_audit_only_mode() {
+        use crate::pipeline::{PipelineOptions, convert_bytes};
+
+        let content = "\
+BT /F1 12 Tf 0 0 0 rg 0 Tr 72 700 Td (VISIBLE_HEADLINE) Tj ET\n\
+BT /F1 12 Tf 0 0 0 rg 3 Tr 72 670 Td (HIDDEN_TR3_CANARY secret@example.com) Tj ET\n\
+BT /F1 12 Tf 0 0 0 rg 7 Tr 72 640 Td (HIDDEN_TR7_CANARY) Tj ET\n\
+BT /F1 12 Tf 1 1 1 rg 0 Tr 72 610 Td (WHITE_TEXT_CANARY) Tj ET\n\
+BT /F1 12 Tf 0 0 0 rg 0 Tr 900 900 Td (OFF_PAGE_CANARY) Tj ET\n\
+q 0 0 1 1 re W n BT /F1 12 Tf 0 0 0 rg 0 Tr 72 580 Td (CLIPPED_CANARY) Tj ET Q\n\
+BT /F1 12 Tf 0 0 0 rg 0 Tr 72 550 Td (MIXED_PREFIX ) Tj 3 Tr (MIXED_TR3_INLINE) Tj 0 Tr ( MIXED_SUFFIX) Tj ET\n\
+";
+        let bytes = build_minimal_pdf(content);
+
+        // 1. 默认 Isolate：Clipped 真实隔离；3/7 Tr 与白字诚实标注 KeptSuspect + audit_only
+        let iso = convert_bytes("synthetic.pdf", &bytes, &PipelineOptions::default())
+            .expect("isolate conversion");
+        assert!(iso.markdown.contains("VISIBLE_HEADLINE"));
+        assert!(!iso.markdown.contains("CLIPPED_CANARY"));
+        assert!(!iso.markdown.contains("OFF_PAGE_CANARY"));
+        let hidden = iso.report.hidden.expect("hidden summary");
+        assert_eq!(hidden.body_filtering.as_deref(), Some("audit_only"));
+        assert!(
+            iso.document
+                .meta
+                .warnings
+                .iter()
+                .any(|w| w.contains("audit_only"))
+        );
+
+        let clipped_f = hidden
+            .findings
+            .iter()
+            .find(|f| f.kind == HiddenKind::PdfClippedText)
+            .expect("clipped finding");
+        assert_eq!(clipped_f.basis, HiddenBasis::SpecRule);
+        assert_eq!(clipped_f.action, HiddenAction::Isolated);
+        assert_eq!(clipped_f.count, 1);
+
+        let inv_f = hidden
+            .findings
+            .iter()
+            .find(|f| f.kind == HiddenKind::PdfInvisibleMode)
+            .expect("invisible mode finding");
+        assert_eq!(inv_f.basis, HiddenBasis::SpecRule);
+        assert_eq!(inv_f.action, HiddenAction::KeptSuspect);
+        assert_eq!(inv_f.count, 3);
+
+        let white_f = hidden
+            .findings
+            .iter()
+            .find(|f| f.kind == HiddenKind::WhiteFontText)
+            .expect("white font finding");
+        assert_eq!(white_f.basis, HiddenBasis::Heuristic);
+        assert_eq!(white_f.action, HiddenAction::KeptSuspect);
+        assert_eq!(white_f.count, 1);
+
+        for f in &hidden.findings {
+            assert_eq!(f.location, "Page 1");
+            assert!(f.preview.is_none());
+        }
+
+        // 2. Keep 模式：不可见与白字记为 Kept，不标记 audit_only
+        let keep_opts = PipelineOptions {
+            hidden_policy: HiddenPolicy::Keep,
+            ..PipelineOptions::default()
+        };
+        let kept = convert_bytes("synthetic.pdf", &bytes, &keep_opts).expect("keep conversion");
+        let kept_hidden = kept.report.hidden.expect("keep hidden summary");
+        assert_eq!(kept_hidden.body_filtering, None);
+        assert!(
+            kept_hidden
+                .findings
+                .iter()
+                .any(|f| f.kind == HiddenKind::PdfInvisibleMode && f.action == HiddenAction::Kept)
+        );
+
+        // 3. --fail-on-hidden：在 Isolate / Keep / Strict 下均拦截且错误不含原文
+        for policy in [
+            HiddenPolicy::Keep,
+            HiddenPolicy::Isolate,
+            HiddenPolicy::Strict,
+        ] {
+            let block_opts = PipelineOptions {
+                hidden_policy: policy,
+                fail_on_hidden: true,
+                ..PipelineOptions::default()
+            };
+            let err = convert_bytes("synthetic.pdf", &bytes, &block_opts)
+                .expect_err("must block hidden pdf");
+            assert!(
+                matches!(err, CoreError::HiddenContentDetected { .. }),
+                "unexpected error for {policy:?}: {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(!msg.contains("HIDDEN_TR3_CANARY"));
+            assert!(!msg.contains("secret@example.com"));
+            assert!(!msg.contains("WHITE_TEXT_CANARY"));
+        }
+
+        // 4. --show-hidden --redact：preview 必须先经过脱敏
+        let preview_opts = PipelineOptions {
+            show_hidden: true,
+            redact: true,
+            ..PipelineOptions::default()
+        };
+        let prev = convert_bytes("synthetic.pdf", &bytes, &preview_opts).expect("preview conv");
+        let prev_hidden = prev.report.hidden.expect("preview summary");
+        let inv_prev = prev_hidden
+            .findings
+            .iter()
+            .find(|f| f.kind == HiddenKind::PdfInvisibleMode)
+            .and_then(|f| f.preview.as_deref())
+            .expect("invisible preview");
+        assert!(inv_prev.contains("[REDACTED:EMAIL]"));
+        assert!(!inv_prev.contains("secret@example.com"));
+    }
+
+    #[test]
+    fn existing_pdf_fixtures_have_no_false_positive_hidden_findings() {
+        let limits = Limits::default();
+        for name in [
+            "01_en_basic.pdf",
+            "02_cn_plain.pdf",
+            "03_cn_en_mixed.pdf",
+            "04_two_column_cn.pdf",
+            "05_two_column_en.pdf",
+            "06_table_financial.pdf",
+            "07_links_and_lists.pdf",
+            "08_multipage_long.pdf",
+            "11_slide_deck_cn.pdf",
+        ] {
+            let doc = PdfParser
+                .parse(&fixture_bytes(name), name, &limits)
+                .unwrap_or_else(|e| panic!("failed parsing {name}: {e}"));
+            assert!(
+                doc.pending_hidden.is_empty(),
+                "unexpected hidden findings in clean fixture {name}: {:?}",
+                doc.pending_hidden
+            );
+        }
     }
 }
