@@ -28,6 +28,20 @@ allow = [
 [licenses.private]
 ignore = true
 
+[[licenses.clarify]]
+name = "markbrew"
+expression = "LicenseRef-MITNC-1.1"
+license-files = [
+    { path = "../../LICENSE", hash = 0xa325eaad },
+]
+
+[[licenses.clarify]]
+name = "markbrew-core"
+expression = "LicenseRef-MITNC-1.1"
+license-files = [
+    { path = "../../LICENSE", hash = 0xa325eaad },
+]
+
 [[licenses.exceptions]]
 name = "markbrew"
 allow = ["LicenseRef-MITNC-1.1"]
