@@ -29,13 +29,14 @@ markbrew/
 - 当前进度与验证快照：`ROADMAP.md`
 - 文档总索引：`docs/README.md`
 - 产品、技术与架构总设计：`docs/architecture.md`
+- 一键发布工作流：`workflows/release.md`（配套脚本 `scripts/release.ps1`）
 
 ## 约定与注意事项
 
 - Rust 版本与工程基线：采用 Rust `edition = "2024"`、`rust-version = "1.92"`，库错误用 `thiserror`，CLI 顶层用 `anyhow`，避免为假设需求提前引入重型插件系统或动态脚本运行时。
 - 零隐式联网与单二进制原则：默认全离线运行，核心转换链路不引入 Python、Node.js、ONNX 或 C/C++ 重量级运行时；高体积能力（如 `tiktoken-rs` 词表、`mcp`、`pdf`）通过 Cargo feature 可裁剪。
 - MCP `stdio` 铁律：`markbrew mcp` 运行期间，`stdout` 仅允许输出 MCP JSON-RPC 协议帧，所有日志与诊断信息必须写入 `stderr`。
-- 常见雷区：ZIP 类 Office 文件解析前必须先做魔数与解压上限预检；`Document IR` 与渲染输出分离，禁止在各个 Parser 里直接拼接最终 Markdown 后再回头做正则修补；文本清洗与脱敏逻辑优先单遍 O(N) 扫描，严防 ReDoS。
+- 常见雷区：ZIP 类 Office 文件解析前必须先做魔数与解压上限预检；`Document IR` 与渲染输出分离，禁止在各个 Parser 里直接拼接最终 Markdown 后再回头做正则修补；文本清洗与脱敏逻辑优先单遍 O(N) 扫描，严防 ReDoS；移除 crate 的 `publish = false` 后 `cargo-deny` 的 `[licenses.private] ignore = true` 不再生效，使用自定义 `license-file = "LICENSE"`（`MITNC-1.1`）的 crate 必须在 `deny.toml` 同时维护 `[[licenses.clarify]]`（含相对 crate 目录的路径与内容哈希）与 `[[licenses.exceptions]]`，改根目录 `LICENSE`、移动 crate 目录或新增可发布 crate 时须同步更新并在 `cargo-deny`（或 CI `Security & License Audit`）复验。
 - 构建产物与临时目录治理：`target/` 与 `.tmp/` 均为可重建缓存，永不入 Git，正式代码与夹具禁止依赖它们；日常开发优先用 `cargo check` 与定向 `cargo test`，仅在阶段门禁验收或发版前执行 `cargo build --release`，避免长期堆积 `debug` + `release` 双份大体积缓存；测试与基准临时产物统一写入 `.tmp/`（测试通过即自动清理，失败保留现场排障），一次性沙盒实验（含其子目录 `target/`）在结论落盘后必须立即自动删除。
 
 ## 项目红线

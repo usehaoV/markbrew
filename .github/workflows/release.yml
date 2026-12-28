@@ -26,7 +26,8 @@ jobs:
             target: aarch64-unknown-linux-gnu
             ext: tar.gz
             bin: markbrew
-          - os: macos-latest
+          # Cross-compile pure-Rust arm64 on macos-15-intel to avoid congested macos-latest ARM64 queue.
+          - os: macos-15-intel
             target: aarch64-apple-darwin
             ext: tar.gz
             bin: markbrew

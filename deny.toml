@@ -28,6 +28,10 @@ allow = [
 [licenses.private]
 ignore = true
 
+# Non-private crates using custom license-file = "LICENSE" are NOT skipped by
+# [licenses.private]. They require both [[licenses.clarify]] (path relative to
+# each crate's manifest dir) and [[licenses.exceptions]]. Editing root LICENSE
+# changes its hash; update both clarify entries together.
 [[licenses.clarify]]
 name = "markbrew"
 expression = "LicenseRef-MITNC-1.1"
