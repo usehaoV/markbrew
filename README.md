@@ -6,7 +6,7 @@ Pour in messy docs. Brew pure Markdown for LLMs.
 
 零 Python、零 ONNX 依赖的纯 Rust 单二进制文档转 Markdown CLI 与 `stdio` MCP Server。将办公文档、PDF、网页、邮件与结构化文本离线萃取为干净、脱敏、可切块的 Markdown、JSON 或 JSONL。
 
-> **核心优势（`v0.11.0`）**：**17 种纯离线格式**｜批处理较 `markitdown 0.1.10` 快 **60.1×**、峰值内存低 **5.0×**（`v0.1.0` 14 份轻量样本实测）｜单二进制即用（`v0.10.0` CI 实测默认版 `22.67 MiB`，瘦身版 `4.45 MiB`）｜默认隔离隐藏内容，支持 DOCX 显式修订痕迹、超大表重复表头与 RAG 溯源切块。
+> **核心优势（`v0.11.0`）**：**17 种纯离线格式**｜批处理较 `markitdown 0.1.10` 快 **60.1×**、峰值内存低 **5.0×**（`v0.1.0` 14 份轻量样本实测）｜单二进制即用（默认版 `22.68 MiB`，瘦身版 `4.47 MiB`）｜默认隔离隐藏内容，支持 DOCX 显式修订痕迹、超大表重复表头与 RAG 溯源切块。
 
 ## 安装
 
@@ -68,14 +68,14 @@ markbrew mcp --allow-root ./docs
 
 不确定时直接选**默认版**；仅在极小体积、无 PDF / 精确 BPE / MCP 需求时选瘦身版。
 
-| 对比项 | 默认版（`22.67 MiB`） | 瘦身版 `--no-default-features`（`4.45 MiB`） |
+| 对比项 | 默认版（`22.68 MiB`） | 瘦身版 `--no-default-features`（`4.47 MiB`） |
 | :--- | :--- | :--- |
 | 格式与能力 | 17 种格式、`tokens` + `pdf` + `mcp` 全开 | 16 种（无 `.pdf`，返回 `3`）；无精确 BPE 与 MCP（返回 `2`） |
 | 净化与切块 | 全部支持（含精确 `o200k_base` / `cl100k_base`） | 全部支持（确定性估算：中文 1 字约 1 tok） |
 
 ## 实测基准与工具选型
 
-Windows 10 x64（8 核）、14 份零敏感样本（8 PDF + DOCX/XLSX/PPTX/HTML/CSV/TXT），完整方法见 [bench/BENCHMARK.md](bench/BENCHMARK.md)（快照 `01c18ef`；上文体积为 `v0.10.0` CI 实测）。
+Windows 10 x64（8 核）、14 份零敏感样本（8 PDF + DOCX/XLSX/PPTX/HTML/CSV/TXT），完整方法见 [bench/BENCHMARK.md](bench/BENCHMARK.md)（快照 `01c18ef`；上文体积为 `v0.11.0` CI 实测）。
 
 | 核心指标 | `markbrew` 默认版 | Python `markitdown 0.1.10` |
 | :--- | ---: | ---: |

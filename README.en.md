@@ -6,7 +6,7 @@ Pour in messy docs. Brew pure Markdown for LLMs.
 
 A pure-Rust, single-binary document-to-Markdown CLI and `stdio` MCP Server with **zero Python** and **zero ONNX** dependencies. Convert office docs, PDFs, web pages, emails, and structured text offline into clean, redacted, chunk-ready Markdown, JSON, or JSONL.
 
-> **Why markbrew (`v0.11.0`)**: **17 offline formats** | **60.1×** faster batch wall clock & **5.0×** lower RSS vs `markitdown 0.1.10` (`v0.1.0`, 14 light samples) | Single binary (`v0.10.0` CI: `22.67 MiB` default / `4.45 MiB` slim) | Default hidden-content isolation, DOCX tracked-changes markup, repeated-header table splitting, and RAG provenance chunking.
+> **Why markbrew (`v0.11.0`)**: **17 offline formats** | **60.1×** faster batch wall clock & **5.0×** lower RSS vs `markitdown 0.1.10` (`v0.1.0`, 14 light samples) | Single binary (`22.68 MiB` default / `4.47 MiB` slim) | Default hidden-content isolation, DOCX tracked-changes markup, repeated-header table splitting, and RAG provenance chunking.
 
 ## Install
 
@@ -68,14 +68,14 @@ markbrew mcp --allow-root ./docs
 
 Pick the **default build** unless minimal binary size matters more than PDF parsing, exact BPE metering, and MCP.
 
-| Aspect | Default (`22.67 MiB`) | Slim `--no-default-features` (`4.45 MiB`) |
+| Aspect | Default (`22.68 MiB`) | Slim `--no-default-features` (`4.47 MiB`) |
 | :--- | :--- | :--- |
 | Formats & features | 17 formats, `tokens` + `pdf` + `mcp` enabled | 16 formats (no `.pdf`, exits `3`); no exact BPE or MCP (exits `2`) |
 | Purification & chunking | Full (exact `o200k_base` / `cl100k_base`) | Full (deterministic estimate: 1 CJK char ≈ 1 tok) |
 
 ## Benchmarks & How to Choose
 
-Windows 10 x64 (8-core), 14 desensitized files (8 PDFs + DOCX/XLSX/PPTX/HTML/CSV/TXT). Methodology in [bench/BENCHMARK.md](bench/BENCHMARK.md) (snapshot `01c18ef`; binary sizes above are `v0.10.0` CI releases).
+Windows 10 x64 (8-core), 14 desensitized files (8 PDFs + DOCX/XLSX/PPTX/HTML/CSV/TXT). Methodology in [bench/BENCHMARK.md](bench/BENCHMARK.md) (snapshot `01c18ef`; binary sizes above are `v0.11.0` CI releases).
 
 | Metric | `markbrew` Default | Python `markitdown 0.1.10` |
 | :--- | ---: | ---: |
