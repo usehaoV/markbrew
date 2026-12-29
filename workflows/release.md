@@ -10,7 +10,7 @@
 powershell -ExecutionPolicy Bypass -File scripts/release.ps1 -Version X.Y.Z -Bump
 ```
 
-该命令会同步修改根目录 `Cargo.toml` 的 `[workspace.package] version` 与 `crates/markbrew-cli/Cargo.toml` 的 `markbrew-core` 版本锁。之后按需执行 `cargo check --workspace` 刷新 `Cargo.lock`，在 `CHANGELOG.md` 补齐 `## [X.Y.Z]` 正文，完成双轨验证并提交推送到 `origin/main`。
+该命令会同步修改根目录 `Cargo.toml` 的 `[workspace.package] version` 与 `crates/markbrew-cli/Cargo.toml` 的 `markbrew-core` 版本锁。之后按需执行 `cargo check --workspace` 刷新 `Cargo.lock`，在 `CHANGELOG.md` 补齐 `## [X.Y.Z]` 正文（**标题下首行必填简洁英文 `**Summary**: ...`，写清解决的痛点与直接提效／收益**），滚动更新 `README.md` 与 `README.en.md` 中的**近 5 版价值表**（保留最新 5 个版本），完成双轨验证并提交推送到 `origin/main`。
 
 ## 四步闭环（单次总闸门）
 
@@ -28,7 +28,7 @@ powershell -ExecutionPolicy Bypass -File scripts/release.ps1 -Version X.Y.Z -Bum
      ```powershell
      powershell -ExecutionPolicy Bypass -File scripts/release.ps1 -Version X.Y.Z -VerifyOnly -UpgradeLocal
      ```
-4. **收尾回写**：将本次 Release URL、CI run、各平台耗时、资产数与本机升级验证结果以 `YYYY-MM-DD HH:MM` 写入 `ROADMAP.md`（若另有待提交的文档或工作流修订，按授权收口为一次提交）。
+4. **收尾回写**：将本次 Release URL、CI run、各平台耗时、资产数、Windows x64 默认/瘦身版实测体积与本机升级验证结果以 `YYYY-MM-DD HH:MM` 写入 `ROADMAP.md`，并同步回写双语 README 实测体积与滚动近 5 版价值表、核对 `CHANGELOG.md` 该版本含英文 `**Summary**:`（若另有待提交的文档或工作流修订，按授权收口为一次提交）。
 
 ## 常见坑点与门禁
 

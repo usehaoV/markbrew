@@ -8,6 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [0.9.0] - 2026-12-29
 
+**Summary**: Addresses context-blind RAG chunks and post-hoc offset tracking by adding opt-in `--chunk-context` breadcrumb headers (off by default, including `--preset rag`) and JSONL navigation metadata (`prev_chunk_id`, `next_chunk_id`, `char_start`, `char_end` aligned to rendered Markdown) while keeping `schema_version = 1` and full CLI/MCP parity.
+
 ### Added
 
 - **Optional `--chunk-context` breadcrumb header injection (zero new dependencies)**: Added `ChunkOptions::inject_context` / `PipelineOptions::chunk_context` and CLI flag `--chunk-context` (also accepted symmetrically as `chunk_context` in MCP `convert_file` and `convert_text`). When enabled alongside `--chunk-tokens` (or `--preset rag`), prepends `[上下文：H1 > H2]\n\n` after chunking when `heading_path` is non-empty (leaving empty `heading_path` chunks untouched) and recomputes `token_count` on the final content for both exact BPE (`tokens`) and slim estimator builds. `--preset rag` keeps `--chunk-context` off by default for backward compatibility; using `--chunk-context` without `--chunk-tokens` exits with code `2`.
@@ -19,6 +21,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [0.8.0] - 2026-12-29
 
+**Summary**: Normalizes flat inline HTML tables and escaped lists in MinerU v4 OCR output into clean GFM by default (preserving raw HTML for spans/nesting/oversized tables), and recovers previously dropped DOCX footnotes, endnotes, and comments under existing Human-View hidden-content safeguards.
+
 ### Added
 
 - **MinerU v4 Markdown light normalization (zero new dependencies, enabled by default)**: Added and exported `normalize_ocr_markdown` in `markbrew-core` (reusing always-on `htmd` and `compact_html_markdown`, wired into `mineru.rs` ZIP extraction). Unescapes leading `\- ` list markers to `- ` and converts flat inline HTML `<table>...</table>` blocks (including headerless `<tr><td>` tables by promoting the first row to `<th>`) into compact GFM pipe tables so they enter `Document` IR as first-class `Block::Table` and `Block::List`. Protects fenced code blocks (`` ``` `` / `~~~`), ignores `colspan=` text inside cell prose, and safely preserves raw HTML on `colspan`/`rowspan`, nested `<table>`, unclosed tags, or blocks exceeding `256 KiB`.
@@ -29,6 +33,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Docs**: Updated `README.md`, `README.en.md`, `docs/guides/ocr-setup.md`, and `ROADMAP.md` to reflect `v0.8.0` MinerU light normalization and DOCX footnote/endnote/comment support (`ocr` remains default-off and `markbrew mcp` isolation is unchanged; Windows x64 release size labels retain the `v0.7.0` CI measurements pending the `v0.8.0` tag build).
 
 ## [0.7.0] - 2026-12-29
+
+**Summary**: Unblocks scanned PDFs via opt-in BYOK external OCR routing (`--features ocr`, default-off) with cost caps, local SHA-256 caching, and zero-request dry runs while keeping default binaries 100% offline and `markbrew mcp` completely isolated from external calls.
 
 ### Added
 
@@ -47,6 +53,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [0.6.0] - 2026-12-29
 
+**Summary**: Expands zero-new-dependency offline coverage from 13 to 17 formats (adding `.ipynb`, `.yaml`/`.yml`, `.toml`, and `.log`) with base64/ANSI noise reduction, and cuts macOS Release CI build time from `35m 0s` to `10m 36s` (~3.3x faster).
+
 ### Added
 
 - **4 new zero-new-dependency offline formats (13 -> 17)**:
@@ -62,6 +70,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [0.5.0] - 2026-12-29
 
+**Summary**: Brings OMML-to-LaTeX equation fidelity and duplicate-fallback suppression to PowerPoint decks (zero new deps), and opens one-command ecosystem distribution via `crates.io` and the Official MCP Registry.
+
 ### Added
 
 - **PPTX OMML -> LaTeX V2 (zero new dependencies, enabled by default)**: Wired the shared `omml.rs` renderer into `PptxParser` to convert `<m:oMath>` and `<m:oMathPara>` equations (including `<a14:m>` wrappers) into LaTeX (`$...$` inline, single-line `$$...$$` for standalone display equations, and automatic `$...$` fallback inside table cells), with presentation-wide deduplicated warnings for unknown operators and full Human-View hidden-shape isolation.
@@ -74,6 +84,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [0.4.0] - 2026-12-29
 
+**Summary**: Stops Word math formulas from turning into garbled or dropped text by converting DOCX OMML equations to clean LaTeX (`$...$` / `$$...$$`) with math-safe Chinese typography, and halves macOS CI runner contention with a merged dual-target job.
+
 ### Added
 
 - **DOCX OMML -> LaTeX V1 (zero new dependencies, enabled by default)**: Added `omml.rs` and wired it into `DocxParser` to convert `m:oMath` and `m:oMathPara` equations into LaTeX (`$...$` inline, single-line `$$...$$` for standalone display equations, and automatic `$...$` fallback inside table cells). Covers runs/symbols (Greek letters and math operators with automatic command-boundary spacing), fractions/binomials (`m:f`), sub/superscripts (`m:sSup`, `m:sSub`, `m:sSubSup`, `m:sPre`), radicals (`m:rad`), n-ary operators (`m:nary`), delimiters (`m:d`), matrices (`m:m`), accents (`m:acc`), over/underbars (`m:bar`), functions/limits (`m:func`, `m:limLow`, `m:limUpp`), aligned equation arrays (`m:eqArr`), and group characters (`m:groupChr`). Enforces 128-level nesting and 16,384-node safety limits and degrades unknown OMML elements to visible text with deduplicated warnings.
@@ -85,6 +97,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **MCP Registry publishing prep (`release.yml`)**: Added pinned, SHA-256-verified `mcp-publisher` (`v1.8.47`) installation inside `publish-mcp-registry` while keeping both `PUBLISH_CRATES` and `PUBLISH_MCP_REGISTRY` disabled by default.
 
 ## [0.3.0] - 2026-12-28
+
+**Summary**: Mitigates indirect prompt-injection risk from hidden document text via default-on Human-View isolation (`--fail-on-hidden`, exit `5`) and hardened MCP defaults, adds Windows lock-safe hot-swap upgrades, and upgrades licensing to `MITNC-1.1` with explicit AI-client and benchmark permissions.
 
 ### Added
 
@@ -115,6 +129,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [0.2.1] - 2026-12-27
 
+**Summary**: Speeds up day-to-day CLI and Agent preflight workflows with zero-parse `markbrew inspect`, composable `--preset` (`llm` / `rag` / `safe`), shell completions, and batch `--dry-run`, while cleaning PDF edge page-number fences and RTF tables.
+
 ### Added
 
 - `markbrew inspect`: Offline preflight command for single files and `stdin` (format sniffing, byte size, `sha256`, ZIP safety/entry stats, OOXML/PDF metadata, and sampled PDF text-layer / `needs_ocr` detection). Supports `--deep` full parsing with outline and token metrics, opt-in `--redact` counts (never echoing raw sensitive text), and `text` / `json` output formats. Always exits `0` once inspection completes.
@@ -130,6 +146,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `rtf`: Collapsed `\tab` and literal `\t` in prose to spaces and added single-pass `\trowd` / `\intbl` / `\cell` / `\row` parsing into `Block::Table` with table-limit guards (degrading orphan `\cell` tokens to spaces).
 
 ## [0.2.0] - 2026-12-27
+
+**Summary**: Nearly doubles offline format coverage (7 -> 13 formats) with zero heavy dependencies across JSON, XML, EPUB, ODT, EML, and RTF, eliminates 5 duplicate crypto crates, and removes Node.js 20 CI deprecations.
 
 ### Added
 
@@ -150,6 +168,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [0.1.1] - 2026-12-27
 
+**Summary**: Fixes first-install friction on Windows PowerShell 5.1 (`Set-StrictMode` / API rate limits) and eliminates common CJK spacing, unclosed-backtick link stripping, and PDF edge page-number / sentence-heading artifacts.
+
 ### Fixed
 
 - `install.ps1`: Resolve `/releases/latest` via `HttpWebRequest` with `AllowAutoRedirect = $false` instead of `Invoke-WebRequest -MaximumRedirection 0`, fixing PowerShell 5.1 `PropertyNotFoundStrict` failures under `Set-StrictMode` and avoiding unauthenticated GitHub API rate limits; guard `Response`, `Headers`, and `tag_name` property lookups.
@@ -158,6 +178,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `pdf`: Conservatively drop high-confidence edge standalone page-number paragraphs (exact current page number, dashed variants, or explicit `第 X 页` / `Page X` / `X / Y` labels) on multi-page PDFs without touching mid-page code line numbers, and demote sentence-like misdetected headings ending with `。`, `；`, or `，`.
 
 ## [0.1.0] - 2026-12-27
+
+**Summary**: Delivers the initial pure-Rust, zero-Python, zero-ONNX document-to-Markdown CLI and `stdio` MCP Server across 7 offline formats, running 14 small-sample batches ~60.1x faster incl. process startup (~33.4x warm) with ~5.0x lower peak RSS than Python `markitdown 0.1.10`.
 
 ### Added
 

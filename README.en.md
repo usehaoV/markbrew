@@ -6,6 +6,8 @@ Pour in messy docs. Brew pure Markdown for LLMs.
 
 `markbrew` is a pure-Rust, single-binary document-to-Markdown CLI and `stdio` MCP Server with **zero Python** and **zero ONNX** dependencies. It converts office documents, PDFs, web pages, emails, and structured text offline into clean, redacted, token-efficient Markdown, JSON, or JSONL.
 
+> **Value Anchor (`v0.1.0`, 14 small samples vs `markitdown 0.1.10`)**: **60.1×** faster batch wall clock incl. startup (**33.4×** warm) | **5.0×** lower peak RSS | Zero Python / zero ONNX single offline binary.
+
 > Status: `v0.9.0` -- **17 offline formats** supported (`.docx`, `.xlsx`, `.pptx`, `.epub`, `.odt`, `.pdf`, `.csv`, `.html`, `.json`, `.xml`, `.eml`, `.rtf`, `.ipynb`, `.yaml`, `.toml`, `.log`, `.txt`), with Human-View hidden-content isolation, DOCX / PPTX OMML-to-LaTeX math, DOCX footnotes/endnotes/comments enabled by default, opt-in `--chunk-context` breadcrumb headers + JSONL navigation metadata (`schema_version = 1`), and optional default-off `--features ocr` external OCR routing (`mineru` output is lightly normalized by default).
 
 ## Pipeline at a Glance
@@ -34,6 +36,16 @@ flowchart LR
 | Tables & Web | `.csv` (`.tsv`) / `.html` (`.htm`) | Delimiter detection, script/style stripping, `title` / `author` metadata extraction |
 | Structured & Text | `.json` / `.xml` / `.eml` / `.rtf` / `.ipynb` / `.yaml` (`.yml`) / `.toml` / `.log` / `.txt` (`.md`) | Flat JSON arrays to tables, comment-stripped XML code blocks, EML folding/MIME/attachments, RTF GBK/`\uN`, IPYNB balanced outputs skipping base64 images, faithful YAML/TOML fences, ANSI-stripped deduplicated logs, GBK/GB18030/Big5 auto-decode |
 
+## Recent Releases: Value at a Glance (`v0.5.0`--`v0.9.0`)
+
+| Version | Pain Point Solved | Direct Gain / Value |
+| :--- | :--- | :--- |
+| `v0.9.0` | Context-blind RAG chunks and fragile offset tracking | Optional `--chunk-context` breadcrumb headers with recomputed tokens; optional JSONL neighbor IDs and char spans (`schema_version = 1`) |
+| `v0.8.0` | HTML tables in MinerU output & dropped DOCX notes | Default light GFM normalization for MinerU v4 output; recovers DOCX footnotes, endnotes, and comments under Human-View guards |
+| `v0.7.0` | Scanned PDFs blocked without risking silent network calls | Opt-in `--features ocr` routing (3 providers, caching, `--ocr-dry-run`); default binaries stay offline and MCP stays isolated |
+| `v0.6.0` | Dev notebooks/configs/logs needed ad-hoc cleanup scripts | Offline formats expanded `13 -> 17` (`.ipynb`/`.yaml`/`.toml`/`.log`); macOS Release CI cut `35m -> 10m 36s` (~**3.3×** faster) |
+| `v0.5.0` | Lost/duplicated PPTX equations & narrow distribution | PPTX OMML-to-LaTeX V2 with fallback dedup; published on `crates.io` and the Official MCP Registry |
+
 ## Which Edition: Default vs Slim
 
 If unsure, **pick the default build**. Choose the slim build only when binary size matters most and you do not need PDF parsing, exact BPE metering, or MCP.
@@ -41,7 +53,7 @@ If unsure, **pick the default build**. Choose the slim build only when binary si
 | Feature | Default (`default`) | Slim (`slim` / `--no-default-features`) |
 | :--- | :--- | :--- |
 | Cargo features enabled | `tokens` + `pdf` + `mcp` | None |
-| Windows x64 binary (`v0.8.0`) | `22.62 MiB` | `4.43 MiB` |
+| Windows x64 binary (`v0.9.0`) | `22.62 MiB` | `4.44 MiB` |
 | Formats | 17 (incl. text-layer `.pdf`) | 16 (no `.pdf`; PDF exits with code `3`) |
 | Transform passes (strip-links / clean-cn / redact / frontmatter) | All included | All included |
 | `--preset` / `inspect` / `completions` | All included | All included (`inspect` on PDF exits `0` with `feature_enabled: false`) |
@@ -96,7 +108,7 @@ markbrew mcp --allow-root ./docs
 
 ### 3. More Useful Recipes & Subcommands
 
-- `markbrew spec.docx --preset llm` / `--preset rag` / `--preset safe` — `llm` (strip-links + clean-cn), `rag` (`llm` + frontmatter + `512/64` chunking), `safe` (`llm` + redaction). Flags compose additively; overriding `--chunk-tokens` skips the preset `64` overlap unless `--chunk-overlap` is passed explicitly. Adding `--chunk-context` (with `--chunk-tokens` or `--preset rag`) prepends `[上下文：H1 > H2]` when `heading_path` is non-empty and recomputes `token_count`; `--format jsonl` (`schema_version = 1`) emits optional `prev_chunk_id`, `next_chunk_id`, `char_start`, and `char_end`.
+- `markbrew spec.docx --preset llm` / `--preset rag` / `--preset safe` — `llm` (strip-links + clean-cn), `rag` (`llm` + frontmatter + `512/64` chunking), `safe` (`llm` + redaction). Flags compose additively; overriding `--chunk-tokens` skips the preset `64` overlap unless `--chunk-overlap` is passed explicitly. Adding `--chunk-context` (with `--chunk-tokens` or `--preset rag`) prepends the fixed Chinese prefix `[上下文：H1 > H2]` post-chunking when `heading_path` is non-empty and recomputes `token_count` (final `token_count` may exceed `--chunk-tokens`); `--format jsonl` (`schema_version = 1`) emits optional `prev_chunk_id`, `next_chunk_id`, `char_start`, and `char_end` aligned to frontmatter-free rendered Markdown.
 - `markbrew spec.docx --hidden-policy isolate --fail-on-hidden` — default policy is `isolate` (isolates spec-defined hidden content; keeps heuristic suspects with warnings). Supports `strict` and `keep`; `--fail-on-hidden` exits `5`; `--show-hidden` adds previews to JSON output only (always redacted when `--redact` is on); `--exclude-notes` warns without recording hidden findings.
 - `markbrew inspect report.pdf --security` — scans hidden content (combines with `--show-hidden`, `--redact`, and `--fail-on-hidden`, which still emits full JSON/text before exiting `5`).
 - `markbrew mcp --allow-root ./docs` — MCP refuses caller downgrades to `hidden_policy="keep"` by default; pass `--allow-hidden-keep` explicitly if needed.
@@ -141,8 +153,8 @@ Prerequisite: Rust toolchain (`edition = "2024"`, `rustc >= 1.92`).
 ```powershell
 cargo test --workspace                        # Default build (tokens + pdf + mcp)
 cargo test --workspace --no-default-features  # Slim build (zero heavy optional deps)
-cargo build --release                         # Default (22.62 MiB on Windows x64 v0.8.0 CI release)
-cargo build --release --no-default-features -p markbrew  # Slim (4.43 MiB)
+cargo build --release                         # Default (22.62 MiB on Windows x64 v0.9.0 CI release)
+cargo build --release --no-default-features -p markbrew  # Slim (4.44 MiB)
 cargo build --release --features ocr -p markbrew         # Default + optional external OCR routing
 ```
 
@@ -158,7 +170,20 @@ Windows 10 x64 (8 logical CPUs), 14 zero-PII samples (8 PDFs + DOCX/XLSX/PPTX/HT
 | 14-file batch (with process startup) | `116.59 ms` | `7,006.48 ms` (~**60.1x** slower) |
 | 14-file batch peak RSS | `27.76 MiB` | `139.88 MiB` (**5.0x** higher) |
 
-> Note: Benchmark table reflects commit `01c18ef`. `v0.8.0` CI Windows x64 Release sizes are `22.62 MiB` (default) and `4.43 MiB` (slim). Because the slim build excludes `.pdf`, it was not included in the 14-file PDF-inclusive timing and RSS runs above.
+> Note: Benchmark table reflects commit `01c18ef`. `v0.9.0` CI Windows x64 Release sizes are `22.62 MiB` (default) and `4.44 MiB` (slim). Because the slim build excludes `.pdf`, it was not included in the 14-file PDF-inclusive timing and RSS runs above.
+
+### Choosing by Scenario (vs Peer Tools)
+
+Scope comparison only -- no fabricated competitor benchmarks (measured numbers above apply strictly to `markitdown 0.1.10`):
+
+| Tool | Core Strength | Boundary / When to Combine |
+| :--- | :--- | :--- |
+| `markitdown` | Microsoft's flexible Python general-purpose converter ecosystem | Requires Python runtime; `markbrew` focuses on a zero-dependency single binary, faster/lighter batching, hidden-content guards, and native MCP |
+| `MinerU` | Heavy-duty visual layout analysis and OCR for complex/scanned PDFs | Requires heavy models or cloud APIs; run `markbrew` for fast offline/MCP workflows and escalate scanned/complex PDFs via `--ocr-provider mineru` |
+| `Docling` | Python/ML document understanding pipeline for enterprise document AI | Heavier deployment footprint; `markbrew` fits lightweight CLIs, CI batching, and local `stdio` MCP servers |
+| `Pandoc` | Mature Haskell single-binary markup converter across publishing/typesetting formats | Also fast and zero-Python, but lacks native PDF/XLSX/PPTX input and focuses on format conversion; `markbrew` focuses on LLM/RAG ingestion, cleanup, redaction, chunking, hidden-content isolation, and MCP |
+
+> **Combo workflow**: Use `markbrew` as the fast offline front door for text-layer docs, repos, and MCP tool calls. Because `markbrew`'s default text-layer `pdf_oxide` engine is not suited for complex multi-column slide cards or merged tables, escalate scanned or complex-layout PDFs per page via `--features ocr` + `--ocr-provider mineru` with automatic GFM normalization.
 
 ## Exit Codes
 

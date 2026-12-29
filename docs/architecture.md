@@ -40,7 +40,7 @@ flowchart TD
 | :--- | :--- | :--- | :--- |
 | 核心库 | `crates/markbrew-core` | 格式嗅探、17 种解析器、IR、隐藏内容隔离与审计、O(N) 净化脱敏、语义切块、渲染、Token 计量 | 零目录遍历、零线程池、零 CLI 参数 |
 | 可执行层 | `crates/markbrew-cli`（包 `markbrew`） | `clap` 参数、退出码映射、`inspect`、`ignore + rayon` 批处理、可选 `stdio` MCP | `stdout` 仅输出纯净结果或 JSON-RPC 帧 |
-| 可选特性 | `tokens` / `pdf` / `mcp` / `ocr` | 默认开启前 3 项（`v0.7.0` CI Windows x64 Release 为 `22.62 MiB`）；`--no-default-features` 编译出 `4.41 MiB` 瘦身版；`ocr` 默认关闭 | 瘦身版遇 `.pdf` 返回 `3`，`--tokens`/`mcp` 返回 `2`；未编入 `ocr` 传 `--ocr-provider` 返回 `2` |
+| 可选特性 | `tokens` / `pdf` / `mcp` / `ocr` | 默认开启前 3 项（`v0.9.0` CI Windows x64 Release 为 `22.62 MiB`）；`--no-default-features` 编译出 `4.44 MiB` 瘦身版；`ocr` 默认关闭 | 瘦身版遇 `.pdf` 返回 `3`，`--tokens`/`mcp` 返回 `2`；未编入 `ocr` 传 `--ocr-provider` 返回 `2` |
 
 ## 2. 定位与长期边界
 
@@ -245,7 +245,7 @@ markbrew/
 - **OOXML 状态机与命名空间重构**：`docx.rs` 与 `pptx.rs` 均采用 `NsReader` 兼容 Transitional 与 Strict OOXML URI 并统一设 `>= 128` 嵌套护栏；DOCX 用 `ParaFrame` + `txbx_stack` 修复文本框覆盖、`read_alternate_content_events` 对 `mc:AlternateContent` 按有效内容确定性选支；PPTX 用 `ShapeFrame` 栈修复 `p:grpSp` 嵌套覆盖，并对含 `oMath` / `oMathPara` 的 `mc:AlternateContent` 分支跳过 `Fallback` 防重；两者共享独立 `omml.rs` 将 `m:oMath` / `m:oMathPara` 渲染为 `$...$` / `$$...$$` LaTeX（表格内自动降级行内公式，未知算子降级保文本并跨文档去重告警）。
 - **MCP 沙箱、白名单与防降级锁**：`RootGuard` 对根目录与目标路径执行 `canonicalize`、剥离 Windows `\\?\` 前缀并按组件前缀校验，拦截 `..` 穿越与符号链接逃逸；默认拒绝工具调用方传入 `hidden_policy="keep"`（防提示注入绕过隔离），仅服务端启动加 `--allow-hidden-keep` 时放开。
 - **PDF 引擎与 `audit_only` 权衡**：经 10 份样本实测锁定 `pdf_oxide 0.3`（`default-features = false, features = ["legacy-crypto"]`），9/9 有效样本 `0` 乱码且 12 页仅 `23.37 ms`（快 `pdf-extract` 约 `13×`），详见 [PDF 引擎选型基准报告](../bench/PDF-BENCHMARK.md)。受限于 `pdf_oxide 0.3.82` 的 `convert_page_from_spans` 在双栏顺序、表格、链接与标题上严重回归，且 `drop_offpage_spans` 在返回前自动丢弃画布外文本，PDF 隐藏检测诚实采用 P2 `audit_only` 模式。
-- **依赖与体积治理**：Rust `edition = "2024"`、`rust-version = "1.92"`、`resolver = "3"`、Release `opt-level = 3 / lto = "thin" / strip = true / panic = "abort"`；`sha2` 已统一为 `0.11`（与 `pdf_oxide` 对齐，消除 5 个重复 crate）；`deny.toml` 仅为 `rustls-platform-verifier` 的传递依赖 `webpki-root-certs` 添加了精确的 `CDLA-Permissive-2.0` 例外（不放宽全局白名单）；`v0.7.0` CI Windows x64 Release 为默认版 `22.62 MiB` / 瘦身版 `4.41 MiB`（本机 MSVC 实测 `22.61 MiB` / `4.41 MiB`）。
+- **依赖与体积治理**：Rust `edition = "2024"`、`rust-version = "1.92"`、`resolver = "3"`、Release `opt-level = 3 / lto = "thin" / strip = true / panic = "abort"`；`sha2` 已统一为 `0.11`（与 `pdf_oxide` 对齐，消除 5 个重复 crate）；`deny.toml` 仅为 `rustls-platform-verifier` 的传递依赖 `webpki-root-certs` 添加了精确的 `CDLA-Permissive-2.0` 例外（不放宽全局白名单）；`v0.9.0` CI Windows x64 Release 为默认版 `22.62 MiB` / 瘦身版 `4.44 MiB`。
 - **协议**：`MITNC-1.1`（[LICENSE](../LICENSE)），`Cargo.toml` 统一使用 `license-file = "LICENSE"`。
 
 ## 6. 版本演进

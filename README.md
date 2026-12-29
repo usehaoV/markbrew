@@ -6,6 +6,8 @@ Pour in messy docs. Brew pure Markdown for LLMs.
 
 `markbrew` 是零 Python、零 ONNX 依赖的纯 Rust 单二进制文档转 Markdown CLI 与 `stdio` MCP Server。把办公文档、PDF、网页、邮件与结构化文本离线萃取出干净、脱敏、省 Token 的 Markdown、JSON 或 JSONL。
 
+> **核心收益（`v0.1.0` 14 份轻量样本实测 vs `markitdown 0.1.10`）**：含启动墙钟快 **60.1×**（热启动 **33.4×**）｜峰值内存低 **5.0×**｜零 Python／零 ONNX 单二进制离线即用。
+
 > 当前版本：`v0.9.0` -- 支持 **17 种纯离线格式**（`.docx` / `.xlsx` / `.pptx` / `.epub` / `.odt` / `.pdf` / `.csv` / `.html` / `.json` / `.xml` / `.eml` / `.rtf` / `.ipynb` / `.yaml` / `.toml` / `.log` / `.txt`），默认启用 Human-View 隐藏内容隔离、DOCX / PPTX OMML 公式转 LaTeX 与 DOCX 脚注／尾注／批注解析，支持可选 `--chunk-context` 标题面包屑注入与 JSONL 导航元数据（`schema_version = 1`），并提供默认关闭的可选 `--features ocr` 外部 OCR 路由（`mineru` 输出默认轻归一化）。
 
 ## 一眼看懂工作流
@@ -34,6 +36,16 @@ flowchart LR
 | 表格与网页 | `.csv`（`.tsv`）/ `.html`（`.htm`） | 自动识别分隔符、HTML 去脚本样式并提取 `title` / `author` |
 | 结构化与长尾 | `.json` / `.xml` / `.eml` / `.rtf` / `.ipynb` / `.yaml`（`.yml`）/ `.toml` / `.log` / `.txt`（`.md`） | JSON 扁平数组转表、XML 去注释保真代码块、EML 折叠头与附件清单、RTF GBK/`\uN` 解码、IPYNB 平衡输出并跳过 base64 图片、YAML/TOML 保真围栏、LOG 去 ANSI 与折叠重复行、GBK/GB18030/Big5 自动转码 |
 
+## 近期版本价值速览（`v0.5.0`--`v0.9.0`）
+
+| 版本 | 解决什么痛点 | 直接提效／收益 |
+| :--- | :--- | :--- |
+| `v0.9.0` | RAG 切块缺章节上下文、难定位原文偏移 | 可选 `--chunk-context` 注入面包屑并重算 Token；JSONL 增可选前后链与字符区间，保持 `schema_version = 1` |
+| `v0.8.0` | MinerU 表格为 HTML、DOCX 脚注／批注丢失 | MinerU v4 输出默认轻归一化为 GFM；完整回收 DOCX 脚注／尾注／批注并沿用隐藏内容隔离 |
+| `v0.7.0` | 纯扫描 PDF 无法直转且担心隐式联网成本 | 新增默认关闭的 `--features ocr` 外部路由（3 适配器、缓存与 `--ocr-dry-run`），默认版保持全离线与 MCP 隔离 |
+| `v0.6.0` | 开发者常用文本与日志格式需额外脚本清洗 | 零新依赖离线格式 `13 -> 17`（`.ipynb`/`.yaml`/`.toml`/`.log`）；macOS Release 构建提速约 **3.3×**（`35m -> 10m 36s`） |
+| `v0.5.0` | PPTX 公式丢失／重复文本、安装渠道单一 | 补齐 PPTX OMML 转 LaTeX V2 与防重；上线 `crates.io` 与 Official MCP Registry 一键分发 |
+
 ## 版本选型：默认版 vs 瘦身版
 
 不知道选哪个版本时，**优先选默认版**；仅在需要极小体积、只处理 Office / 网页 / 文本且不需要 PDF / 精确 BPE / MCP 时选瘦身版。
@@ -41,7 +53,7 @@ flowchart LR
 | 对比项 | 默认版（`default`） | 瘦身版（`slim` / `--no-default-features`） |
 | :--- | :--- | :--- |
 | 包含 Cargo features | `tokens` + `pdf` + `mcp` | 全部关闭 |
-| Windows x64 体积（`v0.8.0` 实测） | `22.62 MiB` | `4.43 MiB` |
+| Windows x64 体积（`v0.9.0` 实测） | `22.62 MiB` | `4.44 MiB` |
 | 支持格式 | 17 种（含纯文本层 `.pdf`） | 16 种（不含 `.pdf`，遇 PDF 返回退出码 `3`） |
 | 净化管道（去链 / 中文排版 / 脱敏 / Frontmatter） | 全支持 | 全支持 |
 | `--preset` / `inspect` / `completions` | 全支持 | 全支持（PDF `inspect` 返回 `0` 并标 `feature_enabled: false`） |
@@ -96,7 +108,7 @@ markbrew mcp --allow-root ./docs
 
 ### 3. 常用扩展参数与子命令
 
-- `markbrew spec.docx --preset llm` / `--preset rag` / `--preset safe`：`llm` = 去链 + 中文排版；`rag` = `llm` + Frontmatter + `512/64` 切块；`safe` = `llm` + 脱敏。正向叠加，显式传 `--chunk-tokens` 时不会强行带出预设 `64` 重叠；加 `--chunk-context`（需配合 `--chunk-tokens` 或 `--preset rag`）会在非空 `heading_path` 切块前注入 `[上下文：H1 > H2]` 并重算 `token_count`，`--format jsonl`（保持 `schema_version = 1`）同步附带可选 `prev_chunk_id` / `next_chunk_id` / `char_start` / `char_end`。
+- `markbrew spec.docx --preset llm` / `--preset rag` / `--preset safe`：`llm` = 去链 + 中文排版；`rag` = `llm` + Frontmatter + `512/64` 切块；`safe` = `llm` + 脱敏。正向叠加，显式传 `--chunk-tokens` 时不会强行带出预设 `64` 重叠；加 `--chunk-context`（需配合 `--chunk-tokens` 或 `--preset rag`）会在非空 `heading_path` 切块后置注入 `[上下文：H1 > H2]` 并重算 `token_count`（实际 `token_count` 可能超过 `--chunk-tokens`），`--format jsonl`（保持 `schema_version = 1`）同步附带可选 `prev_chunk_id` / `next_chunk_id` / `char_start` / `char_end`（对齐无 frontmatter 渲染正文）。
 - `markbrew spec.docx --hidden-policy isolate --fail-on-hidden`：默认即 `isolate`（隔离规范确定不可见内容，可疑启发式项保留并告警）；可选 `strict` 或 `keep`；命中 `--fail-on-hidden` 时返回退出码 `5`；`--show-hidden` 仅在 JSON 报告中附带预览（搭配 `--redact` 强制脱敏）；`--exclude-notes` 仅告警不记 hidden finding。
 - `markbrew inspect report.pdf --security`：执行隐藏内容扫描（可叠加 `--show-hidden`、`--redact` 与 `--fail-on-hidden`）；`inspect --fail-on-hidden` 照常输出完整报告并以退出码 `5` 退出。
 - `markbrew mcp --allow-root ./docs`：MCP 默认拒绝调用方传入 `hidden_policy="keep"`（防提示注入绕过隔离）；确需放开时显式添加 `--allow-hidden-keep`。
@@ -141,8 +153,8 @@ markbrew scan.pdf --ocr-provider cmd --ocr-cmd tesseract --ocr-cmd-arg "{input}"
 ```powershell
 cargo test --workspace                        # 默认全功能轨（含 tokens + pdf + mcp）
 cargo test --workspace --no-default-features  # 精简瘦身轨（零重体积依赖）
-cargo build --release                         # 默认版（v0.8.0 CI Windows x64 实测 22.62 MiB）
-cargo build --release --no-default-features -p markbrew  # 瘦身版（4.43 MiB）
+cargo build --release                         # 默认版（v0.9.0 CI Windows x64 实测 22.62 MiB）
+cargo build --release --no-default-features -p markbrew  # 瘦身版（4.44 MiB）
 cargo build --release --features ocr -p markbrew         # 默认功能 + 可选外部 OCR 路由
 ```
 
@@ -158,7 +170,20 @@ Windows 10 x64（8 核）、14 份零敏感样本（8 PDF + DOCX/XLSX/PPTX/HTML/
 | 14 文件批处理（含启动墙钟） | `116.59 ms` | `7,006.48 ms`（慢约 **60.1×**） |
 | 14 文件批处理峰值内存（RSS） | `27.76 MiB` | `139.88 MiB`（高约 **5.0×**） |
 
-> 注：表格为基准采集快照（`01c18ef`）；`v0.8.0` CI Windows x64 Release 实测默认版 `22.62 MiB` / 瘦身版 `4.43 MiB`。瘦身版不含 `.pdf`，因此未单独计入上述 14 份含 PDF 样本的耗时与内存对比。
+> 注：表格为基准采集快照（`01c18ef`）；`v0.9.0` CI Windows x64 Release 实测默认版 `22.62 MiB` / 瘦身版 `4.44 MiB`。瘦身版不含 `.pdf`，因此未单独计入上述 14 份含 PDF 样本的耗时与内存对比。
+
+### 同类工具怎么选（按场景分工）
+
+以下仅按架构与能力边界做客观分工，未做本机同台跑分（实测数据仅针对上表 `markitdown 0.1.10`）：
+
+| 工具 | 核心定位与优势 | 与 `markbrew` 边界／建议搭配 |
+| :--- | :--- | :--- |
+| `markitdown` | 微软 Python 生态通用转换器，依赖与扩展灵活 | 需 Python 环境；`markbrew` 主打零依赖单二进制、批处理更快更省内存，且内置隐藏内容隔离与 MCP 接入 |
+| `MinerU` | 专业 PDF 视觉版面与扫描件 OCR 解析（强于复杂表格／公式／多栏） | 依赖重型模型或云端 API；日常高速离线与安全前置优先用 `markbrew`，扫描件／复杂 PDF 可通过 `--ocr-provider mineru` 无缝升级 |
+| `Docling` | 面向企业文档 AI 的 Python / ML 版面理解与结构提取框架 | 资源开销与部署链路较重；轻量本地 CLI、CI 批处理与 Agent `stdio` MCP 场景更适合 `markbrew` |
+| `Pandoc` | 成熟的 Haskell 单二进制标记语言互转工具（离线快，覆盖大量出版／排版格式） | 原生不支持 PDF/XLSX/PPTX 输入，强项在「格式互转与排版导出」；`markbrew` 聚焦「面向 LLM / RAG 的读取、净化、脱敏、切块、隐藏隔离与 MCP」 |
+
+> **推荐组合流**：日常文本层文档、代码仓库与 Agent 工具调用直接走 `markbrew` 全离线快车道；`markbrew` 默认纯文本层 `pdf_oxide` 不擅长复杂多栏卡片与合并表，遇到纯扫描或复杂排版 PDF，建议通过 `--features ocr` + `--ocr-provider mineru` 按页升级解析并自动轻归一化为 GFM。
 
 ## 退出码契约
 
