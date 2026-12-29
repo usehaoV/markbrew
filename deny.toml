@@ -54,6 +54,13 @@ allow = ["LicenseRef-MITNC-1.1"]
 name = "markbrew-core"
 allow = ["LicenseRef-MITNC-1.1"]
 
+# rustls-platform-verifier declares webpki-root-certs for non-desktop targets
+# (e.g. wasm32), which cargo-deny evaluates across all targets in Cargo.lock.
+# Scope CDLA-Permissive-2.0 (standard CA root bundle data license) strictly to it.
+[[licenses.exceptions]]
+name = "webpki-root-certs"
+allow = ["CDLA-Permissive-2.0"]
+
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
