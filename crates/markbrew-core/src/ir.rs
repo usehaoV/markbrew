@@ -321,6 +321,12 @@ pub struct Chunk {
     pub section_label: Option<String>,
     pub content: String,
     pub token_count: Option<usize>,
+    /// 非重叠主体在无 frontmatter 渲染正文中的 Unicode 字符起始索引（左闭）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub char_start: Option<usize>,
+    /// 非重叠主体在无 frontmatter 渲染正文中的 Unicode 字符结束索引（右开）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub char_end: Option<usize>,
 }
 
 /// 中文排版净化统计。

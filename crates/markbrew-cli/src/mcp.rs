@@ -281,6 +281,8 @@ pub(crate) struct ConvertFileArgs {
     pub chunk_tokens: Option<usize>,
     /// 可选：相邻切块之间保留的安全文本重叠 Token 数（需配合 chunk_tokens 使用且小于 chunk_tokens，默认 0）。
     pub chunk_overlap: Option<usize>,
+    /// 可选：是否在每个切块开头注入标题面包屑上下文头（`[上下文：H1 > H2]`，需配合 chunk_tokens 使用，默认 false）。
+    pub chunk_context: Option<bool>,
     /// 可选：输出格式，支持 `md`（默认）、`json` 或 `jsonl`。
     pub format: Option<String>,
     /// 可选：最大返回字符数（默认 200000，防止大文档撑爆上下文窗口）。
@@ -312,6 +314,8 @@ pub(crate) struct ConvertTextArgs {
     pub chunk_tokens: Option<usize>,
     /// 可选：相邻切块之间保留的安全文本重叠 Token 数（默认 0）。
     pub chunk_overlap: Option<usize>,
+    /// 可选：是否在每个切块开头注入标题面包屑上下文头（`[上下文：H1 > H2]`，需配合 chunk_tokens 使用，默认 false）。
+    pub chunk_context: Option<bool>,
     /// 可选：输出格式，支持 `md`（默认）、`json` 或 `jsonl`（需查看隐藏内容统计详情时传 `json` 并读取 `report.hidden`）。
     pub format: Option<String>,
     /// 可选：最大返回字符数（默认 200000）。
@@ -423,6 +427,7 @@ struct ConvertParams<'a> {
     redact: Option<bool>,
     chunk_tokens: Option<usize>,
     chunk_overlap: Option<usize>,
+    chunk_context: Option<bool>,
     max_chars: Option<usize>,
     preserve_tables: Option<bool>,
     hidden_policy: Option<&'a str>,
@@ -476,12 +481,18 @@ impl MarkbrewMcpServer {
         };
 
         let overlap = params.chunk_overlap.unwrap_or(0);
+        let chunk_context = params.chunk_context.unwrap_or(false);
         if params.chunk_tokens == Some(0) {
             return Err(String::from("`chunk_tokens` 必须为大于 0 的正整数。"));
         }
         if overlap > 0 && params.chunk_tokens.is_none() {
             return Err(String::from(
                 "使用 `chunk_overlap` 时必须同时指定 `chunk_tokens`。",
+            ));
+        }
+        if chunk_context && params.chunk_tokens.is_none() {
+            return Err(String::from(
+                "使用 `chunk_context` 时必须同时指定 `chunk_tokens`。",
             ));
         }
         if let Some(max_tok) = params.chunk_tokens
@@ -533,6 +544,7 @@ impl MarkbrewMcpServer {
             token_encoding: TokenEncoding::default(),
             chunk_tokens: params.chunk_tokens,
             chunk_overlap: overlap,
+            chunk_context,
             hidden_policy,
             fail_on_hidden: params.fail_on_hidden.unwrap_or(false),
             show_hidden: false,
@@ -760,6 +772,7 @@ impl MarkbrewMcpServer {
             redact: args.redact,
             chunk_tokens: args.chunk_tokens,
             chunk_overlap: args.chunk_overlap,
+            chunk_context: args.chunk_context,
             max_chars: args.max_chars,
             preserve_tables: args.preserve_tables,
             hidden_policy: args.hidden_policy.as_deref(),
@@ -809,6 +822,7 @@ impl MarkbrewMcpServer {
             redact: args.redact,
             chunk_tokens: args.chunk_tokens,
             chunk_overlap: args.chunk_overlap,
+            chunk_context: args.chunk_context,
             max_chars: args.max_chars,
             preserve_tables: args.preserve_tables,
             hidden_policy: args.hidden_policy.as_deref(),
@@ -1167,6 +1181,7 @@ mod tests {
                 redact: None,
                 chunk_tokens: None,
                 chunk_overlap: None,
+                chunk_context: None,
                 max_chars: None,
                 preserve_tables: None,
                 hidden_policy: Some("keep"),
@@ -1187,6 +1202,7 @@ mod tests {
                 redact: None,
                 chunk_tokens: None,
                 chunk_overlap: None,
+                chunk_context: None,
                 max_chars: None,
                 preserve_tables: None,
                 hidden_policy: Some("keep"),

@@ -97,6 +97,8 @@ mod tests {
             section_label: None,
             content: String::from("# 标题\n\n正文内容"),
             token_count: Some(8),
+            char_start: Some(0),
+            char_end: Some(10),
         }];
         let with_chunks = JsonEmitter::default()
             .emit(&doc, Some(&chunks), &report)

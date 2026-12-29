@@ -1,7 +1,8 @@
-use crate::emitter::markdown::{normalize_markdown, render_block};
+use crate::emitter::markdown::{MarkdownEmitter, normalize_markdown, render_block};
 use crate::error::CoreError;
-use crate::ir::{Block, Chunk, Document};
+use crate::ir::{Block, Chunk, Document, PipelineReport};
 use crate::tokens::{TokenEncoding, count_tokens_for_chunking};
+use crate::traits::Emitter;
 
 /// 标题感知语义切块配置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -10,6 +11,7 @@ pub struct ChunkOptions {
     pub overlap_tokens: usize,
     pub encoding: TokenEncoding,
     pub preserve_tables: bool,
+    pub inject_context: bool,
 }
 
 impl Default for ChunkOptions {
@@ -19,6 +21,7 @@ impl Default for ChunkOptions {
             overlap_tokens: 0,
             encoding: TokenEncoding::default(),
             preserve_tables: true,
+            inject_context: false,
         }
     }
 }
@@ -284,13 +287,24 @@ pub fn chunk_document(doc: &mut Document, opts: &ChunkOptions) -> Result<Vec<Chu
 
     doc.meta.warnings.extend(warnings);
 
-    // 构造最终 Chunk 列表，并在启用 overlap_tokens 时附带前块末尾安全文本。
+    // 构造最终 Chunk 列表：定位非重叠主体字符区间，按需附带 overlap 与面包屑上下文头后重算 token_count。
+    let full_md = MarkdownEmitter {
+        preserve_tables: opts.preserve_tables,
+        frontmatter: false,
+    }
+    .emit(doc, None, &PipelineReport::default())?;
+    let mut byte_cursor = 0usize;
+    let mut char_cursor = 0usize;
+
     let mut result = Vec::with_capacity(raw_chunks.len());
     let mut prev_overlap: Option<String> = None;
 
     for (idx, raw) in raw_chunks.into_iter().enumerate() {
         let base_body = normalize_markdown(&raw.parts.join("\n\n"));
-        let content = if idx > 0
+        let (char_start, char_end) =
+            find_chunk_char_span(&full_md, &mut byte_cursor, &mut char_cursor, &base_body);
+
+        let mut content = if idx > 0
             && opts.overlap_tokens > 0
             && let Some(ref prefix) = prev_overlap
             && !prefix.is_empty()
@@ -300,6 +314,15 @@ pub fn chunk_document(doc: &mut Document, opts: &ChunkOptions) -> Result<Vec<Chu
         } else {
             base_body
         };
+
+        if opts.inject_context && !raw.heading_path.is_empty() {
+            let ctx_header = format!("[上下文：{}]", raw.heading_path.join(" > "));
+            content = if content.is_empty() {
+                ctx_header
+            } else {
+                format!("{ctx_header}\n\n{content}")
+            };
+        }
 
         let token_count = count_tokens_for_chunking(&content, opts.encoding);
         prev_overlap = if opts.overlap_tokens > 0 {
@@ -317,10 +340,89 @@ pub fn chunk_document(doc: &mut Document, opts: &ChunkOptions) -> Result<Vec<Chu
             section_label: raw.section_label,
             content,
             token_count: Some(token_count),
+            char_start: Some(char_start),
+            char_end: Some(char_end),
         });
     }
 
     Ok(result)
+}
+
+/// 在无 frontmatter 渲染正文中按单调游标定位 `base_body` 的 Unicode 字符左闭右开区间 `[start, end)`。
+/// 优先精确子串匹配；若超长段落句界重组改写了空白符，则退化为非空白字符流对齐。
+fn find_chunk_char_span(
+    full_md: &str,
+    byte_cursor: &mut usize,
+    char_cursor: &mut usize,
+    base_body: &str,
+) -> (usize, usize) {
+    if base_body.is_empty() {
+        return (*char_cursor, *char_cursor);
+    }
+
+    let tail = &full_md[*byte_cursor..];
+    if let Some(rel_byte) = tail.find(base_body) {
+        let start_byte = *byte_cursor + rel_byte;
+        let end_byte = start_byte + base_body.len();
+        let char_start = *char_cursor + tail[..rel_byte].chars().count();
+        let char_end = char_start + base_body.chars().count();
+        *byte_cursor = end_byte;
+        *char_cursor = char_end;
+        return (char_start, char_end);
+    }
+
+    if let Some((end_byte, start_char, end_char)) = align_non_whitespace_span(tail, base_body) {
+        let char_start = *char_cursor + start_char;
+        let char_end = *char_cursor + end_char;
+        *byte_cursor += end_byte;
+        *char_cursor = char_end;
+        return (char_start, char_end);
+    }
+
+    let full_char_len = full_md.chars().count();
+    let fallback_start = (*char_cursor).min(full_char_len);
+    let fallback_end = fallback_start
+        .saturating_add(base_body.chars().count())
+        .min(full_char_len);
+    (fallback_start, fallback_end)
+}
+
+fn align_non_whitespace_span(tail: &str, needle: &str) -> Option<(usize, usize, usize)> {
+    let mut target_chars = needle.chars().filter(|c| !c.is_whitespace());
+    let expected = target_chars.next()?;
+
+    let mut hay_iter = tail.char_indices().enumerate();
+
+    for (char_idx, (byte_idx, ch)) in hay_iter.by_ref() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if ch == expected {
+            let start_char = char_idx;
+            let mut end_byte = byte_idx + ch.len_utf8();
+            let mut end_char = char_idx + 1;
+
+            for next_expected in target_chars.by_ref() {
+                let matched = loop {
+                    let (n_char_idx, (n_byte_idx, n_ch)) = hay_iter.next()?;
+                    if n_ch.is_whitespace() {
+                        continue;
+                    }
+                    break (n_char_idx, n_byte_idx, n_ch);
+                };
+                if matched.2 != next_expected {
+                    return None;
+                }
+                end_byte = matched.1 + matched.2.len_utf8();
+                end_char = matched.0 + 1;
+            }
+            return Some((end_byte, start_char, end_char));
+        }
+        // 仅允许跳过游标起始处的空白符，首非空白字符不匹配时直接放弃避免误跳到后文。
+        return None;
+    }
+
+    None
 }
 
 /// 若单个普通文本块超过 Token 预算，优先按换行与中英文句界切分，最后兜底按字符安全切分。
@@ -550,6 +652,7 @@ mod tests {
                 overlap_tokens: 0,
                 encoding: TokenEncoding::O200kBase,
                 preserve_tables: true,
+                inject_context: false,
             },
         )
         .expect("chunking succeeds");
@@ -604,6 +707,7 @@ mod tests {
                 overlap_tokens: 0,
                 encoding: TokenEncoding::O200kBase,
                 preserve_tables: true,
+                inject_context: false,
             },
         )
         .expect("chunking succeeds");
@@ -633,6 +737,7 @@ mod tests {
                 overlap_tokens: 30,
                 encoding: TokenEncoding::O200kBase,
                 preserve_tables: true,
+                inject_context: false,
             },
         )
         .expect_err("overlap >= max_tokens must fail");
@@ -645,6 +750,7 @@ mod tests {
                 overlap_tokens: 18,
                 encoding: TokenEncoding::O200kBase,
                 preserve_tables: true,
+                inject_context: false,
             },
         )
         .expect("chunking with overlap succeeds");
@@ -653,5 +759,150 @@ mod tests {
         assert!(chunks.iter().all(|c| c.token_count.unwrap_or(0) > 0));
         // 验证第 2 块开头携带第 1 块末尾的句子上下文
         assert!(chunks[1].content.contains("句说明 markbrew"));
+    }
+
+    #[test]
+    fn injects_context_header_recomputes_tokens_and_skips_empty_heading_path() {
+        let mut doc = Document::new(String::from("ctx.md"), FormatKind::Txt, 256);
+        doc.blocks = vec![
+            Block::Paragraph(String::from("无标题导语段落。")),
+            Block::Heading {
+                level: 1,
+                text: String::from("总览"),
+            },
+            Block::Heading {
+                level: 2,
+                text: String::from("核心设计"),
+            },
+            Block::Paragraph(String::from("中文与 Rust 混合正文。")),
+        ];
+
+        let mut doc_no_ctx = doc.clone();
+        let plain_chunks = chunk_document(
+            &mut doc_no_ctx,
+            &ChunkOptions {
+                max_tokens: 64,
+                overlap_tokens: 0,
+                encoding: TokenEncoding::O200kBase,
+                preserve_tables: true,
+                inject_context: false,
+            },
+        )
+        .expect("plain chunks");
+
+        let ctx_chunks = chunk_document(
+            &mut doc,
+            &ChunkOptions {
+                max_tokens: 64,
+                overlap_tokens: 0,
+                encoding: TokenEncoding::O200kBase,
+                preserve_tables: true,
+                inject_context: true,
+            },
+        )
+        .expect("context chunks");
+
+        assert_eq!(ctx_chunks.len(), plain_chunks.len());
+        let no_heading = ctx_chunks
+            .iter()
+            .find(|c| c.heading_path.is_empty())
+            .expect("leading paragraph without heading");
+        assert!(
+            !no_heading.content.starts_with("[上下文："),
+            "empty heading_path must not inject context: {}",
+            no_heading.content
+        );
+
+        let with_heading_idx = ctx_chunks
+            .iter()
+            .position(|c| c.heading_path == vec!["总览", "核心设计"])
+            .expect("heading chunk");
+        let with_heading = &ctx_chunks[with_heading_idx];
+        assert!(
+            with_heading
+                .content
+                .starts_with("[上下文：总览 > 核心设计]\n\n"),
+            "content: {}",
+            with_heading.content
+        );
+        assert_eq!(
+            with_heading.token_count,
+            Some(count_tokens_for_chunking(
+                &with_heading.content,
+                TokenEncoding::O200kBase
+            ))
+        );
+        assert!(
+            with_heading.token_count.unwrap_or(0)
+                > plain_chunks[with_heading_idx].token_count.unwrap_or(0)
+        );
+        assert_eq!(
+            with_heading.char_start,
+            plain_chunks[with_heading_idx].char_start
+        );
+        assert_eq!(
+            with_heading.char_end,
+            plain_chunks[with_heading_idx].char_end
+        );
+    }
+
+    #[test]
+    fn tracks_monotonic_unicode_char_spans_with_overlap_and_context() {
+        let mut doc = Document::new(String::from("unicode.md"), FormatKind::Txt, 512);
+        doc.blocks = vec![
+            Block::Heading {
+                level: 1,
+                text: String::from("中文章节"),
+            },
+            Block::Paragraph(
+                (1..=10)
+                    .map(|i| format!("第{i}句测试多字节中文字符偏移定位与 overlap 隔离。"))
+                    .collect::<String>(),
+            ),
+        ];
+        let full_md = MarkdownEmitter {
+            preserve_tables: true,
+            frontmatter: false,
+        }
+        .emit(&doc, None, &PipelineReport::default())
+        .expect("full md");
+
+        let chunks = chunk_document(
+            &mut doc,
+            &ChunkOptions {
+                max_tokens: 45,
+                overlap_tokens: 16,
+                encoding: TokenEncoding::O200kBase,
+                preserve_tables: true,
+                inject_context: true,
+            },
+        )
+        .expect("chunks with overlap and context");
+
+        assert!(chunks.len() >= 2);
+        let full_chars: Vec<char> = full_md.chars().collect();
+        let mut prev_end = 0usize;
+        for chunk in &chunks {
+            let start = chunk.char_start.expect("char_start");
+            let end = chunk.char_end.expect("char_end");
+            assert!(
+                start >= prev_end,
+                "spans must be non-overlapping: {start} < {prev_end}"
+            );
+            assert!(start < end, "non-empty span expected: {start}..{end}");
+            assert!(end <= full_chars.len(), "end {end} > {}", full_chars.len());
+            let sliced: String = full_chars[start..end].iter().collect();
+            assert!(
+                chunk.content.starts_with("[上下文：中文章节]\n\n"),
+                "context header missing: {}",
+                chunk.content
+            );
+            assert!(
+                chunk.content.ends_with(&sliced),
+                "chunk content must end with base body slice\ncontent: {}\nsliced: {sliced}",
+                chunk.content
+            );
+            prev_end = end;
+        }
     }
 }

@@ -142,6 +142,15 @@ fn mcp_stdio_end_to_end_and_path_guard() {
     for tool in tools {
         assert_eq!(tool["annotations"]["readOnlyHint"], true);
         assert!(tool["inputSchema"].is_object());
+        let name = tool["name"].as_str().unwrap_or_default();
+        if matches!(name, "convert_file" | "convert_text") {
+            assert!(
+                tool["inputSchema"]["properties"]
+                    .get("chunk_context")
+                    .is_some(),
+                "missing chunk_context in {name} schema"
+            );
+        }
     }
 
     // 4. convert_file 正常转换（绝对路径 + 剥离外链 + 中文排版 + 脱敏）
@@ -329,6 +338,75 @@ fn mcp_stdio_end_to_end_and_path_guard() {
     let ls_deny = read_response(&mut reader);
     assert_eq!(ls_deny["id"], 9);
     assert_eq!(ls_deny["result"]["isError"], true);
+
+    // 9. convert_text JSONL + chunk_context 透传与参数校验
+    send_msg(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "convert_text",
+                "arguments": {
+                    "text": "<h1>总览</h1><h2>第一部分</h2><p>用于验证 MCP 切块上下文注入与导航链。</p><h2>第二部分</h2><p>确认前后块 ID 和字符索引正确输出。</p>",
+                    "from": "html",
+                    "format": "jsonl",
+                    "chunk_tokens": 30,
+                    "chunk_context": true
+                }
+            }
+        }),
+    );
+    let mcp_ctx_resp = read_response(&mut reader);
+    assert_eq!(mcp_ctx_resp["id"], 10);
+    assert_ne!(
+        mcp_ctx_resp["result"]["isError"], true,
+        "mcp_ctx_resp: {mcp_ctx_resp}"
+    );
+    let mcp_ctx_lines: Vec<Value> = mcp_ctx_resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("jsonl text")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid jsonl line"))
+        .collect();
+    assert!(mcp_ctx_lines.len() >= 2);
+    assert_eq!(mcp_ctx_lines[0]["schema_version"], 1);
+    assert_eq!(
+        mcp_ctx_lines[0]["next_chunk_id"],
+        mcp_ctx_lines[1]["chunk_id"]
+    );
+    assert_eq!(
+        mcp_ctx_lines[1]["prev_chunk_id"],
+        mcp_ctx_lines[0]["chunk_id"]
+    );
+    assert!(mcp_ctx_lines[0]["char_start"].as_u64().is_some());
+    assert!(mcp_ctx_lines[0]["char_end"].as_u64() > mcp_ctx_lines[0]["char_start"].as_u64());
+    assert!(
+        mcp_ctx_lines[0]["content"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("[上下文：总览 > 第一部分]\n\n")
+    );
+
+    send_msg(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "convert_text",
+                "arguments": {
+                    "text": "hello",
+                    "chunk_context": true
+                }
+            }
+        }),
+    );
+    let mcp_bad_ctx = read_response(&mut reader);
+    assert_eq!(mcp_bad_ctx["id"], 11);
+    assert_eq!(mcp_bad_ctx["result"]["isError"], true);
 
     drop(stdin);
     let output = child.wait_with_output().expect("wait mcp exit");

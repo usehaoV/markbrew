@@ -28,6 +28,10 @@ impl Default for JsonlEmitter {
 struct JsonlChunkRecord<'a> {
     schema_version: u32,
     chunk_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prev_chunk_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_chunk_id: Option<&'a str>,
     sha256: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     doc_sha256: Option<&'a str>,
@@ -35,6 +39,10 @@ struct JsonlChunkRecord<'a> {
     format: FormatKind,
     chunk_index: usize,
     chunk_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    char_start: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    char_end: Option<usize>,
     heading_path: &'a [String],
     #[serde(skip_serializing_if = "Option::is_none")]
     section_label: Option<&'a str>,
@@ -75,20 +83,31 @@ impl Emitter for JsonlEmitter {
         {
             let mut lines = Vec::with_capacity(chunk_slice.len());
             let total = chunk_slice.len();
+            let doc_key = doc.meta.sha256.as_deref().unwrap_or(&doc.meta.source_name);
+            let mut hashes: Vec<(String, String)> = Vec::with_capacity(total);
             for chunk in chunk_slice {
                 let content_sha = sha256_hex(chunk.content.as_bytes());
-                let doc_key = doc.meta.sha256.as_deref().unwrap_or(&doc.meta.source_name);
-                let chunk_id =
+                let full_id =
                     sha256_hex(format!("{doc_key}:{}:{content_sha}", chunk.index).as_bytes());
+                hashes.push((content_sha, full_id[..16].to_string()));
+            }
+            for (pos, chunk) in chunk_slice.iter().enumerate() {
+                let (content_sha, chunk_id) = &hashes[pos];
+                let prev_chunk_id = pos.checked_sub(1).map(|i| hashes[i].1.as_str());
+                let next_chunk_id = hashes.get(pos + 1).map(|h| h.1.as_str());
                 let record = JsonlChunkRecord {
                     schema_version: JSONL_SCHEMA_VERSION,
-                    chunk_id: chunk_id[..16].to_string(),
-                    sha256: content_sha,
+                    chunk_id: chunk_id.clone(),
+                    prev_chunk_id,
+                    next_chunk_id,
+                    sha256: content_sha.clone(),
                     doc_sha256: doc.meta.sha256.as_deref(),
                     source: &doc.meta.source_name,
                     format: doc.meta.format,
                     chunk_index: chunk.index,
                     chunk_count: total,
+                    char_start: chunk.char_start,
+                    char_end: chunk.char_end,
                     heading_path: &chunk.heading_path,
                     section_label: chunk.section_label.as_deref(),
                     content: &chunk.content,
@@ -157,6 +176,8 @@ mod tests {
                 section_label: Some(String::from("Page 1")),
                 content: String::from("第一块"),
                 token_count: Some(4),
+                char_start: Some(0),
+                char_end: Some(3),
             },
             Chunk {
                 index: 1,
@@ -164,6 +185,8 @@ mod tests {
                 section_label: Some(String::from("Page 2")),
                 content: String::from("第二块"),
                 token_count: Some(4),
+                char_start: Some(5),
+                char_end: Some(8),
             },
         ];
         let multi = JsonlEmitter::default()
@@ -179,7 +202,36 @@ mod tests {
         assert_ne!(first["chunk_id"], second["chunk_id"]);
         assert_eq!(first["chunk_index"], 0);
         assert_eq!(first["chunk_count"], 2);
+        assert!(first.get("prev_chunk_id").is_none());
+        assert_eq!(first["next_chunk_id"], second["chunk_id"]);
+        assert_eq!(first["char_start"], 0);
+        assert_eq!(first["char_end"], 3);
         assert_eq!(second["chunk_index"], 1);
+        assert_eq!(second["prev_chunk_id"], first["chunk_id"]);
+        assert!(second.get("next_chunk_id").is_none());
+        assert_eq!(second["char_start"], 5);
+        assert_eq!(second["char_end"], 8);
         assert_eq!(second["section_label"], "Page 2");
+
+        // 单 chunk 不输出 prev_chunk_id / next_chunk_id，缺失偏移时省略 char_start / char_end
+        let single_chunk = vec![Chunk {
+            index: 0,
+            heading_path: Vec::new(),
+            section_label: None,
+            content: String::from("唯一块"),
+            token_count: Some(3),
+            char_start: None,
+            char_end: None,
+        }];
+        let single_chunk_jsonl = JsonlEmitter::default()
+            .emit(&doc, Some(&single_chunk), &report)
+            .expect("single chunk jsonl succeeds");
+        let only: serde_json::Value =
+            serde_json::from_str(&single_chunk_jsonl).expect("single chunk json valid");
+        assert_eq!(only["schema_version"], JSONL_SCHEMA_VERSION);
+        assert!(only.get("prev_chunk_id").is_none());
+        assert!(only.get("next_chunk_id").is_none());
+        assert!(only.get("char_start").is_none());
+        assert!(only.get("char_end").is_none());
     }
 }

@@ -301,6 +301,128 @@ fn cli_outputs_json_and_jsonl_with_semantic_chunking() {
         .output()
         .expect("run invalid overlap");
     assert_eq!(bad.status.code(), Some(2));
+
+    // 4. --chunk-context 单独使用（无 --chunk-tokens / --preset rag）必须返回退出码 2
+    let bad_ctx = Command::new(bin_path())
+        .args(["-", "--chunk-context"])
+        .output()
+        .expect("run chunk-context without chunk-tokens");
+    assert_eq!(bad_ctx.status.code(), Some(2));
+
+    // 5. JSONL + --chunk-context 注入标题面包屑并输出前后链与字符偏移（schema_version = 1）
+    let mut child_ctx = Command::new(bin_path())
+        .args([
+            "-",
+            "--format",
+            "jsonl",
+            "--chunk-tokens",
+            "60",
+            "--chunk-context",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn markbrew jsonl context");
+    child_ctx
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(html.as_bytes())
+        .expect("write html");
+    let out_ctx = child_ctx
+        .wait_with_output()
+        .expect("wait markbrew jsonl ctx");
+    assert!(
+        out_ctx.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_ctx.stderr)
+    );
+    let ctx_lines: Vec<serde_json::Value> = String::from_utf8_lossy(&out_ctx.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid jsonl line"))
+        .collect();
+    assert!(ctx_lines.len() >= 2);
+    assert_eq!(ctx_lines[0]["schema_version"], 1);
+    assert!(ctx_lines[0].get("prev_chunk_id").is_none());
+    assert_eq!(ctx_lines[0]["next_chunk_id"], ctx_lines[1]["chunk_id"]);
+    assert_eq!(ctx_lines[1]["prev_chunk_id"], ctx_lines[0]["chunk_id"]);
+    assert!(ctx_lines[0]["char_start"].as_u64().is_some());
+    assert!(ctx_lines[0]["char_end"].as_u64() > ctx_lines[0]["char_start"].as_u64());
+    assert!(
+        ctx_lines[0]["content"]
+            .as_str()
+            .is_some_and(|c| c.starts_with("[上下文：总览 > 架构设计]\n\n"))
+    );
+
+    // 6. --preset rag 默认不自动注入上下文头；显式叠加 --chunk-context 时生效
+    let mut child_rag = Command::new(bin_path())
+        .args(["-", "--format", "jsonl", "--preset", "rag"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn markbrew rag");
+    child_rag
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(html.as_bytes())
+        .expect("write html");
+    let out_rag = child_rag.wait_with_output().expect("wait markbrew rag");
+    assert!(out_rag.status.success());
+    let rag_first: serde_json::Value = serde_json::from_str(
+        String::from_utf8_lossy(&out_rag.stdout)
+            .lines()
+            .next()
+            .expect("line"),
+    )
+    .expect("valid jsonl");
+    assert!(
+        !rag_first["content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("[上下文："),
+        "rag preset must keep chunk-context off by default"
+    );
+
+    let mut child_rag_ctx = Command::new(bin_path())
+        .args([
+            "-",
+            "--format",
+            "jsonl",
+            "--preset",
+            "rag",
+            "--chunk-context",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn markbrew rag ctx");
+    child_rag_ctx
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(html.as_bytes())
+        .expect("write html");
+    let out_rag_ctx = child_rag_ctx
+        .wait_with_output()
+        .expect("wait markbrew rag ctx");
+    assert!(out_rag_ctx.status.success());
+    let rag_ctx_first: serde_json::Value = serde_json::from_str(
+        String::from_utf8_lossy(&out_rag_ctx.stdout)
+            .lines()
+            .next()
+            .expect("line"),
+    )
+    .expect("valid jsonl");
+    assert!(
+        rag_ctx_first["content"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("[上下文：")
+    );
 }
 
 #[test]

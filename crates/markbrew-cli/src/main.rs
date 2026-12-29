@@ -232,6 +232,10 @@ pub(crate) struct Cli {
     #[arg(long, value_name = "TOKENS")]
     chunk_overlap: Option<usize>,
 
+    /// 在每个语义切块开头注入标题面包屑上下文头（`[上下文：H1 > H2]`，需配合 `--chunk-tokens` 或 `--preset rag` 使用）
+    #[arg(long)]
+    chunk_context: bool,
+
     /// 目录批处理文件匹配规则，可重复传入（如 `--glob '*.pdf' --glob '!draft/*'`）
     #[arg(long, value_name = "PATTERN")]
     glob: Vec<String>,
@@ -463,6 +467,12 @@ fn run(cli: &Cli) -> Result<()> {
         ))
         .into());
     }
+    if cli.chunk_context && resolved.chunk_tokens.is_none() {
+        return Err(CliUsageError(String::from(
+            "使用 --chunk-context 时必须同时指定 --chunk-tokens（或 --preset rag）。",
+        ))
+        .into());
+    }
     if let Some(max_tokens) = resolved.chunk_tokens
         && resolved.chunk_overlap >= max_tokens
     {
@@ -485,6 +495,7 @@ fn run(cli: &Cli) -> Result<()> {
         token_encoding,
         chunk_tokens: resolved.chunk_tokens,
         chunk_overlap: resolved.chunk_overlap,
+        chunk_context: cli.chunk_context,
         hidden_policy: resolved.hidden_policy,
         fail_on_hidden: cli.fail_on_hidden,
         show_hidden: cli.show_hidden,
@@ -772,10 +783,11 @@ fn print_diagnostics(cli: &Cli, resolved: &ResolvedPipelineFlags, output: &Pipel
         && !cli.quiet
     {
         eprintln!(
-            "[markbrew] chunked into {} chunk(s) (max={} overlap={})",
+            "[markbrew] chunked into {} chunk(s) (max={} overlap={} context={})",
             chunks.len(),
             resolved.chunk_tokens.unwrap_or(0),
-            resolved.chunk_overlap
+            resolved.chunk_overlap,
+            if cli.chunk_context { "on" } else { "off" }
         );
     }
 

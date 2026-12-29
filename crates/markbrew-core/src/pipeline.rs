@@ -34,6 +34,7 @@ pub struct PipelineOptions {
     pub token_encoding: TokenEncoding,
     pub chunk_tokens: Option<usize>,
     pub chunk_overlap: usize,
+    pub chunk_context: bool,
     pub hidden_policy: HiddenPolicy,
     pub fail_on_hidden: bool,
     pub show_hidden: bool,
@@ -56,6 +57,7 @@ impl Default for PipelineOptions {
             token_encoding: TokenEncoding::default(),
             chunk_tokens: None,
             chunk_overlap: 0,
+            chunk_context: false,
             hidden_policy: HiddenPolicy::default(),
             fail_on_hidden: false,
             show_hidden: false,
@@ -102,6 +104,11 @@ pub fn convert_bytes_with_ocr(
     if opts.chunk_overlap > 0 && opts.chunk_tokens.is_none() {
         return Err(CoreError::InvalidOption(String::from(
             "使用 --chunk-overlap 时必须同时指定 --chunk-tokens。",
+        )));
+    }
+    if opts.chunk_context && opts.chunk_tokens.is_none() {
+        return Err(CoreError::InvalidOption(String::from(
+            "使用 --chunk-context 时必须同时指定 --chunk-tokens。",
         )));
     }
 
@@ -163,6 +170,7 @@ pub fn convert_bytes_with_ocr(
                 overlap_tokens: opts.chunk_overlap,
                 encoding: opts.token_encoding,
                 preserve_tables: opts.preserve_tables,
+                inject_context: opts.chunk_context,
             },
         )?)
     } else {
@@ -336,5 +344,16 @@ mod tests {
         assert_eq!(parsed["markdown"].as_str(), Some(out.markdown.as_str()));
         assert_eq!(parsed["report"]["truncated"], true);
         assert_eq!(parsed["report"]["char_count"], 12);
+    }
+
+    #[test]
+    fn rejects_chunk_context_without_chunk_tokens() {
+        let opts = PipelineOptions {
+            chunk_context: true,
+            ..PipelineOptions::default()
+        };
+        let err = convert_bytes("note.txt", b"hello", &opts)
+            .expect_err("chunk_context without chunk_tokens must fail");
+        assert!(matches!(err, CoreError::InvalidOption(_)));
     }
 }
