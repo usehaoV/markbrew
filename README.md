@@ -6,7 +6,7 @@ Pour in messy docs. Brew pure Markdown for LLMs.
 
 `markbrew` 是零 Python、零 ONNX 依赖的纯 Rust 单二进制文档转 Markdown CLI 与 `stdio` MCP Server。把办公文档、PDF、网页、邮件与结构化文本离线萃取出干净、脱敏、省 Token 的 Markdown、JSON 或 JSONL。
 
-> 当前版本：`v0.8.0` -- 支持 **17 种纯离线格式**（`.docx` / `.xlsx` / `.pptx` / `.epub` / `.odt` / `.pdf` / `.csv` / `.html` / `.json` / `.xml` / `.eml` / `.rtf` / `.ipynb` / `.yaml` / `.toml` / `.log` / `.txt`），默认启用 Human-View 隐藏内容隔离、DOCX / PPTX OMML 公式转 LaTeX 与 DOCX 脚注／尾注／批注解析，并提供默认关闭的可选 `--features ocr` 外部 OCR 路由（`mineru` 输出默认轻归一化）。
+> 当前版本：`v0.9.0` -- 支持 **17 种纯离线格式**（`.docx` / `.xlsx` / `.pptx` / `.epub` / `.odt` / `.pdf` / `.csv` / `.html` / `.json` / `.xml` / `.eml` / `.rtf` / `.ipynb` / `.yaml` / `.toml` / `.log` / `.txt`），默认启用 Human-View 隐藏内容隔离、DOCX / PPTX OMML 公式转 LaTeX 与 DOCX 脚注／尾注／批注解析，支持可选 `--chunk-context` 标题面包屑注入与 JSONL 导航元数据（`schema_version = 1`），并提供默认关闭的可选 `--features ocr` 外部 OCR 路由（`mineru` 输出默认轻归一化）。
 
 ## 一眼看懂工作流
 
@@ -41,7 +41,7 @@ flowchart LR
 | 对比项 | 默认版（`default`） | 瘦身版（`slim` / `--no-default-features`） |
 | :--- | :--- | :--- |
 | 包含 Cargo features | `tokens` + `pdf` + `mcp` | 全部关闭 |
-| Windows x64 体积（`v0.7.0` 实测） | `22.62 MiB` | `4.41 MiB` |
+| Windows x64 体积（`v0.8.0` 实测） | `22.62 MiB` | `4.43 MiB` |
 | 支持格式 | 17 种（含纯文本层 `.pdf`） | 16 种（不含 `.pdf`，遇 PDF 返回退出码 `3`） |
 | 净化管道（去链 / 中文排版 / 脱敏 / Frontmatter） | 全支持 | 全支持 |
 | `--preset` / `inspect` / `completions` | 全支持 | 全支持（PDF `inspect` 返回 `0` 并标 `feature_enabled: false`） |
@@ -87,8 +87,8 @@ cargo install markbrew
 # 1) 单文件场景预设净化（llm / rag / safe），可再叠加 --frontmatter / --tokens / -o
 markbrew spec.docx --preset safe --frontmatter --tokens -o spec.md
 
-# 2) 目录并发批处理并流式输出 RAG 切块 JSONL（遵循 .gitignore）
-markbrew ./docs --glob "*.pdf" --format jsonl --chunk-tokens 512 --chunk-overlap 64
+# 2) 目录并发批处理并流式输出 RAG 切块 JSONL（遵循 .gitignore；加 --chunk-context 可注入标题面包屑）
+markbrew ./docs --glob "*.pdf" --format jsonl --chunk-tokens 512 --chunk-overlap 64 --chunk-context
 
 # 3) 启动只读白名单 stdio MCP Server（暴露 4 个工具）
 markbrew mcp --allow-root ./docs
@@ -96,7 +96,7 @@ markbrew mcp --allow-root ./docs
 
 ### 3. 常用扩展参数与子命令
 
-- `markbrew spec.docx --preset llm` / `--preset rag` / `--preset safe`：`llm` = 去链 + 中文排版；`rag` = `llm` + Frontmatter + `512/64` 切块；`safe` = `llm` + 脱敏。正向叠加，显式传 `--chunk-tokens` 时不会强行带出预设 `64` 重叠。
+- `markbrew spec.docx --preset llm` / `--preset rag` / `--preset safe`：`llm` = 去链 + 中文排版；`rag` = `llm` + Frontmatter + `512/64` 切块；`safe` = `llm` + 脱敏。正向叠加，显式传 `--chunk-tokens` 时不会强行带出预设 `64` 重叠；加 `--chunk-context`（需配合 `--chunk-tokens` 或 `--preset rag`）会在非空 `heading_path` 切块前注入 `[上下文：H1 > H2]` 并重算 `token_count`，`--format jsonl`（保持 `schema_version = 1`）同步附带可选 `prev_chunk_id` / `next_chunk_id` / `char_start` / `char_end`。
 - `markbrew spec.docx --hidden-policy isolate --fail-on-hidden`：默认即 `isolate`（隔离规范确定不可见内容，可疑启发式项保留并告警）；可选 `strict` 或 `keep`；命中 `--fail-on-hidden` 时返回退出码 `5`；`--show-hidden` 仅在 JSON 报告中附带预览（搭配 `--redact` 强制脱敏）；`--exclude-notes` 仅告警不记 hidden finding。
 - `markbrew inspect report.pdf --security`：执行隐藏内容扫描（可叠加 `--show-hidden`、`--redact` 与 `--fail-on-hidden`）；`inspect --fail-on-hidden` 照常输出完整报告并以退出码 `5` 退出。
 - `markbrew mcp --allow-root ./docs`：MCP 默认拒绝调用方传入 `hidden_policy="keep"`（防提示注入绕过隔离）；确需放开时显式添加 `--allow-hidden-keep`。
@@ -141,8 +141,8 @@ markbrew scan.pdf --ocr-provider cmd --ocr-cmd tesseract --ocr-cmd-arg "{input}"
 ```powershell
 cargo test --workspace                        # 默认全功能轨（含 tokens + pdf + mcp）
 cargo test --workspace --no-default-features  # 精简瘦身轨（零重体积依赖）
-cargo build --release                         # 默认版（v0.7.0 CI Windows x64 实测 22.62 MiB）
-cargo build --release --no-default-features -p markbrew  # 瘦身版（4.41 MiB）
+cargo build --release                         # 默认版（v0.8.0 CI Windows x64 实测 22.62 MiB）
+cargo build --release --no-default-features -p markbrew  # 瘦身版（4.43 MiB）
 cargo build --release --features ocr -p markbrew         # 默认功能 + 可选外部 OCR 路由
 ```
 
@@ -158,7 +158,7 @@ Windows 10 x64（8 核）、14 份零敏感样本（8 PDF + DOCX/XLSX/PPTX/HTML/
 | 14 文件批处理（含启动墙钟） | `116.59 ms` | `7,006.48 ms`（慢约 **60.1×**） |
 | 14 文件批处理峰值内存（RSS） | `27.76 MiB` | `139.88 MiB`（高约 **5.0×**） |
 
-> 注：表格为基准采集快照（`01c18ef`）；`v0.7.0` CI Windows x64 Release 实测默认版 `22.62 MiB` / 瘦身版 `4.41 MiB`。瘦身版不含 `.pdf`，因此未单独计入上述 14 份含 PDF 样本的耗时与内存对比。
+> 注：表格为基准采集快照（`01c18ef`）；`v0.8.0` CI Windows x64 Release 实测默认版 `22.62 MiB` / 瘦身版 `4.43 MiB`。瘦身版不含 `.pdf`，因此未单独计入上述 14 份含 PDF 样本的耗时与内存对比。
 
 ## 退出码契约
 

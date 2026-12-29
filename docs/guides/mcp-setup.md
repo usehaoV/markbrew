@@ -1,6 +1,6 @@
 # markbrew MCP 接入指南
 
-> 适用范围：`v0.7.0`（默认构建内置 `mcp` 特性，`stdio` 协议，纯离线运行，支持 17 种离线格式、隐藏内容默认隔离与 DOCX / PPTX OMML 公式转 LaTeX；默认不暴露也不触发外部 OCR 路由）。
+> 适用范围：`v0.9.0`（默认构建内置 `mcp` 特性，`stdio` 协议，纯离线运行，支持 17 种离线格式、隐藏内容默认隔离、DOCX / PPTX OMML 公式转 LaTeX、`chunk_context` 切块面包屑注入与 JSONL 导航元数据；默认不暴露也不触发外部 OCR 路由）。
 
 ## 1. Agent 推荐调用流程
 
@@ -35,8 +35,8 @@ sequenceDiagram
 | 工具名 | 作用 | 核心参数 |
 | :--- | :--- | :--- |
 | `list_files` | 列出白名单内受支持文档（遵循 `.gitignore`） | `subdir`、`glob`、`no_ignore`、`limit`（默认 200，上限 1000） |
-| `convert_file` | 离线转换本地文档（`.docx`/`.xlsx`/`.pptx`/`.epub`/`.odt`/`.pdf`/`.csv`/`.html`/`.json`/`.xml`/`.eml`/`.rtf`/`.txt`/`.md`） | `path`、`from`、`pages`、`strip_links`、`clean_cn`、`redact`、`hidden_policy`、`fail_on_hidden`、`exclude_notes`、`chunk_tokens`、`chunk_overlap`、`format`、`max_chars`、`preserve_tables` |
-| `convert_text` | 离线转换内联文本片段（`html`/`csv`/`json`/`xml`/`eml`/`rtf`/`txt`，零磁盘 IO） | `text`、`from`、`strip_links`、`clean_cn`、`redact`、`hidden_policy`、`fail_on_hidden`、`exclude_notes`、`chunk_tokens`、`chunk_overlap`、`format`、`max_chars`、`preserve_tables` |
+| `convert_file` | 离线转换本地文档（17 种受支持格式） | `path`、`from`、`pages`、`strip_links`、`clean_cn`、`redact`、`hidden_policy`、`fail_on_hidden`、`exclude_notes`、`chunk_tokens`、`chunk_overlap`、`chunk_context`、`format`、`max_chars`、`preserve_tables` |
+| `convert_text` | 离线转换内联文本片段（`html`/`csv`/`json`/`xml`/`eml`/`rtf`/`ipynb`/`yaml`/`toml`/`log`/`txt`，零磁盘 IO） | `text`、`from`、`strip_links`、`clean_cn`、`redact`、`hidden_policy`、`fail_on_hidden`、`exclude_notes`、`chunk_tokens`、`chunk_overlap`、`chunk_context`、`format`、`max_chars`、`preserve_tables` |
 | `analyze_markdown` | 返回字数、中文占比、元数据、`sha256`、标题大纲、Token 估算、模板变量与敏感命中数（不回显原文） | `path` 或 `text`（二选一）、`from`、`pages`、`encoding`、`include_outline`（默认 `true`，上限 200） |
 
 - **隐藏摘要与拦截响应**：当存在隐藏发现时，转换结果附带第二个纯文本 `ContentBlock`（仅包含类别、策略、计数与可选 `mode=audit_only`，绝不回显原文）；命中 `fail_on_hidden` 时返回 `isError: true` 的紧凑 JSON 错误块（含 `"error_code": "hidden_content_blocked"`）。

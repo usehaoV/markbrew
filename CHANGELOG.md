@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-29
+
+### Added
+
+- **Optional `--chunk-context` breadcrumb header injection (zero new dependencies)**: Added `ChunkOptions::inject_context` / `PipelineOptions::chunk_context` and CLI flag `--chunk-context` (also accepted symmetrically as `chunk_context` in MCP `convert_file` and `convert_text`). When enabled alongside `--chunk-tokens` (or `--preset rag`), prepends `[上下文：H1 > H2]\n\n` after chunking when `heading_path` is non-empty (leaving empty `heading_path` chunks untouched) and recomputes `token_count` on the final content for both exact BPE (`tokens`) and slim estimator builds. `--preset rag` keeps `--chunk-context` off by default for backward compatibility; using `--chunk-context` without `--chunk-tokens` exits with code `2`.
+- **JSONL & `Chunk` IR navigation metadata (keeps `schema_version = 1`)**: Added optional `char_start` and `char_end` (Unicode scalar half-open `[start, end)` indices) to `Chunk` IR (`#[serde(default, skip_serializing_if = "Option::is_none")]`), aligned monotonically against the frontmatter-free rendered Markdown `base_body` (excluding both overlap prefixes and breadcrumb headers; falls back to non-whitespace alignment if sentence splitting alters whitespace). Added optional `prev_chunk_id`, `next_chunk_id`, `char_start`, and `char_end` to `JsonlChunkRecord` while omitting `prev_chunk_id`/`next_chunk_id` on single-chunk documents and missing offsets.
+
+### Changed
+
+- **Docs**: Updated `README.md`, `README.en.md`, `docs/guides/mcp-setup.md`, and `ROADMAP.md` for `v0.9.0` (`--chunk-context`, JSONL navigation fields, and MCP `chunk_context` passthrough; `default = ["tokens", "pdf", "mcp"]`, default-off `ocr`, and MCP network/OCR isolation remain unchanged; Windows x64 binary size labels retain the `v0.8.0` CI measurements pending the `v0.9.0` tag build).
+
 ## [0.8.0] - 2026-12-29
 
 ### Added

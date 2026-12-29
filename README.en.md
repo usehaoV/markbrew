@@ -6,7 +6,7 @@ Pour in messy docs. Brew pure Markdown for LLMs.
 
 `markbrew` is a pure-Rust, single-binary document-to-Markdown CLI and `stdio` MCP Server with **zero Python** and **zero ONNX** dependencies. It converts office documents, PDFs, web pages, emails, and structured text offline into clean, redacted, token-efficient Markdown, JSON, or JSONL.
 
-> Status: `v0.8.0` -- **17 offline formats** supported (`.docx`, `.xlsx`, `.pptx`, `.epub`, `.odt`, `.pdf`, `.csv`, `.html`, `.json`, `.xml`, `.eml`, `.rtf`, `.ipynb`, `.yaml`, `.toml`, `.log`, `.txt`), with Human-View hidden-content isolation, DOCX / PPTX OMML-to-LaTeX math, DOCX footnotes/endnotes/comments enabled by default, and optional default-off `--features ocr` external OCR routing (`mineru` output is lightly normalized by default).
+> Status: `v0.9.0` -- **17 offline formats** supported (`.docx`, `.xlsx`, `.pptx`, `.epub`, `.odt`, `.pdf`, `.csv`, `.html`, `.json`, `.xml`, `.eml`, `.rtf`, `.ipynb`, `.yaml`, `.toml`, `.log`, `.txt`), with Human-View hidden-content isolation, DOCX / PPTX OMML-to-LaTeX math, DOCX footnotes/endnotes/comments enabled by default, opt-in `--chunk-context` breadcrumb headers + JSONL navigation metadata (`schema_version = 1`), and optional default-off `--features ocr` external OCR routing (`mineru` output is lightly normalized by default).
 
 ## Pipeline at a Glance
 
@@ -41,7 +41,7 @@ If unsure, **pick the default build**. Choose the slim build only when binary si
 | Feature | Default (`default`) | Slim (`slim` / `--no-default-features`) |
 | :--- | :--- | :--- |
 | Cargo features enabled | `tokens` + `pdf` + `mcp` | None |
-| Windows x64 binary (`v0.7.0`) | `22.62 MiB` | `4.41 MiB` |
+| Windows x64 binary (`v0.8.0`) | `22.62 MiB` | `4.43 MiB` |
 | Formats | 17 (incl. text-layer `.pdf`) | 16 (no `.pdf`; PDF exits with code `3`) |
 | Transform passes (strip-links / clean-cn / redact / frontmatter) | All included | All included |
 | `--preset` / `inspect` / `completions` | All included | All included (`inspect` on PDF exits `0` with `feature_enabled: false`) |
@@ -87,8 +87,8 @@ cargo install markbrew
 # 1) Single file using a preset (llm / rag / safe) + optional extra flags
 markbrew spec.docx --preset safe --frontmatter --tokens -o spec.md
 
-# 2) Concurrent directory batching to streaming RAG chunk JSONL (honors .gitignore)
-markbrew ./docs --glob "*.pdf" --format jsonl --chunk-tokens 512 --chunk-overlap 64
+# 2) Concurrent directory batching to streaming RAG chunk JSONL (honors .gitignore; add --chunk-context for breadcrumb headers)
+markbrew ./docs --glob "*.pdf" --format jsonl --chunk-tokens 512 --chunk-overlap 64 --chunk-context
 
 # 3) Start read-only allowlisted stdio MCP Server (4 tools)
 markbrew mcp --allow-root ./docs
@@ -96,7 +96,7 @@ markbrew mcp --allow-root ./docs
 
 ### 3. More Useful Recipes & Subcommands
 
-- `markbrew spec.docx --preset llm` / `--preset rag` / `--preset safe` — `llm` (strip-links + clean-cn), `rag` (`llm` + frontmatter + `512/64` chunking), `safe` (`llm` + redaction). Flags compose additively; overriding `--chunk-tokens` skips the preset `64` overlap unless `--chunk-overlap` is passed explicitly.
+- `markbrew spec.docx --preset llm` / `--preset rag` / `--preset safe` — `llm` (strip-links + clean-cn), `rag` (`llm` + frontmatter + `512/64` chunking), `safe` (`llm` + redaction). Flags compose additively; overriding `--chunk-tokens` skips the preset `64` overlap unless `--chunk-overlap` is passed explicitly. Adding `--chunk-context` (with `--chunk-tokens` or `--preset rag`) prepends `[上下文：H1 > H2]` when `heading_path` is non-empty and recomputes `token_count`; `--format jsonl` (`schema_version = 1`) emits optional `prev_chunk_id`, `next_chunk_id`, `char_start`, and `char_end`.
 - `markbrew spec.docx --hidden-policy isolate --fail-on-hidden` — default policy is `isolate` (isolates spec-defined hidden content; keeps heuristic suspects with warnings). Supports `strict` and `keep`; `--fail-on-hidden` exits `5`; `--show-hidden` adds previews to JSON output only (always redacted when `--redact` is on); `--exclude-notes` warns without recording hidden findings.
 - `markbrew inspect report.pdf --security` — scans hidden content (combines with `--show-hidden`, `--redact`, and `--fail-on-hidden`, which still emits full JSON/text before exiting `5`).
 - `markbrew mcp --allow-root ./docs` — MCP refuses caller downgrades to `hidden_policy="keep"` by default; pass `--allow-hidden-keep` explicitly if needed.
@@ -141,8 +141,8 @@ Prerequisite: Rust toolchain (`edition = "2024"`, `rustc >= 1.92`).
 ```powershell
 cargo test --workspace                        # Default build (tokens + pdf + mcp)
 cargo test --workspace --no-default-features  # Slim build (zero heavy optional deps)
-cargo build --release                         # Default (22.62 MiB on Windows x64 v0.7.0 CI release)
-cargo build --release --no-default-features -p markbrew  # Slim (4.41 MiB)
+cargo build --release                         # Default (22.62 MiB on Windows x64 v0.8.0 CI release)
+cargo build --release --no-default-features -p markbrew  # Slim (4.43 MiB)
 cargo build --release --features ocr -p markbrew         # Default + optional external OCR routing
 ```
 
@@ -158,7 +158,7 @@ Windows 10 x64 (8 logical CPUs), 14 zero-PII samples (8 PDFs + DOCX/XLSX/PPTX/HT
 | 14-file batch (with process startup) | `116.59 ms` | `7,006.48 ms` (~**60.1x** slower) |
 | 14-file batch peak RSS | `27.76 MiB` | `139.88 MiB` (**5.0x** higher) |
 
-> Note: Benchmark table reflects commit `01c18ef`. `v0.7.0` CI Windows x64 Release sizes are `22.62 MiB` (default) and `4.41 MiB` (slim). Because the slim build excludes `.pdf`, it was not included in the 14-file PDF-inclusive timing and RSS runs above.
+> Note: Benchmark table reflects commit `01c18ef`. `v0.8.0` CI Windows x64 Release sizes are `22.62 MiB` (default) and `4.43 MiB` (slim). Because the slim build excludes `.pdf`, it was not included in the 14-file PDF-inclusive timing and RSS runs above.
 
 ## Exit Codes
 

@@ -29,7 +29,7 @@ base64 = { workspace = true, optional = true }
 clap.workspace = true
 clap_complete.workspace = true
 ignore.workspace = true
-markbrew-core = { path = "../markbrew-core", version = "0.8.0", default-features = false }
+markbrew-core = { path = "../markbrew-core", version = "0.9.0", default-features = false }
 rayon.workspace = true
 rmcp = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
