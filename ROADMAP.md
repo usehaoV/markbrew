@@ -4,7 +4,7 @@
 
 ## 当前阶段
 
-`v0.6.0` 已完成本地收口（4 个零新依赖新格式 + `release.yml` macOS 构建根因修复 + 双轨验收与升版预检通过，待主人确认后提交推送并发布）；线上当前最新仍为 `v0.5.0`（`crates.io` 与 Official MCP Registry 已同步上线，本机当前为 `markbrew 0.5.0`）。
+`v0.6.0` 已正式发布上线（`17` 种离线格式、`Build (macos-darwin)` 耗时由 `35m 0s` 降至 `10m 36s`、20 项 Release 资产、`crates.io` 与 Official MCP Registry 双渠道同步上线，本机已热替换升级至 `markbrew 0.6.0`）；发布工作流 `scripts/release.ps1` / `workflows/release.md` 与 `v0.6.0` 体积文档已完成本地回写（待主人决定是否提交推送）。
 
 ## 进行中
 
@@ -12,7 +12,7 @@
 
 ## 待办
 
-- **`v0.6.0` 待发布收口**：主人确认后提交推送、跑远端 `CI` 并执行 `scripts/release.ps1 -Version 0.6.0 -Publish`（发版时重点实测 `macos-15` 双目标实际耗时与交叉链接，以及同步 `README` Windows x64 `v0.6.0` 实测体积）
+- **`v0.7.0` 已对齐方向（待新会话启动，详见 `.tmp/handoffs/`）**：默认关闭的可选 `ocr` Cargo feature，按页智能路由外部 OCR（Top 3：`OpenAI-compatible` VLM + `MinerU API` + 本地外部 CLI 钩子），复合阈值 + `--ocr-dry-run` + `--ocr-max-pages 20` + 并发 `2` + `sha256` 缓存；MCP 默认禁调外部付费 OCR（启动前同步修订 `AGENTS.md` 区分「内置模型」与「显式外部 OCR 路由」）
 - **后续候选项**：独立 Homebrew Tap / Scoop Bucket、RAG 与 Agent 管线增强、解析深度增强（脚注/批注/修订痕迹）；上游 `quick-xml` / `miniz_oxide` / `base64` / `syn` / `windows-sys` 传递重复依赖随上游跟进
 - **已知限制（受限于上游 `pdf_oxide 0.3.82`，不做 ML 版面识别或脆弱坐标启发式，已移出高频待办）**：PPT 风格 PDF 的多栏卡片页可能被 `TableMode::Full` 误吞为无竖线表格或出现标题错序；`pdf_oxide` 内置 `strip_running_headers_footers: true` + `include_artifacts: false` 在真实长手册与课件上会误删正文行、子标题并拆碎目录页（已保持默认 `&Default::default()`，后续随上游升级按需复测）
 
@@ -22,6 +22,7 @@
 
 ## 最近完成
 
+- 2026-12-29 13:09：`v0.6.0` 正式发布上线并优化发布工作流 -- `main` 与 annotated tag `v0.6.0` 指向 `c1e1ef0`；`CI`（`52449982070`，5/5）与 `Release`（`52451722616`，8/8 一次全绿）发布 `https://github.com/usehaoV/markbrew/releases/tag/v0.6.0`（20/20 资产，6 `.mcpb`），`Build (macos-darwin)` 切换 Apple Silicon `macos-15` 并移除 tag 级无效 `rust-cache` 后耗时降至 `10m 36s`（较 `v0.5.0` `35m 0s` 提速约 3.3 倍）；双渠道同步上架成功（`crates.io` `markbrew-core`/`markbrew` `0.6.0`、Official MCP Registry `io.github.usehaoV/markbrew` `0.6.0` `active`）；本机经 `install.ps1` 原地热替换升级为 `markbrew 0.6.0`（旧版暂存 `markbrew.old.20261229130737.bak`）；发布后按实证升级 `scripts/release.ps1`（以短请求 `gh run view --json status,conclusion,jobs` 轮询 + 12 次退避重试彻底替代易 EOF 的 `gh run watch`，并在校验/升级时自动打印默认版与瘦身版精确体积）并同步 `workflows/release.md`、`README.md`、`README.en.md`、`docs/architecture.md` 与 `ROADMAP.md`
 - 2026-12-29 12:17：完成 `v0.6.0` 本地收口（未提交/未推送/未打标）-- 新增 4 个零新依赖离线格式（总格式数 `13 -> 17`）：`ipynb.rs`（复用 `serde_json` 平衡模式，Markdown 走 `md_blocks`、代码带语言与 `In [n]:`、输出限长去 ANSI、跳过 base64 图片并记 `warnings`+正文提示、支持无扩展名 `nbformat+cells` 内容嗅探且不抢显式 `.json`）、`yaml.rs`（`.yaml`/`.yml` 保真围栏、多文档与行首制表符告警）、`toml.rs`（保真围栏、表头计数与多行字符串防误报、未闭合表头告警）、`log.rs`（单遍 UTF-8 安全去 ANSI + 折叠连续重复行并输出 `log` 围栏）；同步 `FormatKind`、`sniffer.rs`、`batch.rs`、`inspect_cmd.rs`、`main.rs`、`mcp.rs` 及 4 份脱敏合成夹具 `sample.{ipynb,yaml,toml,log}` 与端到端断言；实证定位 `Build (macos-darwin)` `v0.5.0` `35m 0s` 根因（tag ref 缓存隔离致 `Swatinem/rust-cache@v2` 实际 `No cache found.` 且结尾白花 `90s` 上传 `544 MB`、`macos-15-intel` 串行 4 次冷编译耗时 `32m 23s`），已更新 `.github/workflows/release.yml` 切回 Apple Silicon `macos-15`（`aarch64` 原生 + `x86_64` 交叉）并移除无效 tag 级 `rust-cache`；双处版本号升至 `0.6.0`，同步 `Cargo.lock`、`CHANGELOG.md` `[0.6.0]`、`AGENTS.md`、`README.md`、`README.en.md`、`docs/README.md`、`docs/architecture.md`、`docs/guides/mcp-setup.md` 与 `ROADMAP.md`
 - 2026-12-29 11:58：`v0.5.0` 正式发布上线并按实证经验修正发布工作流 -- `main` 与 annotated tag `v0.5.0` 指向 `99a045a`；`CI`（`52438725986`，5/5）与 `Release`（`52439638105`，8/8 一次全绿）发布 `https://github.com/usehaoV/markbrew/releases/tag/v0.5.0`（20/20 资产，6 `.mcpb`）；双渠道首次全自动上架成功（`crates.io` `markbrew-core`/`markbrew` `0.5.0`、Official MCP Registry `io.github.usehaoV/markbrew` `0.5.0` `active`）；本机经 `install.ps1` 原地热替换升级为 `markbrew 0.5.0`（旧版暂存 `markbrew.old.20261229115800.bak`）；发布后修正 `scripts/release.ps1`（修复 PS 5.1 `headBranch` 严格模式报错、新增 `gh run watch --interval 60` 断线重连 3 次、Gate Card 实时读仓库变量与双渠道在线核验），并同步 `workflows/release.md`、`docs/guides/mcp-setup.md`、`README.md`、`README.en.md`、`docs/architecture.md`（Windows x64 体积更新为 `22.46 MiB` / `4.35 MiB`）与 `ROADMAP.md`
 - 2026-12-29 10:42：完成 `v0.5.0` 本地收口（未提交/未推送/未打标）-- `crates/markbrew-core/src/parser/pptx.rs` 复用 `omml.rs` 实现 PPTX `OMML -> LaTeX` V2（行内 `$...$`、独立块级 `$$...$$`、表格自动降级、跨页未知算子去重告警、隐藏形状隔离）及精简 `mc:AlternateContent` 公式防重，新增 3 条合成 ZIP 单测；`.github/workflows/release.yml` 将 `Build (macos-darwin)` `timeout-minutes` 放宽至 `60`；通过 `scripts/release.ps1 -Version 0.5.0 -Bump` 升版至 `0.5.0` 并刷新 `Cargo.lock`，同步 `CHANGELOG.md` `[0.5.0]`、`README.md` / `README.en.md`（补 `cargo install markbrew` 与 Official MCP Registry `io.github.usehaoV/markbrew` 入口）、`docs/architecture.md` 与 `ROADMAP.md`
@@ -45,6 +46,8 @@
 - 2026-12-27 16:47：完成 `v0.1.1` 本地发版准备 -- 将 `Cargo.toml` / `Cargo.lock` 升至 `0.1.1`，同步 `CHANGELOG.md` `[0.1.1]` 条目与 `ROADMAP.md`
 
 ## 最近验证
+
+- 2026-12-29 13:09：`v0.6.0` 线上 Release、双渠道上架、本机升级与新版 `release.ps1` 端到端验证通过 -- `CI` run `52449982070`（`c1e1ef0`）5/5 全绿（`Format` 13s、`Security` 23s、`ubuntu` 51s、`windows` 1m 58s、`macos-latest` 排队约 10 分钟后完成）；`Release` run `52451722616` 8/8 一次全绿，实测耗时：`Build (x86_64-unknown-linux-gnu)` `3m 50s`、`Build (aarch64-unknown-linux-gnu)` `4m 09s`、`Build (x86_64-unknown-linux-musl)` `6m 11s`、`Build (x86_64-pc-windows-msvc)` `9m 43s`、`Build (macos-darwin)` `10m 36s`（较 `v0.5.0` `35m 0s` 省 `24m 24s`）、`Publish GitHub Release` `29s`、`Publish to MCP Registry` `8s`、`Publish to crates.io` `4m 22s`；GitHub Release 20/20 资产、`crates.io` `markbrew-core`/`markbrew` 均为 `0.6.0`、MCP Registry `io.github.usehaoV/markbrew` `0.6.0` `active`；本机冒烟 `markbrew --version` 输出 `markbrew 0.6.0`，`markbrew inspect tests/fixtures/docs/sample.ipynb --format json` 返回 `0` 且 `format: "IPYNB"`；新版 `scripts/release.ps1 -Version 0.6.0 -VerifyOnly -UpgradeLocal` 零 EOF 一次退出码 `0` 并实测 Windows x64 压缩包 `default=10,736,764 bytes (10.24 MiB)` / `slim=2,175,728 bytes (2.07 MiB)`、解压二进制 `default=23,610,368 bytes (22.52 MiB)` / `slim=4,602,368 bytes (4.39 MiB)`；限制：本机文档与 `scripts/release.ps1` / `workflows/release.md` 修改尚未提交推送，运行中 MCP 客户端需重启切换并自动清理 `markbrew.old.20261229130737.bak`
 
 - 2026-12-29 12:17：`v0.6.0` 双轨测试、Clippy、格式检查与升版预检通过 -- 4 个新格式开发后默认轨 `cargo test --workspace -j 2` 126/126 全过（`markbrew-core` 102 + `cli unit` 7 + `cli` 14 + `mcp` 3）、瘦身轨 `cargo test --workspace --no-default-features -j 2` 106/106 全过（`markbrew-core` 89 + `cli unit` 2 + `cli` 14 + `mcp` 1）；修复 `log.rs`（`explicit_counter_loop`）与 `sniffer.rs`（`question_mark`）2 处 Clippy 提示后，升版 `0.6.0` 并通过双轨 Clippy 零警告（默认轨 + `--no-default-features`）、`cargo fmt --check`、`git diff --check`、模板占位符零残留检查与 `scripts/release.ps1 -Version 0.6.0 -AllowDirty -SkipRemoteCheck -SkipCiCheck` 预检（双处版本号与 `CHANGELOG.md` `[0.6.0]` 一致，`PUBLISH_CRATES=true` / `PUBLISH_MCP_REGISTRY=true`）；另复跑 `cargo test -p markbrew-core --lib -j 2` 确认修复后单测全过；限制：尚未构建 `release` 二进制（体积数字暂保留 `v0.5.0` 实测值）、`macos-15` 双目标 Release 构建待打标线上实测、尚未提交/推送/打标
 

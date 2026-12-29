@@ -236,35 +236,59 @@ function Watch-And-VerifyRelease([string]$Tag, [string]$HeadSha, [bool]$RunUpgra
         throw "Could not find triggered release.yml run for tag $Tag after 60s. Check GitHub Actions UI."
     }
 
-    Write-Pass "Watching release.yml run $ReleaseRunId ..."
+    Write-Pass "Polling release.yml run $ReleaseRunId via gh run view (EOF-resilient) ..."
     $watchSucceeded = $false
     $runConclusion = ""
-    for ($watchAttempt = 1; $watchAttempt -le 3; $watchAttempt++) {
-        & gh run watch $ReleaseRunId --exit-status --interval 60
-        $watchExit = $LASTEXITCODE
+    $lastSummary = ""
+    $consecutiveErrors = 0
+    $maxConsecutiveErrors = 12
+    $pollDeadline = (Get-Date).AddMinutes(90)
+    $lastHeartbeat = Get-Date
+    while ((Get-Date) -lt $pollDeadline) {
         $statusRes = Invoke-NativeCapture -FilePath "gh" -CommandArgs @(
-            "run", "view", $ReleaseRunId, "--json", "status,conclusion"
+            "run", "view", $ReleaseRunId, "--json", "status,conclusion,jobs"
         )
-        if ($statusRes.ExitCode -eq 0 -and $statusRes.Output) {
-            $state = $statusRes.Output | ConvertFrom-Json
-            if ($state.status -eq "completed") {
-                $runConclusion = [string]$state.conclusion
-                $watchSucceeded = ($runConclusion -eq "success")
+        if ($statusRes.ExitCode -ne 0 -or -not $statusRes.Output) {
+            $consecutiveErrors++
+            if ($consecutiveErrors -ge $maxConsecutiveErrors) {
+                Write-WarnLine "gh run view failed $consecutiveErrors consecutive times; aborting poll."
                 break
             }
+            $backoffSec = [Math]::Min(15 * $consecutiveErrors, 60)
+            Write-WarnLine "Transient gh error ($consecutiveErrors/$maxConsecutiveErrors); retrying in ${backoffSec}s..."
+            Start-Sleep -Seconds $backoffSec
+            continue
         }
-        if ($watchExit -eq 0) {
-            $watchSucceeded = $true
+        $consecutiveErrors = 0
+        $state = $statusRes.Output | ConvertFrom-Json
+        $jobs = @()
+        if ($null -ne $state.PSObject.Properties["jobs"] -and $null -ne $state.jobs) {
+            $jobs = @($state.jobs)
+        }
+        $doneCount = @($jobs | Where-Object { $_.status -eq "completed" }).Count
+        $activeJobs = @($jobs | Where-Object { $_.status -ne "completed" } | ForEach-Object {
+            "$($_.name)=$($_.status)"
+        })
+        $summary = "status=$($state.status) ($doneCount/$($jobs.Count))"
+        if ($activeJobs.Count -gt 0) {
+            $summary += " | active: $($activeJobs -join ', ')"
+        }
+        $now = Get-Date
+        if ($summary -ne $lastSummary -or ($now - $lastHeartbeat).TotalSeconds -ge 120) {
+            Write-Host "  [$($now.ToString('HH:mm:ss'))] $summary" -ForegroundColor DarkGray
+            $lastSummary = $summary
+            $lastHeartbeat = $now
+        }
+        if ($state.status -eq "completed") {
+            $runConclusion = [string]$state.conclusion
+            $watchSucceeded = ($runConclusion -eq "success")
             break
         }
-        if ($watchAttempt -lt 3) {
-            Write-WarnLine "gh run watch exited ($watchExit) while run $ReleaseRunId may still be active; reconnecting ($watchAttempt/3)..."
-            Start-Sleep -Seconds 10
-        }
+        Start-Sleep -Seconds 30
     }
     Show-ReleaseJobTimings -RunId $ReleaseRunId
     if (-not $watchSucceeded) {
-        $detail = if ($runConclusion) { "conclusion=$runConclusion" } else { "watch interrupted" }
+        $detail = if ($runConclusion) { "conclusion=$runConclusion" } else { "poll interrupted/timed out" }
         throw "Release workflow run $ReleaseRunId did not succeed ($detail). Re-run with -VerifyOnly to resume."
     }
     Write-Pass "Release workflow run $ReleaseRunId succeeded"
@@ -318,6 +342,14 @@ function Watch-And-VerifyRelease([string]$Tag, [string]$HeadSha, [bool]$RunUpgra
 
     Write-Pass "Verified Release $Tag ($($assetNames.Count)/$ExpectedAssetCount assets, $mcpbCount .mcpb): $($release.url)"
 
+    $winDefaultAsset = $release.assets | Where-Object { $_.name -eq "markbrew-$Tag-x86_64-pc-windows-msvc.zip" } | Select-Object -First 1
+    $winSlimAsset = $release.assets | Where-Object { $_.name -eq "markbrew-slim-$Tag-x86_64-pc-windows-msvc.zip" } | Select-Object -First 1
+    if ($winDefaultAsset -and $winSlimAsset) {
+        $defZipMiB = [Math]::Round($winDefaultAsset.size / 1MB, 2)
+        $slimZipMiB = [Math]::Round($winSlimAsset.size / 1MB, 2)
+        Write-Host "  Windows x64 zip sizes: default=$($winDefaultAsset.size) bytes ($defZipMiB MiB), slim=$($winSlimAsset.size) bytes ($slimZipMiB MiB)" -ForegroundColor DarkGray
+    }
+
     $pubVars = Get-RepoPublishVars
     Test-ExternalRegistries -ExpectedVersion ($Tag.TrimStart("v")) -PublishVars $pubVars
 
@@ -335,6 +367,33 @@ function Watch-And-VerifyRelease([string]$Tag, [string]$HeadSha, [bool]$RunUpgra
             throw "markbrew --version failed after local upgrade: $($verRes.Output)"
         }
         Write-Pass "Local upgrade complete: $($verRes.Output)"
+        $installedExe = Join-Path $env:USERPROFILE ".local\bin\markbrew.exe"
+        if (Test-Path $installedExe) {
+            $exeBytes = (Get-Item $installedExe).Length
+            $exeMiB = [Math]::Round($exeBytes / 1MB, 2)
+            Write-Host "  Installed default binary: $exeBytes bytes ($exeMiB MiB)" -ForegroundColor DarkGray
+        }
+        if ($winSlimAsset) {
+            $tmpSlimZip = Join-Path ([System.IO.Path]::GetTempPath()) "markbrew-slim-size-$([guid]::NewGuid().ToString('N')).zip"
+            try {
+                Invoke-WebRequest -Uri $winSlimAsset.url -OutFile $tmpSlimZip -UseBasicParsing | Out-Null
+                Add-Type -AssemblyName System.IO.Compression.FileSystem
+                $zip = [System.IO.Compression.ZipFile]::OpenRead($tmpSlimZip)
+                try {
+                    $exeEntry = $zip.Entries | Where-Object { $_.Name -eq "markbrew.exe" } | Select-Object -First 1
+                    if ($exeEntry) {
+                        $slimExeMiB = [Math]::Round($exeEntry.Length / 1MB, 2)
+                        Write-Host "  Slim archive binary: $($exeEntry.Length) bytes ($slimExeMiB MiB)" -ForegroundColor DarkGray
+                    }
+                } finally {
+                    $zip.Dispose()
+                }
+            } catch {
+                Write-WarnLine "Could not inspect slim binary uncompressed size: $($_.Exception.Message)"
+            } finally {
+                Remove-Item -Force -ErrorAction SilentlyContinue $tmpSlimZip
+            }
+        }
     }
 }
 

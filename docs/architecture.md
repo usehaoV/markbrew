@@ -1,6 +1,6 @@
 # markbrew 架构设计文档
 
-> 状态：现行版（`v0.6.0` 本地收口，待提交发布）。
+> 状态：现行版（`v0.6.0` 已发布上线）。
 > 面向人类开发者与 AI Agent：**先看第 1 节流程图与分层表，30 秒摸清全局**；细节见后续章节。
 
 ## 1. 一页看懂（Agent 速读）
@@ -37,7 +37,7 @@ flowchart TD
 | :--- | :--- | :--- | :--- |
 | 核心库 | `crates/markbrew-core` | 格式嗅探、17 种解析器、IR、隐藏内容隔离与审计、O(N) 净化脱敏、语义切块、渲染、Token 计量 | 零目录遍历、零线程池、零 CLI 参数 |
 | 可执行层 | `crates/markbrew-cli`（包 `markbrew`） | `clap` 参数、退出码映射、`inspect`、`ignore + rayon` 批处理、可选 `stdio` MCP | `stdout` 仅输出纯净结果或 JSON-RPC 帧 |
-| 可选特性 | `tokens` / `pdf` / `mcp` | 默认全开（`v0.5.0` Windows x64 为 `22.46 MiB`）；`--no-default-features` 编译出 `4.35 MiB` 瘦身版 | 瘦身版遇 `.pdf` 返回退出码 `3`，`--tokens`/`mcp` 返回 `2` |
+| 可选特性 | `tokens` / `pdf` / `mcp` | 默认全开（`v0.6.0` Windows x64 为 `22.52 MiB`）；`--no-default-features` 编译出 `4.39 MiB` 瘦身版 | 瘦身版遇 `.pdf` 返回退出码 `3`，`--tokens`/`mcp` 返回 `2` |
 
 ## 2. 定位与长期边界
 
@@ -214,7 +214,7 @@ markbrew/
 - **OOXML 状态机与命名空间重构**：`docx.rs` 与 `pptx.rs` 均采用 `NsReader` 兼容 Transitional 与 Strict OOXML URI 并统一设 `>= 128` 嵌套护栏；DOCX 用 `ParaFrame` + `txbx_stack` 修复文本框覆盖、`read_alternate_content_events` 对 `mc:AlternateContent` 按有效内容确定性选支；PPTX 用 `ShapeFrame` 栈修复 `p:grpSp` 嵌套覆盖，并对含 `oMath` / `oMathPara` 的 `mc:AlternateContent` 分支跳过 `Fallback` 防重；两者共享独立 `omml.rs` 将 `m:oMath` / `m:oMathPara` 渲染为 `$...$` / `$$...$$` LaTeX（表格内自动降级行内公式，未知算子降级保文本并跨文档去重告警）。
 - **MCP 沙箱、白名单与防降级锁**：`RootGuard` 对根目录与目标路径执行 `canonicalize`、剥离 Windows `\\?\` 前缀并按组件前缀校验，拦截 `..` 穿越与符号链接逃逸；默认拒绝工具调用方传入 `hidden_policy="keep"`（防提示注入绕过隔离），仅服务端启动加 `--allow-hidden-keep` 时放开。
 - **PDF 引擎与 `audit_only` 权衡**：经 10 份样本实测锁定 `pdf_oxide 0.3`（`default-features = false, features = ["legacy-crypto"]`），9/9 有效样本 `0` 乱码且 12 页仅 `23.37 ms`（快 `pdf-extract` 约 `13×`），详见 [PDF 引擎选型基准报告](../bench/PDF-BENCHMARK.md)。受限于 `pdf_oxide 0.3.82` 的 `convert_page_from_spans` 在双栏顺序、表格、链接与标题上严重回归，且 `drop_offpage_spans` 在返回前自动丢弃画布外文本，PDF 隐藏检测诚实采用 P2 `audit_only` 模式。
-- **依赖与体积治理**：Rust `edition = "2024"`、`rust-version = "1.92"`、`resolver = "3"`、Release `opt-level = 3 / lto = "thin" / strip = true / panic = "abort"`；`sha2` 已统一为 `0.11`（与 `pdf_oxide` 对齐，消除 5 个重复 crate）；`v0.5.0` Windows x64 Release 为默认版 `22.46 MiB` / 瘦身版 `4.35 MiB`。
+- **依赖与体积治理**：Rust `edition = "2024"`、`rust-version = "1.92"`、`resolver = "3"`、Release `opt-level = 3 / lto = "thin" / strip = true / panic = "abort"`；`sha2` 已统一为 `0.11`（与 `pdf_oxide` 对齐，消除 5 个重复 crate）；`v0.6.0` Windows x64 Release 为默认版 `22.52 MiB` / 瘦身版 `4.39 MiB`。
 - **协议**：`MITNC-1.1`（[LICENSE](../LICENSE)），`Cargo.toml` 统一使用 `license-file = "LICENSE"`。
 
 ## 6. 版本演进
@@ -225,4 +225,4 @@ markbrew/
 - **`v0.3.0`（已发布）**：完成 Human-View 隐藏内容隔离与审计全链路（DOCX/PPTX 状态机与命名空间修复、XLSX/HTML/EPUB/DOCX/PPTX 可见性隔离、PDF `audit_only` 与 `--fail-on-hidden` 退出码 `5`、MCP 默认锁死 `keep` 与 `--allow-hidden-keep`、`inspect --security`）、协议升级至 `MITNC-1.1`、CLI 包名重命名为 `markbrew` 及 `.mcpb` / `server.json` 打包脚本。
 - **`v0.4.0`（已发布）**：新增零依赖 DOCX `OMML -> LaTeX` V1 转换与 `cn_format` 公式保护区（排除货币误判）；`release.yml` 合并 `x86_64-apple-darwin` 与 `aarch64-apple-darwin` 为单个 `macos-15-intel` job 并补齐固定版本 `mcp-publisher v1.8.47` 的 SHA-256 校验安装。
 - **`v0.5.0`（已发布）**：共享 `omml.rs` 接入 `pptx.rs` 实现 PPTX `OMML -> LaTeX` V2 与精简 `mc:AlternateContent` 公式防重；`release.yml` 放宽 `Build (macos-darwin)` 超时至 `60m`（实际仍冷编译 `35m 0s`）；首次启用并打通双渠道自动发布（`crates.io` 的 `markbrew-core`/`markbrew` 与 Official MCP Registry `io.github.usehaoV/markbrew`），`scripts/release.ps1` 增加 PS 5.1 JSON 判空、断线重连与双渠道在线核验。
-- **`v0.6.0`（本地收口，待提交发布）**：新增 4 个零新依赖离线格式（`.ipynb` 平衡输出并跳过 base64 图片、`.yaml`/`.yml`、`.toml` 保真围栏、`.log` 去 ANSI 与折叠重复行），总格式数升至 17 种；实证定位 `Build (macos-darwin)` `35m 0s` 根因（tag ref 间缓存隔离致 `No cache found.` 且 `macos-15-intel` 串行慢编译），已切回 Apple Silicon `macos-15` 并移除 Release job 无效 `Swatinem/rust-cache@v2`。
+- **`v0.6.0`（已发布）**：新增 4 个零新依赖离线格式（`.ipynb` 平衡输出并跳过 base64 图片、`.yaml`/`.yml`、`.toml` 保真围栏、`.log` 去 ANSI 与折叠重复行），总格式数升至 17 种；实证定位 `Build (macos-darwin)` `35m 0s` 根因（tag ref 间缓存隔离致 `No cache found.` 且 `macos-15-intel` 串行慢编译），切回 Apple Silicon `macos-15` 并移除无效 `Swatinem/rust-cache@v2` 后耗时降至 `10m 36s`（提速约 3.3 倍）；发布后将 `scripts/release.ps1` 升级为 EOF 容错短请求 JSON 轮询并自动打印默认/瘦身版体积。
