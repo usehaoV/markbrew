@@ -41,7 +41,7 @@ If unsure, **pick the default build**. Choose the slim build only when binary si
 | Feature | Default (`default`) | Slim (`slim` / `--no-default-features`) |
 | :--- | :--- | :--- |
 | Cargo features enabled | `tokens` + `pdf` + `mcp` | None |
-| Windows x64 binary (`v0.7.0`) | `22.61 MiB` | `4.41 MiB` |
+| Windows x64 binary (`v0.7.0`) | `22.62 MiB` | `4.41 MiB` |
 | Formats | 17 (incl. text-layer `.pdf`) | 16 (no `.pdf`; PDF exits with code `3`) |
 | Transform passes (strip-links / clean-cn / redact / frontmatter) | All included | All included |
 | `--preset` / `inspect` / `completions` | All included | All included (`inspect` on PDF exits `0` with `feature_enabled: false`) |
@@ -132,6 +132,8 @@ markbrew scan.pdf --ocr-provider mineru -o scan.md
 markbrew scan.pdf --ocr-provider cmd --ocr-cmd tesseract --ocr-cmd-arg "{input}" --ocr-cmd-arg stdout --ocr-cmd-arg -l --ocr-cmd-arg chi_sim+eng
 ```
 
+> Full setup guide (Zhipu `glm-4v-flash`, MinerU v4 JWT token note, local Tesseract / Ollama, live latency snapshot, and troubleshooting, in Chinese): [docs/guides/ocr-setup.md](docs/guides/ocr-setup.md).
+
 ## Build & Dual-Track Tests
 
 Prerequisite: Rust toolchain (`edition = "2024"`, `rustc >= 1.92`).
@@ -139,7 +141,7 @@ Prerequisite: Rust toolchain (`edition = "2024"`, `rustc >= 1.92`).
 ```powershell
 cargo test --workspace                        # Default build (tokens + pdf + mcp)
 cargo test --workspace --no-default-features  # Slim build (zero heavy optional deps)
-cargo build --release                         # Default (22.61 MiB on Windows x64 v0.7.0)
+cargo build --release                         # Default (22.62 MiB on Windows x64 v0.7.0 CI release)
 cargo build --release --no-default-features -p markbrew  # Slim (4.41 MiB)
 cargo build --release --features ocr -p markbrew         # Default + optional external OCR routing
 ```
@@ -156,7 +158,7 @@ Windows 10 x64 (8 logical CPUs), 14 zero-PII samples (8 PDFs + DOCX/XLSX/PPTX/HT
 | 14-file batch (with process startup) | `116.59 ms` | `7,006.48 ms` (~**60.1x** slower) |
 | 14-file batch peak RSS | `27.76 MiB` | `139.88 MiB` (**5.0x** higher) |
 
-> Note: Benchmark table reflects commit `01c18ef`. `v0.7.0` Windows x64 Release sizes are `22.61 MiB` (default) and `4.41 MiB` (slim). Because the slim build excludes `.pdf`, it was not included in the 14-file PDF-inclusive timing and RSS runs above.
+> Note: Benchmark table reflects commit `01c18ef`. `v0.7.0` CI Windows x64 Release sizes are `22.62 MiB` (default) and `4.41 MiB` (slim). Because the slim build excludes `.pdf`, it was not included in the 14-file PDF-inclusive timing and RSS runs above.
 
 ## Exit Codes
 

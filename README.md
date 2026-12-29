@@ -41,7 +41,7 @@ flowchart LR
 | 对比项 | 默认版（`default`） | 瘦身版（`slim` / `--no-default-features`） |
 | :--- | :--- | :--- |
 | 包含 Cargo features | `tokens` + `pdf` + `mcp` | 全部关闭 |
-| Windows x64 体积（`v0.7.0` 实测） | `22.61 MiB` | `4.41 MiB` |
+| Windows x64 体积（`v0.7.0` 实测） | `22.62 MiB` | `4.41 MiB` |
 | 支持格式 | 17 种（含纯文本层 `.pdf`） | 16 种（不含 `.pdf`，遇 PDF 返回退出码 `3`） |
 | 净化管道（去链 / 中文排版 / 脱敏 / Frontmatter） | 全支持 | 全支持 |
 | `--preset` / `inspect` / `completions` | 全支持 | 全支持（PDF `inspect` 返回 `0` 并标 `feature_enabled: false`） |
@@ -132,6 +132,8 @@ markbrew scan.pdf --ocr-provider mineru -o scan.md
 markbrew scan.pdf --ocr-provider cmd --ocr-cmd tesseract --ocr-cmd-arg "{input}" --ocr-cmd-arg stdout --ocr-cmd-arg -l --ocr-cmd-arg chi_sim+eng
 ```
 
+> 完整配合指南（智谱 `glm-4v-flash` / MinerU v4 JWT 避坑 / 本地 Tesseract 与 Ollama、实测对比与常见报错排查）见 [docs/guides/ocr-setup.md](docs/guides/ocr-setup.md)。
+
 ## 源码构建与双轨验证
 
 前提：Rust 工具链（`edition = "2024"`，`rustc >= 1.92`）。
@@ -139,7 +141,7 @@ markbrew scan.pdf --ocr-provider cmd --ocr-cmd tesseract --ocr-cmd-arg "{input}"
 ```powershell
 cargo test --workspace                        # 默认全功能轨（含 tokens + pdf + mcp）
 cargo test --workspace --no-default-features  # 精简瘦身轨（零重体积依赖）
-cargo build --release                         # 默认版（v0.7.0 Windows x64 实测 22.61 MiB）
+cargo build --release                         # 默认版（v0.7.0 CI Windows x64 实测 22.62 MiB）
 cargo build --release --no-default-features -p markbrew  # 瘦身版（4.41 MiB）
 cargo build --release --features ocr -p markbrew         # 默认功能 + 可选外部 OCR 路由
 ```
@@ -156,7 +158,7 @@ Windows 10 x64（8 核）、14 份零敏感样本（8 PDF + DOCX/XLSX/PPTX/HTML/
 | 14 文件批处理（含启动墙钟） | `116.59 ms` | `7,006.48 ms`（慢约 **60.1×**） |
 | 14 文件批处理峰值内存（RSS） | `27.76 MiB` | `139.88 MiB`（高约 **5.0×**） |
 
-> 注：表格为基准采集快照（`01c18ef`）；`v0.7.0` Windows x64 Release 实测默认版 `22.61 MiB` / 瘦身版 `4.41 MiB`。瘦身版不含 `.pdf`，因此未单独计入上述 14 份含 PDF 样本的耗时与内存对比。
+> 注：表格为基准采集快照（`01c18ef`）；`v0.7.0` CI Windows x64 Release 实测默认版 `22.62 MiB` / 瘦身版 `4.41 MiB`。瘦身版不含 `.pdf`，因此未单独计入上述 14 份含 PDF 样本的耗时与内存对比。
 
 ## 退出码契约
 

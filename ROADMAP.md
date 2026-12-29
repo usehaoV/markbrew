@@ -4,7 +4,7 @@
 
 ## 当前阶段
 
-`v0.6.0` 已正式发布上线；`v0.7.0` 已完成本地收口（版本号升至 `0.7.0`、`tests/ocr.rs` 已加入 crates.io `exclude`、`CHANGELOG.md` `[0.7.0]` 已补齐、CI `52467111381` 4/4 全绿、智谱 `glm-4v-flash` 与 MinerU v4 `vlm` 真 API 冒烟均已跑通、默认发行版保持 `ocr` 默认关闭），暂未推送与打标。
+`v0.7.0` 已正式发布上线（GitHub Releases 20/20 资产、`crates.io` 双包与 Official MCP Registry 均已同步 `0.7.0`，本机已热替换升级为 `markbrew 0.7.0` 默认版；可选 `ocr` 特性保持默认关闭）。
 
 ## 进行中
 
@@ -12,8 +12,8 @@
 
 ## 待办
 
-- **`v0.7.0` 发版闸门**：经主人确认后推送本地收口提交，等待 CI 全绿，运行 `scripts/release.ps1 -Version 0.7.0` 输出放行卡并经一次确认后执行 `-Publish -UpgradeLocal`
-- **后续候选项**：MinerU v4 可选 HTML `<table>` / 转义 `\- ` 列表轻归一化（当前忠实透传 `full.md`）；本机如需实测 `--ocr-provider cmd` 可按需安装 `Tesseract`；独立 Homebrew Tap / Scoop Bucket、RAG 与 Agent 管线增强、解析深度增强（脚注/批注/修订痕迹）；上游 `quick-xml` / `miniz_oxide` / `base64` / `syn` / `windows-sys` 传递重复依赖随上游跟进
+- **下阶段优先（`v0.8.0+`）**：MinerU v4 可选 HTML `<table>` / 转义 `\- ` 列表轻归一化（当前忠实透传 `full.md`）；RAG 与 Agent 管线增强、解析深度增强（脚注/批注/修订痕迹）
+- **其他候选项**：本机如需实测 `--ocr-provider cmd` 可按需安装 `Tesseract`；独立 Homebrew Tap / Scoop Bucket；上游 `quick-xml` / `miniz_oxide` / `base64` / `syn` / `windows-sys` 传递重复依赖随上游跟进
 - **已知限制（受限于上游 `pdf_oxide 0.3.82`，不做 ML 版面识别或脆弱坐标启发式，已移出高频待办）**：PPT 风格 PDF 的多栏卡片页可能被 `TableMode::Full` 误吞为无竖线表格或出现标题错序；`pdf_oxide` 内置 `strip_running_headers_footers: true` + `include_artifacts: false` 在真实长手册与课件上会误删正文行、子标题并拆碎目录页（已保持默认 `&Default::default()`，后续随上游升级按需复测）
 
 ## 阻塞与待确认
@@ -22,6 +22,8 @@
 
 ## 最近完成
 
+- 2026-12-29 15:56：完成 `v0.7.0` 发布后文档升级 -- 新建 `docs/guides/ocr-setup.md`（覆盖与专业 OCR/MinerU 的互补选型、智谱 `glm-4v-flash` / MinerU v4 JWT 避坑 / 本地 `cmd` 与 Ollama 三条实操路径、真 API 延迟对比、安全护栏与排查表）；升级 `docs/architecture.md` 至 `v0.7.0`（补 `3.5` 可选外部 OCR 路由 Mermaid 架构图、`ocr` 目录树、`webpki-root-certs` 例外说明与 `v0.7.0` 演进记录）；同步 `docs/README.md`、`README.md`、`README.en.md`（对齐 `v0.7.0` CI Release Windows x64 体积 `22.62 MiB` / `4.41 MiB`）与 `ROADMAP.md`
+- 2026-12-29 15:47：`v0.7.0` 正式发布上线 -- `main` 与 annotated tag `v0.7.0` 指向 `1474862`；`CI`（`52472016151`，4/4）与 `Release`（`52472808943`，8/8 一次全绿）发布 `https://github.com/usehaoV/markbrew/releases/tag/v0.7.0`（20/20 资产，6 `.mcpb`）；双渠道同步上架成功（`crates.io` `markbrew-core`/`markbrew` `0.7.0`、Official MCP Registry `io.github.usehaoV/markbrew` `0.7.0` `active`）；本机经 `install.ps1` 原地热替换升级为 `markbrew 0.7.0`（旧版暂存 `markbrew.old.20261229154705.bak`，待重启 MCP 客户端后自动清理）
 - 2026-12-29 15:13：完成 `v0.7.0` 本地收口（未推送/未打标）-- 修复 CI `cargo-deny`（`55575c1` 在 `deny.toml` 仅对 `webpki-root-certs` 精确放行 `CDLA-Permissive-2.0`）并通过双云端真 API 冒烟（智谱 `glm-4v-flash` + MinerU v4 `vlm`）；经 `scripts/release.ps1 -Version 0.7.0 -Bump` 升版至 `0.7.0` 并刷新 `Cargo.lock`，将 `tests/ocr.rs` 加入 `crates/markbrew-cli/Cargo.toml` `exclude`，补齐 `CHANGELOG.md` `[0.7.0]` 并同步 `README.md`、`README.en.md`、`docs/guides/mcp-setup.md` 与 `ROADMAP.md`（继续保持 `ocr` 默认关闭，MinerU HTML `<table>` / 转义列表留作后续待办）
 - 2026-12-29 14:42：冻结 `v0.7.0` 可选外部 OCR 路由（Top 3 适配器）并同步文档 -- 本地依次完成 `bc30f36`（`ocr` feature、PDF 扫描页主图提取、`openai-compat`、`ureq` + `platform-verifier` 零 `webpki-roots` 依赖与缓存）、`f6222aa`（`--ocr-cmd` 无 shell 子进程钩子）及第三批 `mineru` v4 异步批量接口（`POST /file-urls/batch` -> 裸 `PUT` -> 轮询 -> 下载解包 ZIP 取 `full.md`）；同步更新 `README.md`、`README.en.md`、`docs/guides/mcp-setup.md` 与 `ROADMAP.md`；版本号暂留 `0.6.0`，未推送远端
 - 2026-12-29 13:09：`v0.6.0` 正式发布上线并优化发布工作流 -- `main` 与 annotated tag `v0.6.0` 指向 `c1e1ef0`；`CI`（`52449982070`，5/5）与 `Release`（`52451722616`，8/8 一次全绿）发布 `https://github.com/usehaoV/markbrew/releases/tag/v0.6.0`（20/20 资产，6 `.mcpb`），`Build (macos-darwin)` 切换 Apple Silicon `macos-15` 并移除 tag 级无效 `rust-cache` 后耗时降至 `10m 36s`（较 `v0.5.0` `35m 0s` 提速约 3.3 倍）；双渠道同步上架成功（`crates.io` `markbrew-core`/`markbrew` `0.6.0`、Official MCP Registry `io.github.usehaoV/markbrew` `0.6.0` `active`）；本机经 `install.ps1` 原地热替换升级为 `markbrew 0.6.0`（旧版暂存 `markbrew.old.20261229130737.bak`）；发布后按实证升级 `scripts/release.ps1`（以短请求 `gh run view --json status,conclusion,jobs` 轮询 + 12 次退避重试彻底替代易 EOF 的 `gh run watch`，并在校验/升级时自动打印默认版与瘦身版精确体积）并同步 `workflows/release.md`、`README.md`、`README.en.md`、`docs/architecture.md` 与 `ROADMAP.md`
@@ -46,6 +48,7 @@
 
 ## 最近验证
 
+- 2026-12-29 15:47：`v0.7.0` 线上 Release、双渠道上架与本机升级验收通过 -- `CI` run `52472016151`（`1474862`）4/4 全绿；`Release` run `52472808943` 8/8 全绿（轮询期间遇 6 次瞬时 `gh` 抖动后自动恢复），实测耗时：`Build (x86_64-unknown-linux-gnu)` `4m 27s`、`Build (aarch64-unknown-linux-gnu)` `4m 12s`、`Build (x86_64-unknown-linux-musl)` `5m 8s`、`Build (x86_64-pc-windows-msvc)` `8m 2s`、`Build (macos-darwin)` `13m 32s`、`Publish GitHub Release` `28s`、`Publish to MCP Registry` `6s`、`Publish to crates.io` `3m 22s`；GitHub Release 20/20 资产（6 `.mcpb`）、Windows x64 压缩包 `default=10,779,820 bytes (10.28 MiB)` / `slim=2,184,495 bytes (2.08 MiB)`、Release 解压二进制 `default=23,716,352 bytes (22.62 MiB)` / `slim=4,626,944 bytes (4.41 MiB)`（本机 MSVC 实测 `22.61 MiB` / `4.41 MiB`）；`crates.io` `markbrew-core`/`markbrew` 均返回 `0.7.0`、`MCP Registry` `io.github.usehaoV/markbrew` `0.7.0` `active`；本机已热替换装入 `markbrew 0.7.0`；限制：`ROADMAP.md` 此次上线回写尚未提交，运行中 MCP 客户端需重启切换并等待下次安装自动清理 `markbrew.old.20261229154705.bak`
 - 2026-12-29 15:20：`v0.7.0` 三轨测试、打包清单、双轨 Release 体积实测、`release.ps1` 预检、CI 4/4 与双平台真 API 冒烟通过 -- 远端 `CI` `52467111381`（`55575c1`）4/4 全绿（`Security & License Audit` 21s、`Format` 14s、`ubuntu-latest` 54s、`windows-latest` 1m 54s）；真 API 冒烟（临时合成 1 页 `1240x1000` 中英+列表+三列表格纯图 PDF，测完已清理 `.tmp/ocr-smoke/`）：智谱 `glm-4v-flash` 首跑 `7,333 ms` 100% 逐字还原并产出标准 Markdown 管道表（`table_count: 1`；另 `09_scanned_image_only.pdf` 合成虚线图缓存二跑 `118 ms`），MinerU v4 `vlm` 首跑 `16,814 ms`（四步异步全通、输出 HTML `<table>` 与 `\- ` 转义列表）、缓存二跑 `1,502 ms`；升版 `0.7.0` 后默认轨 `cargo test --workspace` 126/126、瘦身轨 `--no-default-features` 106/106、`ocr` 轨 `cargo test -p markbrew --features ocr` 35/35、`cargo fmt --check`、`git diff --check`、模板占位符扫描与 `scripts/release.ps1 -Version 0.7.0 -AllowDirty -SkipRemoteCheck -SkipCiCheck` 均通过；Windows x64 Release 实测默认版 `23,711,232 bytes`（`22.61 MiB`）/ 瘦身版 `4,624,384 bytes`（`4.41 MiB`），已回写双语 README；限制：本机未安装 `Tesseract` 未真测 `cmd`、macOS 仅发版 tag 构建、未推送与未打标
 - 2026-12-29 14:42：第三批 `mineru` 与文档同步后全量工作区与 `ocr` 特性离线验证通过 -- `cargo test --workspace` 126/126 全过（`markbrew-core` 102 + CLI unit 7 + `cli` 14 + `mcp` 3，`tests/ocr.rs` 默认轨 0）；`cargo test -p markbrew --features ocr` 35/35 全过（CLI unit 12 + `cli` 14 + `mcp` 3 + `ocr` 6，含 `mineru` v4 四步协议、`cmd` 无 shell 假 CLI、`openai-compat`、缓存与安全护栏）；默认轨与 `ocr` 轨 `clippy --all-targets -- -D warnings` 零警告，`cargo fmt --check`、`git diff --check` 与文档占位符扫描全过；限制：本机未安装 `cargo-deny`（许可审计待推送后 CI 核验）、未做真实 API 冒烟（留主人自测）、未重编 `release` 二进制、未推送远端
 
