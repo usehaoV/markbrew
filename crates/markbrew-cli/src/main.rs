@@ -292,9 +292,17 @@ pub(crate) struct Cli {
     #[arg(long, default_value_t = 64, value_name = "MIB")]
     max_input_mb: usize,
 
-    /// 显式启用外部 OCR 路由的适配器名称（需启用 `ocr` feature，当前支持 `openai-compat`）
+    /// 显式启用外部 OCR 路由的适配器名称（需启用 `ocr` feature，当前支持 `openai-compat` 或 `cmd`）
     #[arg(long, value_name = "PROVIDER")]
     ocr_provider: Option<String>,
+
+    /// 本地外部 OCR 可执行文件路径或命令名（配合 `--ocr-provider cmd` 使用，不经 shell）
+    #[arg(long, value_name = "PROGRAM")]
+    ocr_cmd: Option<String>,
+
+    /// 传给 `--ocr-cmd` 的参数，可重复传入并支持 `{input}` / `{page}` / `{mime}` 占位符
+    #[arg(long, value_name = "ARG", allow_hyphen_values = true)]
+    ocr_cmd_arg: Vec<String>,
 
     /// 外部 OCR 服务端点基础 URL（如 `http://localhost:11434/v1` 或 `https://...`）
     #[arg(long, value_name = "URL")]
@@ -518,6 +526,13 @@ fn run(cli: &Cli) -> Result<()> {
         return run_ocr_dry_run(cli, &opts);
     }
 
+    if cli.ocr_provider.is_none() && (cli.ocr_cmd.is_some() || !cli.ocr_cmd_arg.is_empty()) {
+        return Err(CliUsageError(String::from(
+            "使用 `--ocr-cmd` / `--ocr-cmd-arg` 时必须显式指定 `--ocr-provider cmd`。",
+        ))
+        .into());
+    }
+
     if let Some(ref provider_raw) = cli.ocr_provider {
         let output = run_with_ocr(cli, provider_raw, &opts)?;
         let rendered = render_output(cli.format, &output, !cli.no_tables)?;
@@ -621,15 +636,17 @@ fn run_with_ocr(cli: &Cli, provider_raw: &str, opts: &PipelineOptions) -> Result
         let kind = ocr::OcrProviderKind::parse_label(provider_raw).map_err(CliUsageError)?;
         let base_url = cli.ocr_base_url.as_deref().unwrap_or("");
         let model = cli.ocr_model.as_deref().unwrap_or("");
-        let provider = ocr::build_provider(
+        let provider = ocr::build_provider(ocr::OcrBuildParams {
             kind,
             base_url,
             model,
-            &cli.ocr_api_key_env,
-            cli.ocr_prompt.as_deref(),
-            cli.ocr_cache_dir.as_ref(),
-            cli.no_ocr_cache,
-        )?;
+            api_key_env: &cli.ocr_api_key_env,
+            prompt_override: cli.ocr_prompt.as_deref(),
+            cmd_program: cli.ocr_cmd.as_deref().unwrap_or(""),
+            cmd_args: &cli.ocr_cmd_arg,
+            cache_dir: cli.ocr_cache_dir.as_ref(),
+            no_cache: cli.no_ocr_cache,
+        })?;
         let ocr_opts = PdfOcrOptions {
             min_chars: cli.ocr_min_chars,
             max_pages: cli.ocr_max_pages,

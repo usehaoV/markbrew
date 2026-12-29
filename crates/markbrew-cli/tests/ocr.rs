@@ -489,3 +489,195 @@ fn ocr_guards_enforce_http_scheme_max_pages_and_fail_fast_on_500() {
     assert!(!out_500.status.success());
     assert_eq!(server_500.call_count(), 1);
 }
+
+fn compile_fake_ocr_cli(dir: &std::path::Path) -> PathBuf {
+    let src_path = dir.join("fake_ocr.rs");
+    let exe_name = if cfg!(windows) {
+        "fake_ocr.exe"
+    } else {
+        "fake_ocr"
+    };
+    let exe_path = dir.join(exe_name);
+    let src = r##"
+use std::env;
+use std::fs;
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--fail") {
+        eprintln!("simulated cli ocr failure");
+        std::process::exit(7);
+    }
+    let input = env::var("MARKBREW_OCR_INPUT").unwrap_or_default();
+    let page = env::var("MARKBREW_OCR_PAGE").unwrap_or_default();
+    let mime = env::var("MARKBREW_OCR_MIME").unwrap_or_default();
+    let bytes = fs::read(&input).expect("read temp image");
+    let is_png = bytes.starts_with(b"\x89PNG\r\n\x1a\n");
+    if let Some(counter_path) = args.iter().find_map(|a| a.strip_prefix("--count=")) {
+        let prev: usize = fs::read_to_string(counter_path)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0);
+        fs::write(counter_path, (prev + 1).to_string()).expect("write count");
+    }
+    println!("# Fake CLI Page {page}");
+    println!();
+    println!("mime={mime} png={is_png} args={}", args.join("|"));
+}
+"##;
+    std::fs::write(&src_path, src).expect("write fake cli source");
+    let status = Command::new("rustc")
+        .args([
+            src_path.to_str().expect("utf8 src"),
+            "-o",
+            exe_path.to_str().expect("utf8 exe"),
+        ])
+        .status()
+        .expect("run rustc");
+    assert!(status.success(), "rustc failed to compile fake_ocr");
+    exe_path
+}
+
+#[test]
+fn ocr_cmd_runs_without_shell_supports_placeholders_cache_and_fail_fast() {
+    let tmp = std::env::temp_dir().join(format!("markbrew_ocr_cmd_it_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+    let fake_cli = compile_fake_ocr_cli(&tmp);
+    let cache_dir = tmp.join("cache");
+    let count_file = tmp.join("calls.txt");
+    let count_arg = format!("--count={}", count_file.display());
+
+    // 1. 未传 --ocr-provider 时拒绝隐式启用
+    let out_guard = Command::new(bin_path())
+        .args([
+            fixture_path("09_scanned_image_only.pdf")
+                .to_str()
+                .expect("utf8 path"),
+            "--ocr-cmd",
+            fake_cli.to_str().expect("utf8 exe"),
+        ])
+        .output()
+        .expect("run cmd guard");
+    assert_eq!(out_guard.status.code(), Some(2));
+
+    // 2. 首次执行：带占位符与连字符参数（-l），验证输出纯净 Markdown 与 JSON ocr_pages
+    let out1 = Command::new(bin_path())
+        .args([
+            fixture_path("09_scanned_image_only.pdf")
+                .to_str()
+                .expect("utf8 path"),
+            "--ocr-provider",
+            "cmd",
+            "--ocr-cmd",
+            fake_cli.to_str().expect("utf8 exe"),
+            "--ocr-cmd-arg",
+            "-l",
+            "--ocr-cmd-arg",
+            "chi_sim",
+            "--ocr-cmd-arg",
+            "{input}",
+            "--ocr-cmd-arg",
+            "p={page}",
+            "--ocr-cmd-arg",
+            &count_arg,
+            "--ocr-cache-dir",
+            cache_dir.to_str().expect("utf8 cache"),
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run cmd ocr 1");
+    assert!(
+        out1.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out1.stdout).expect("valid json");
+    assert_eq!(json["meta"]["ocr_pages"], serde_json::json!([1]));
+    let md = json["markdown"].as_str().unwrap_or("");
+    assert!(md.contains("Fake CLI Page 1"), "md: {md}");
+    assert!(md.contains("mime=image/png png=true"), "md: {md}");
+    assert!(md.contains("-l|chi_sim|"), "md: {md}");
+    assert!(md.contains("p=1"), "md: {md}");
+    assert_eq!(std::fs::read_to_string(&count_file).unwrap().trim(), "1");
+
+    // 3. 相同参数二次执行命中缓存，不重复启动子进程
+    let out2 = Command::new(bin_path())
+        .args([
+            fixture_path("09_scanned_image_only.pdf")
+                .to_str()
+                .expect("utf8 path"),
+            "--ocr-provider",
+            "cmd",
+            "--ocr-cmd",
+            fake_cli.to_str().expect("utf8 exe"),
+            "--ocr-cmd-arg",
+            "-l",
+            "--ocr-cmd-arg",
+            "chi_sim",
+            "--ocr-cmd-arg",
+            "{input}",
+            "--ocr-cmd-arg",
+            "p={page}",
+            "--ocr-cmd-arg",
+            &count_arg,
+            "--ocr-cache-dir",
+            cache_dir.to_str().expect("utf8 cache"),
+        ])
+        .output()
+        .expect("run cmd ocr 2");
+    assert!(out2.status.success());
+    assert_eq!(std::fs::read_to_string(&count_file).unwrap().trim(), "1");
+
+    // 4. 变更参数（chi_sim -> eng）不串缓存，重新调用子进程
+    let out3 = Command::new(bin_path())
+        .args([
+            fixture_path("09_scanned_image_only.pdf")
+                .to_str()
+                .expect("utf8 path"),
+            "--ocr-provider",
+            "cmd",
+            "--ocr-cmd",
+            fake_cli.to_str().expect("utf8 exe"),
+            "--ocr-cmd-arg",
+            "-l",
+            "--ocr-cmd-arg",
+            "eng",
+            "--ocr-cmd-arg",
+            "{input}",
+            "--ocr-cmd-arg",
+            &count_arg,
+            "--ocr-cache-dir",
+            cache_dir.to_str().expect("utf8 cache"),
+        ])
+        .output()
+        .expect("run cmd ocr 3");
+    assert!(out3.status.success());
+    assert_eq!(std::fs::read_to_string(&count_file).unwrap().trim(), "2");
+
+    // 5. 子进程返回非零退出码时 fail-fast 并携带 stderr 诊断
+    let out_fail = Command::new(bin_path())
+        .args([
+            fixture_path("09_scanned_image_only.pdf")
+                .to_str()
+                .expect("utf8 path"),
+            "--ocr-provider",
+            "cmd",
+            "--ocr-cmd",
+            fake_cli.to_str().expect("utf8 exe"),
+            "--ocr-cmd-arg",
+            "--fail",
+            "--no-ocr-cache",
+        ])
+        .output()
+        .expect("run cmd ocr fail");
+    assert!(!out_fail.status.success());
+    let stderr_fail = String::from_utf8_lossy(&out_fail.stderr);
+    assert!(
+        stderr_fail.contains("simulated cli ocr failure"),
+        "stderr: {stderr_fail}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
