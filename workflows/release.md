@@ -22,7 +22,7 @@ powershell -ExecutionPolicy Bypass -File scripts/release.ps1 -Version X.Y.Z -Bum
    powershell -ExecutionPolicy Bypass -File scripts/release.ps1 -Version X.Y.Z -Publish -UpgradeLocal
    ```
 
-   脚本会顺序完成：创建并推送附注标签 `vX.Y.Z` -> 查找并监听 `release.yml` 直到结束 -> 打印各 job 耗时 -> 精确核验 20 项 Release 资产（6 平台默认版 / 瘦身版 / `.mcpb` 共 18 项 + `server.json` + `SHA256SUMS.txt`）-> 调用 `install.ps1` 升级本机并打印 `markbrew --version`。
+   脚本会顺序完成：创建并推送附注标签 `vX.Y.Z` -> 查找并监听 `release.yml`（默认 `--interval 60`，遇 API 临时 `EOF` 自动重连最多 3 次）-> 打印各 job 耗时 -> 精确核验 20 项 Release 资产（6 平台默认版 / 瘦身版 / `.mcpb` 共 18 项 + `server.json` + `SHA256SUMS.txt`）-> 当 `PUBLISH_CRATES` / `PUBLISH_MCP_REGISTRY` 为 `true` 时顺带核验 `crates.io` 与 Official MCP Registry 线上版本 -> 调用 `install.ps1` 升级本机并打印 `markbrew --version`。
    - **断点续跑 / 复验模式**：若 tag 已推送但监听中断，或仅需复验 Release 与升级本机，改跑：
 
      ```powershell
@@ -34,9 +34,10 @@ powershell -ExecutionPolicy Bypass -File scripts/release.ps1 -Version X.Y.Z -Bum
 
 - **双处版本锁**：改根 `Cargo.toml` 时必须同步改 `crates/markbrew-cli/Cargo.toml` 的 `markbrew-core` 依赖 `version`（`-Bump` 已自动覆盖）。
 - **许可证哈希联动**：改动根目录 `LICENSE` 时必须同步更新 `deny.toml` 中两处 `[[licenses.clarify]]` 的哈希并复验 `Security & License Audit`。
-- **PowerShell 5.1 原生命令 stderr 陷阱**：`scripts/release.ps1` 通过 `Invoke-NativeCapture`（临时切 `ErrorActionPreference = "Continue"` 并仅按 `$LASTEXITCODE` 判错）统一调用 `git` / `gh`，避免 `git push` 等正常进度输出在 `2>&1` 下触发 `NativeCommandError` 中断。
-- **macOS 构建与缓存策略**：`release.yml` 已将 `x86_64-apple-darwin` 与 `aarch64-apple-darwin` 合并为单个 `Build (macos-darwin)` job（`macos-15-intel`、共享 `release-macos-dual` 缓存、`timeout-minutes: 45`），消除了双 runner 排队取消；`v0.4.0` 冷缓存首次全量编译耗时 `41m 53s`（逼近 `45m` 上限），请勿随意更改 `cache_key`，下次发版观察热缓存耗时；若 `ci.yml` 的 `macos-latest` 返回 `runner_id: 0` / `cancelled`，先用 `gh run rerun <run-id> --failed` 单跑失败项。
-- **外部注册表隔离**：`publish-mcp-registry` 已预置固定版本 `mcp-publisher v1.8.47` + SHA-256 校验安装，但 `PUBLISH_CRATES` 与 `PUBLISH_MCP_REGISTRY` 默认关闭；未来开启外部发布须单独确认，不得混入常规 Release 放行。
+- **PowerShell 5.1 两大陷阱**：一是原生命令 stderr（如 `git push`）在 `2>&1` + `Stop` 下误报 `NativeCommandError`，已由 `Invoke-NativeCapture` 解决；二是 `Set-StrictMode -Version Latest` 下 `@($json | ConvertFrom-Json)` 对空数组 `[]` 或缺字段对象容易触发 `PropertyNotFoundStrict`（如 `v0.5.0` 打标后报 `headBranch`），已统一走 `ConvertFrom-JsonArray` 并用 `$null -ne $r.PSObject.Properties["headBranch"]` 安全判空。
+- **监听断线与网络抖动**：`gh run watch` 在长构建期间偶发 GitHub API `EOF` 或 TLS 超时，并非远端失败；脚本已改为 `--interval 60` 且断线后查 `gh run view` 最多重连 3 次。若仍中断，直接跑 `-VerifyOnly` 断点续跑即可。
+- **macOS 构建与缓存策略**：`release.yml` 已将 `x86_64-apple-darwin` 与 `aarch64-apple-darwin` 合并为单个 `Build (macos-darwin)` job（`macos-15-intel`、共享 `release-macos-dual` 缓存、`timeout-minutes: 60`），消除了双 runner 排队取消；实测 `v0.4.0` 冷缓存 `41m 53s`、`v0.5.0` 热缓存 `35m 0s`（仍远高于 Linux `4--6m` 与 Windows `8m`，后续版本可继续排查），请勿随意更改 `cache_key`；若 `ci.yml` 的 `macos-latest` 返回 `runner_id: 0` / `cancelled`，先用 `gh run rerun <run-id> --failed` 单跑失败项。
+- **双渠道发布已开闸**：`PUBLISH_CRATES` 与 `PUBLISH_MCP_REGISTRY` 自 `v0.5.0` 起已开启（`RELEASE GATE CARD` 会实时读取仓库变量状态）；`publish-mcp-registry` 使用 `github-oidc` 与固定版本 `mcp-publisher v1.8.47` + SHA-256 校验（实测 `11s`）；`publish-crates` 先发 `markbrew-core` 再 `sleep 45` 发 `markbrew`（实测 `4m 10s`），若偶发因索引延迟导致 `markbrew` 找不到 `markbrew-core`，仅执行 `gh run rerun <run-id> --failed` 单跑失败 job（已发版本不可覆盖）。
 - **纯文档提交不触发 CI**：`ci.yml` 通过 `paths-ignore` 跳过纯 `.md` / `docs/**` / `workflows/**` 改动，避免浪费三端编译分钟数。
 
 ## 回滚速查

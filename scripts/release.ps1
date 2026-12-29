@@ -83,6 +83,87 @@ function Invoke-Git([string[]]$GitArgs) {
     return $res.Output
 }
 
+function ConvertFrom-JsonArray([string]$JsonText) {
+    if (-not $JsonText) { return @() }
+    $parsed = $JsonText | ConvertFrom-Json
+    if ($null -eq $parsed) { return @() }
+    return @($parsed)
+}
+
+function Get-RepoPublishVars {
+    $vars = @{
+        PUBLISH_CRATES       = "false"
+        PUBLISH_MCP_REGISTRY = "false"
+    }
+    $ghCmd = Get-Command gh -ErrorAction SilentlyContinue
+    if (-not $ghCmd) { return $vars }
+    $res = Invoke-NativeCapture -FilePath "gh" -CommandArgs @("variable", "list", "--json", "name,value")
+    if ($res.ExitCode -ne 0 -or -not $res.Output) { return $vars }
+    try {
+        foreach ($item in @(ConvertFrom-JsonArray -JsonText $res.Output)) {
+            if ($null -eq $item) { continue }
+            $hasName = $null -ne $item.PSObject.Properties["name"]
+            $hasVal = $null -ne $item.PSObject.Properties["value"]
+            if ($hasName -and $hasVal -and $vars.ContainsKey([string]$item.name)) {
+                $vars[[string]$item.name] = [string]$item.value
+            }
+        }
+    }
+    catch {
+        Write-WarnLine "Could not parse GitHub repository variables: $($_.Exception.Message)"
+    }
+    return $vars
+}
+
+function Test-ExternalRegistries([string]$ExpectedVersion, [hashtable]$PublishVars) {
+    if ($PublishVars["PUBLISH_CRATES"] -eq "true") {
+        foreach ($crate in @("markbrew-core", "markbrew")) {
+            $ok = $false
+            for ($attempt = 1; $attempt -le 4; $attempt++) {
+                try {
+                    $meta = Invoke-RestMethod -Headers @{ "User-Agent" = "markbrew-release-verify/$ExpectedVersion" } -Uri "https://crates.io/api/v1/crates/$crate"
+                    if ($meta.crate.max_version -eq $ExpectedVersion) {
+                        Write-Pass "Verified crates.io: $crate == $ExpectedVersion"
+                        $ok = $true
+                        break
+                    }
+                }
+                catch {
+                    # Retry transient network/indexing lag below
+                }
+                if ($attempt -lt 4) { Start-Sleep -Seconds 5 }
+            }
+            if (-not $ok) {
+                Write-WarnLine "crates.io did not yet report $crate == $ExpectedVersion (check API or indexing lag)."
+            }
+        }
+    }
+    if ($PublishVars["PUBLISH_MCP_REGISTRY"] -eq "true") {
+        $ok = $false
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+                $reg = Invoke-RestMethod -Uri "https://registry.modelcontextprotocol.io/v0/servers?search=markbrew"
+                $hits = @($reg.servers | Where-Object {
+                    $_.server.name -eq "io.github.usehaoV/markbrew" -and $_.server.version -eq $ExpectedVersion
+                })
+                if ($hits.Count -gt 0) {
+                    $status = $hits[0]._meta."io.modelcontextprotocol.registry/official".status
+                    Write-Pass "Verified MCP Registry: io.github.usehaoV/markbrew == $ExpectedVersion (status: $status)"
+                    $ok = $true
+                    break
+                }
+            }
+            catch {
+                # Retry transient network errors below
+            }
+            if ($attempt -lt 3) { Start-Sleep -Seconds 5 }
+        }
+        if (-not $ok) {
+            Write-WarnLine "Official MCP Registry did not yet report io.github.usehaoV/markbrew == $ExpectedVersion."
+        }
+    }
+}
+
 function Format-Duration([double]$TotalSeconds) {
     if ($TotalSeconds -lt 0) { return "n/a" }
     $ts = [TimeSpan]::FromSeconds([Math]::Round($TotalSeconds))
@@ -139,9 +220,9 @@ function Watch-And-VerifyRelease([string]$Tag, [string]$HeadSha, [bool]$RunUpgra
         }
         $relRes = Invoke-NativeCapture -FilePath "gh" -CommandArgs $listArgs
         if ($relRes.ExitCode -eq 0 -and $relRes.Output) {
-            $relRuns = @($relRes.Output | ConvertFrom-Json)
+            $relRuns = @(ConvertFrom-JsonArray -JsonText $relRes.Output)
             foreach ($r in $relRuns) {
-                if ($r.headBranch -eq $Tag) {
+                if ($null -ne $r -and ($null -ne $r.PSObject.Properties["headBranch"]) -and $r.headBranch -eq $Tag) {
                     $ReleaseRunId = [string]$r.databaseId
                     break
                 }
@@ -156,11 +237,35 @@ function Watch-And-VerifyRelease([string]$Tag, [string]$HeadSha, [bool]$RunUpgra
     }
 
     Write-Pass "Watching release.yml run $ReleaseRunId ..."
-    & gh run watch $ReleaseRunId --exit-status
-    $watchExit = $LASTEXITCODE
+    $watchSucceeded = $false
+    $runConclusion = ""
+    for ($watchAttempt = 1; $watchAttempt -le 3; $watchAttempt++) {
+        & gh run watch $ReleaseRunId --exit-status --interval 60
+        $watchExit = $LASTEXITCODE
+        $statusRes = Invoke-NativeCapture -FilePath "gh" -CommandArgs @(
+            "run", "view", $ReleaseRunId, "--json", "status,conclusion"
+        )
+        if ($statusRes.ExitCode -eq 0 -and $statusRes.Output) {
+            $state = $statusRes.Output | ConvertFrom-Json
+            if ($state.status -eq "completed") {
+                $runConclusion = [string]$state.conclusion
+                $watchSucceeded = ($runConclusion -eq "success")
+                break
+            }
+        }
+        if ($watchExit -eq 0) {
+            $watchSucceeded = $true
+            break
+        }
+        if ($watchAttempt -lt 3) {
+            Write-WarnLine "gh run watch exited ($watchExit) while run $ReleaseRunId may still be active; reconnecting ($watchAttempt/3)..."
+            Start-Sleep -Seconds 10
+        }
+    }
     Show-ReleaseJobTimings -RunId $ReleaseRunId
-    if ($watchExit -ne 0) {
-        throw "Release workflow run $ReleaseRunId failed or was cancelled."
+    if (-not $watchSucceeded) {
+        $detail = if ($runConclusion) { "conclusion=$runConclusion" } else { "watch interrupted" }
+        throw "Release workflow run $ReleaseRunId did not succeed ($detail). Re-run with -VerifyOnly to resume."
     }
     Write-Pass "Release workflow run $ReleaseRunId succeeded"
 
@@ -212,6 +317,9 @@ function Watch-And-VerifyRelease([string]$Tag, [string]$HeadSha, [bool]$RunUpgra
     }
 
     Write-Pass "Verified Release $Tag ($($assetNames.Count)/$ExpectedAssetCount assets, $mcpbCount .mcpb): $($release.url)"
+
+    $pubVars = Get-RepoPublishVars
+    Test-ExternalRegistries -ExpectedVersion ($Tag.TrimStart("v")) -PublishVars $pubVars
 
     if ($RunUpgradeLocal) {
         $installScript = Join-Path $RepoRoot "install.ps1"
@@ -383,7 +491,7 @@ try {
                 Write-Fail "Failed to query CI runs via gh: $($runsRes.Output)"
                 $Failures.Add("gh run list failed")
             } else {
-                $runs = if ($runsRes.Output) { @($runsRes.Output | ConvertFrom-Json) } else { @() }
+                $runs = @(ConvertFrom-JsonArray -JsonText $runsRes.Output)
                 if (-not $runs -or $runs.Count -eq 0) {
                     Write-Fail "No CI run found for HEAD $ShortSha (if docs-only, paths-ignore skipped it; verify last code commit)"
                     $Failures.Add("No CI run for HEAD")
@@ -403,6 +511,9 @@ try {
         Write-WarnLine "Skipped CI check (-SkipCiCheck)"
     }
 
+    $PublishVars = Get-RepoPublishVars
+    $ExternalSummary = "PUBLISH_CRATES=$($PublishVars['PUBLISH_CRATES']), PUBLISH_MCP_REGISTRY=$($PublishVars['PUBLISH_MCP_REGISTRY'])"
+
     Write-Host ""
     Write-Host "================ RELEASE GATE CARD ================" -ForegroundColor Cyan
     Write-Host "Version  : $Normalized (tag: $Tag)"
@@ -410,7 +521,7 @@ try {
     Write-Host "Branch   : $Branch"
     Write-Host "CI       : $CiSummary"
     Write-Host "Assets   : 6 targets x (default + slim + .mcpb) + server.json + SHA256SUMS.txt"
-    Write-Host "External : crates.io & MCP Registry stay gated by default-off repo vars"
+    Write-Host "External : $ExternalSummary"
     Write-Host "Rollback : git tag -d $Tag ; git push origin :refs/tags/$Tag"
     Write-Host "===================================================" -ForegroundColor Cyan
     Write-Host ""

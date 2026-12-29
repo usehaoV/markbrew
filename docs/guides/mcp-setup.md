@@ -1,6 +1,6 @@
 # markbrew MCP 接入指南
 
-> 适用范围：`v0.3.0`（默认构建内置 `mcp` 特性，`stdio` 协议，纯离线运行，支持 13 种离线格式与隐藏内容默认隔离）。
+> 适用范围：`v0.5.0`（默认构建内置 `mcp` 特性，`stdio` 协议，纯离线运行，支持 13 种离线格式、隐藏内容默认隔离与 DOCX / PPTX OMML 公式转 LaTeX）。
 
 ## 1. Agent 推荐调用流程
 
@@ -40,7 +40,7 @@ sequenceDiagram
 
 - **隐藏摘要与拦截响应**：当存在隐藏发现时，转换结果附带第二个纯文本 `ContentBlock`（仅包含类别、策略、计数与可选 `mode=audit_only`，绝不回显原文）；命中 `fail_on_hidden` 时返回 `isError: true` 的紧凑 JSON 错误块（含 `"error_code": "hidden_content_blocked"`）。
 
-> 注：仓库 `scripts/build_mcpb.py` 与 `scripts/gen_server_json.py` 提供 MCPB v0.4 归档与官方 MCP Registry 清单生成能力。
+> 注：自 `v0.5.0` 起已上架 Official MCP Registry，命名空间为 `io.github.usehaoV/markbrew`（`stdio` 传输，关联 6 平台 `.mcpb` 包与 SHA-256 校验）；仓库 `scripts/build_mcpb.py` 与 `scripts/gen_server_json.py` 提供归档与清单生成能力。
 
 ## 3. 准备可执行文件
 
