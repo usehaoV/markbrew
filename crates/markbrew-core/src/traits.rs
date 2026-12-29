@@ -1,5 +1,5 @@
 use crate::error::CoreError;
-use crate::ir::{Chunk, Document, HiddenPolicy, PipelineReport};
+use crate::ir::{Chunk, Document, HiddenPolicy, PipelineReport, TrackChangesMode};
 use crate::limits::Limits;
 
 /// 传入解析器的可见性与提取选项上下文。
@@ -8,6 +8,7 @@ pub struct ParseContext {
     pub hidden_policy: HiddenPolicy,
     pub capture_hidden_preview: bool,
     pub exclude_notes: bool,
+    pub track_changes: TrackChangesMode,
 }
 
 /// 格式解析器契约：将原始字节流离线解析为统一 `Document` IR。

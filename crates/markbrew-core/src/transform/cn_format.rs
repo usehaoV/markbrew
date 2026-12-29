@@ -307,6 +307,20 @@ fn split_inline_protected<'a>(chunk: &'a str, out: &mut Vec<Segment<'a>>) {
             continue;
         }
 
+        if chunk[i..].starts_with("{++")
+            || chunk[i..].starts_with("++}")
+            || chunk[i..].starts_with("{--")
+            || chunk[i..].starts_with("--}")
+        {
+            if prose_start < i {
+                out.push(Segment::Prose(&chunk[prose_start..i]));
+            }
+            out.push(Segment::Protected(&chunk[i..i + 3]));
+            i += 3;
+            prose_start = i;
+            continue;
+        }
+
         if bytes[i] == b'<'
             && let Some(end) = find_html_tag_end(chunk, i)
         {
@@ -852,5 +866,16 @@ mod tests {
         );
         assert_eq!(formatted, " -- ");
         assert!(started.elapsed().as_millis() < 500);
+    }
+
+    #[test]
+    fn preserves_critic_markup_delimiters_while_formatting_inner_prose() {
+        let input = "合同{++新增Clause条款,请确认!++}{--删除内容--}";
+        let (formatted, stats) = format_chinese_text(input, CnFormatOptions::default());
+        assert_eq!(
+            formatted,
+            "合同{++新增 Clause 条款，请确认！++}{--删除内容--}"
+        );
+        assert_eq!(stats.protected_blocks, 4);
     }
 }

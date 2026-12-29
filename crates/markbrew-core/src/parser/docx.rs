@@ -9,7 +9,8 @@ use zip::ZipArchive;
 use crate::emitter::markdown::render_block;
 use crate::error::CoreError;
 use crate::ir::{
-    Block, Document, FormatKind, HiddenAction, HiddenBasis, HiddenFinding, HiddenKind, HiddenPolicy,
+    Block, Document, FormatKind, HiddenAction, HiddenBasis, HiddenFinding, HiddenKind,
+    HiddenPolicy, TrackChangesMode,
 };
 use crate::limits::Limits;
 use crate::parser::omml::{OmmlEvent, render_omml_events};
@@ -452,6 +453,91 @@ fn is_non_white_hex_fill(val: &str) -> bool {
     upper.len() == 6 && upper.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrackChangeKind {
+    Ins,
+    Del,
+    MoveFrom,
+    MoveTo,
+}
+
+impl TrackChangeKind {
+    fn from_local(local: &str) -> Option<Self> {
+        match local {
+            "ins" => Some(Self::Ins),
+            "del" => Some(Self::Del),
+            "moveFrom" => Some(Self::MoveFrom),
+            "moveTo" => Some(Self::MoveTo),
+            _ => None,
+        }
+    }
+}
+
+struct TrackChangeFrame {
+    kind: TrackChangeKind,
+    author: Option<String>,
+    date: Option<String>,
+    buf: String,
+    in_hyperlink_at_open: bool,
+}
+
+fn sanitize_track_meta_field(raw: &str) -> Option<String> {
+    let cleaned: String = raw.chars().filter(|c| !matches!(c, '[' | ']')).collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        None
+    } else {
+        Some(collapsed)
+    }
+}
+
+fn shorten_iso_date(raw: &str) -> Option<String> {
+    let cleaned = sanitize_track_meta_field(raw)?;
+    if cleaned.len() >= 10
+        && cleaned.as_bytes()[4] == b'-'
+        && cleaned.as_bytes()[7] == b'-'
+        && cleaned.as_bytes()[..4].iter().all(u8::is_ascii_digit)
+        && cleaned.as_bytes()[5..7].iter().all(u8::is_ascii_digit)
+        && cleaned.as_bytes()[8..10].iter().all(u8::is_ascii_digit)
+    {
+        Some(cleaned[..10].to_string())
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn format_track_change(tc: TrackChangeFrame) -> Option<String> {
+    if tc.buf.trim().is_empty() {
+        return None;
+    }
+    let mut meta_parts: Vec<String> = Vec::new();
+    match tc.kind {
+        TrackChangeKind::MoveFrom => meta_parts.push(String::from("移出")),
+        TrackChangeKind::MoveTo => meta_parts.push(String::from("移入")),
+        TrackChangeKind::Ins | TrackChangeKind::Del => {}
+    }
+    if let Some(a) = tc.author {
+        meta_parts.push(a);
+    }
+    if let Some(d) = tc.date {
+        meta_parts.push(d);
+    }
+    let meta_suffix = if meta_parts.is_empty() {
+        String::new()
+    } else {
+        format!("[{}]", meta_parts.join(", "))
+    };
+    let formatted = match tc.kind {
+        TrackChangeKind::Ins | TrackChangeKind::MoveTo => {
+            format!("{{++{}++}}{meta_suffix}", tc.buf)
+        }
+        TrackChangeKind::Del | TrackChangeKind::MoveFrom => {
+            format!("{{--{}--}}{meta_suffix}", tc.buf)
+        }
+    };
+    Some(formatted)
+}
+
 struct ParaFrame {
     para: DocxParagraph,
     para_seq: usize,
@@ -477,6 +563,7 @@ struct ParaFrame {
     run_text: String,
     active_hyperlink_url: Option<String>,
     hyperlink_text: String,
+    track_stack: Vec<TrackChangeFrame>,
     hidden_acc: ParaHiddenAccum,
     pending_textbox_blocks: Vec<Block>,
     table_depth_at_open: usize,
@@ -516,6 +603,7 @@ impl ParaFrame {
             run_text: String::new(),
             active_hyperlink_url: None,
             hyperlink_text: String::new(),
+            track_stack: Vec::new(),
             hidden_acc: ParaHiddenAccum::default(),
             pending_textbox_blocks: Vec::new(),
             table_depth_at_open,
@@ -621,8 +709,15 @@ impl<'a> DocxParseState<'a> {
             return;
         }
         if let Some(frame) = self.para_stack.last_mut() {
-            if frame.active_hyperlink_url.is_some() {
+            if frame.active_hyperlink_url.is_some()
+                && !frame
+                    .track_stack
+                    .last()
+                    .is_some_and(|t| t.in_hyperlink_at_open)
+            {
                 frame.hyperlink_text.push_str(text);
+            } else if let Some(tc) = frame.track_stack.last_mut() {
+                tc.buf.push_str(text);
             } else {
                 frame.para.text.push_str(text);
             }
@@ -641,10 +736,32 @@ impl<'a> DocxParseState<'a> {
     fn apply_event(&mut self, event: &BufferedDocxEvent) {
         match event {
             BufferedDocxEvent::Start { ns, local, attrs } => match (ns, local.as_str()) {
-                (DocxNs::Word, "del") => {
+                (DocxNs::Word, "del" | "moveFrom")
+                    if self.ctx.track_changes == TrackChangesMode::Accept =>
+                {
                     self.del_depth += 1;
                 }
                 _ if self.del_depth > 0 => {}
+                (DocxNs::Word, local_name @ ("ins" | "del" | "moveFrom" | "moveTo"))
+                    if self.ctx.track_changes == TrackChangesMode::Markup =>
+                {
+                    if let Some(frame) = self.para_stack.last_mut()
+                        && !frame.in_r_pr
+                        && !frame.in_p_r_pr
+                        && let Some(kind) = TrackChangeKind::from_local(local_name)
+                    {
+                        let author = event.attr("author").and_then(sanitize_track_meta_field);
+                        let date = event.attr("date").and_then(shorten_iso_date);
+                        let in_hyperlink_at_open = frame.active_hyperlink_url.is_some();
+                        frame.track_stack.push(TrackChangeFrame {
+                            kind,
+                            author,
+                            date,
+                            buf: String::new(),
+                            in_hyperlink_at_open,
+                        });
+                    }
+                }
                 (DocxNs::Word, "background") => {
                     if let Some(color) = event.attr("color")
                         && is_non_white_hex_fill(color)
@@ -753,6 +870,13 @@ impl<'a> DocxParseState<'a> {
                         frame.in_t = true;
                     }
                 }
+                (DocxNs::Word, "delText") if self.ctx.track_changes == TrackChangesMode::Markup => {
+                    if let Some(frame) = self.para_stack.last_mut()
+                        && frame.in_r
+                    {
+                        frame.in_t = true;
+                    }
+                }
                 (DocxNs::Word, "b") => {
                     if let Some(frame) = self.para_stack.last_mut()
                         && frame.in_r_pr
@@ -854,10 +978,32 @@ impl<'a> DocxParseState<'a> {
                 }
             }
             BufferedDocxEvent::End { ns, local } => match (ns, local.as_str()) {
-                (DocxNs::Word, "del") => {
+                (DocxNs::Word, "del" | "moveFrom")
+                    if self.ctx.track_changes == TrackChangesMode::Accept =>
+                {
                     self.del_depth = self.del_depth.saturating_sub(1);
                 }
                 _ if self.del_depth > 0 => {}
+                (DocxNs::Word, "ins" | "del" | "moveFrom" | "moveTo")
+                    if self.ctx.track_changes == TrackChangesMode::Markup =>
+                {
+                    if let Some(frame) = self.para_stack.last_mut()
+                        && !frame.in_r_pr
+                        && !frame.in_p_r_pr
+                        && let Some(tc) = frame.track_stack.pop()
+                    {
+                        let to_hyperlink = tc.in_hyperlink_at_open;
+                        if let Some(formatted) = format_track_change(tc) {
+                            if let Some(parent) = frame.track_stack.last_mut() {
+                                parent.buf.push_str(&formatted);
+                            } else if to_hyperlink {
+                                frame.hyperlink_text.push_str(&formatted);
+                            } else {
+                                frame.para.text.push_str(&formatted);
+                            }
+                        }
+                    }
+                }
                 (DocxNs::Math, "oMath" | "oMathPara") if self.omath_depth > 0 => {
                     self.omath_events.push(OmmlEvent::End {
                         is_math_ns: true,
@@ -889,6 +1035,11 @@ impl<'a> DocxParseState<'a> {
                     });
                 }
                 (DocxNs::Word, "t") => {
+                    if let Some(frame) = self.para_stack.last_mut() {
+                        frame.in_t = false;
+                    }
+                }
+                (DocxNs::Word, "delText") if self.ctx.track_changes == TrackChangesMode::Markup => {
                     if let Some(frame) = self.para_stack.last_mut() {
                         frame.in_t = false;
                     }
@@ -964,8 +1115,15 @@ impl<'a> DocxParseState<'a> {
                                 frame.run_italic,
                                 frame.run_mono,
                             );
-                            if frame.active_hyperlink_url.is_some() {
+                            if frame.active_hyperlink_url.is_some()
+                                && !frame
+                                    .track_stack
+                                    .last()
+                                    .is_some_and(|t| t.in_hyperlink_at_open)
+                            {
                                 frame.hyperlink_text.push_str(&styled);
+                            } else if let Some(tc) = frame.track_stack.last_mut() {
+                                tc.buf.push_str(&styled);
                             } else {
                                 frame.para.text.push_str(&styled);
                             }
@@ -978,10 +1136,19 @@ impl<'a> DocxParseState<'a> {
                         if let Some(url) = frame.active_hyperlink_url.take() {
                             let label = frame.hyperlink_text.trim();
                             if !label.is_empty() {
-                                frame.para.text.push_str(&format!("[{label}]({url})"));
+                                let link_md = format!("[{label}]({url})");
+                                if let Some(tc) = frame.track_stack.last_mut() {
+                                    tc.buf.push_str(&link_md);
+                                } else {
+                                    frame.para.text.push_str(&link_md);
+                                }
                             }
                         } else if !frame.hyperlink_text.is_empty() {
-                            frame.para.text.push_str(&frame.hyperlink_text);
+                            if let Some(tc) = frame.track_stack.last_mut() {
+                                tc.buf.push_str(&frame.hyperlink_text);
+                            } else {
+                                frame.para.text.push_str(&frame.hyperlink_text);
+                            }
                         }
                         frame.hyperlink_text.clear();
                     }
@@ -1576,7 +1743,7 @@ fn is_skipped_note_type(note_type: Option<&str>) -> bool {
     )
 }
 
-fn format_comment_paragraph(
+pub(crate) fn format_comment_paragraph(
     display_idx: usize,
     author: Option<&str>,
     date: Option<&str>,
@@ -2798,5 +2965,112 @@ mod tests {
         assert!(kept_rendered.contains("ONLY_HIDDEN_FN"));
         assert!(kept_rendered.contains("CMT_HIDDEN"));
         assert!(!kept_rendered.contains("FN_DEL"));
+    }
+
+    #[test]
+    fn supports_docx_track_changes_accept_and_markup_modes() {
+        let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <w:body>
+    <w:p>
+      <w:pPr><w:rPr><w:ins w:id="99" w:author="忽略" w:date="2026-01-01T00:00:00Z"/></w:rPr></w:pPr>
+      <w:r><w:t>甲方</w:t></w:r>
+      <w:del w:id="1" w:author="法务[A]" w:date="2026-12-29T10:20:30Z">
+        <w:r><w:delText>旧条款</w:delText></w:r>
+      </w:del>
+      <w:ins w:id="2" w:author="法务B" w:date="2026-12-29T11:00:00Z">
+        <w:r><w:t>新条款</w:t></w:r>
+        <w:r><w:rPr><w:vanish/></w:rPr><w:t>SECRET_VANISH</w:t></w:r>
+        <w:hyperlink r:id="rId1"><w:r><w:t>附件</w:t></w:r></w:hyperlink>
+      </w:ins>
+      <w:moveFrom w:id="3" w:author="审阅人" w:date="2026-12-29T12:00:00Z">
+        <w:r><w:delText>移走</w:delText></w:r>
+      </w:moveFrom>
+      <w:moveTo w:id="4" w:author="审阅人" w:date="2026-12-29T12:05:00Z">
+        <w:r><w:t>移来</w:t></w:r>
+      </w:moveTo>
+    </w:p>
+    <w:p>
+      <w:r><w:t>联系</w:t></w:r>
+      <w:ins w:id="5"><w:r><w:t>ops@example.com,请确认!</w:t></w:r></w:ins>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        let rels_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.org/doc"/>
+</Relationships>"#;
+        let bytes = make_zip(&[
+            ("word/document.xml", doc_xml.as_bytes()),
+            ("word/_rels/document.xml.rels", rels_xml.as_bytes()),
+        ]);
+
+        // 1. 默认 Accept 模式保持 Human-View：剔除 del / moveFrom，保留 ins / moveTo，仍隔离 vanish
+        let accept_out = crate::pipeline::convert_bytes(
+            "track.docx",
+            &bytes,
+            &crate::pipeline::PipelineOptions::default(),
+        )
+        .expect("accept mode succeeds");
+        assert!(
+            accept_out
+                .markdown
+                .contains("甲方新条款[附件](https://example.org/doc)移来")
+        );
+        for blocked in ["旧条款", "移走", "SECRET_VANISH", "{++", "{--"] {
+            assert!(
+                !accept_out.markdown.contains(blocked),
+                "leaked {blocked}: {}",
+                accept_out.markdown
+            );
+        }
+
+        // 2. Markup 模式 + 中文排版 + 脱敏：CriticMarkup 完整，vanish 仍隔离，邮箱仍脱敏
+        let markup_opts = crate::pipeline::PipelineOptions {
+            track_changes: TrackChangesMode::Markup,
+            clean_cn: true,
+            redact: true,
+            ..crate::pipeline::PipelineOptions::default()
+        };
+        let markup_out = crate::pipeline::convert_bytes("track.docx", &bytes, &markup_opts)
+            .expect("markup mode succeeds");
+        assert!(
+            markup_out
+                .markdown
+                .contains("{--旧条款--}[法务 A, 2026-12-29]"),
+            "md:\n{}",
+            markup_out.markdown
+        );
+        assert!(
+            markup_out
+                .markdown
+                .contains("{++新条款[附件](https://example.org/doc)++}[法务 B, 2026-12-29]"),
+            "md:\n{}",
+            markup_out.markdown
+        );
+        assert!(
+            markup_out
+                .markdown
+                .contains("{--移走--}[移出，审阅人，2026-12-29]"),
+            "md:\n{}",
+            markup_out.markdown
+        );
+        assert!(
+            markup_out
+                .markdown
+                .contains("{++移来++}[移入，审阅人，2026-12-29]"),
+            "md:\n{}",
+            markup_out.markdown
+        );
+        assert!(
+            markup_out
+                .markdown
+                .contains("{++[REDACTED:EMAIL],请确认！++}"),
+            "md:\n{}",
+            markup_out.markdown
+        );
+        assert!(!markup_out.markdown.contains("ops@example.com"));
+        assert!(!markup_out.markdown.contains("SECRET_VANISH"));
     }
 }

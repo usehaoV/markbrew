@@ -166,6 +166,36 @@ impl HiddenPolicy {
     }
 }
 
+/// DOCX 修订痕迹处理模式。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackChangesMode {
+    /// 默认 Human-View：忽略 `w:del` / `w:moveFrom`，保留 `w:ins` / `w:moveTo` 净文本。
+    #[default]
+    Accept,
+    /// 显式审阅模式：以 CriticMarkup 标记输出增删与移动修订及作者／日期元数据。
+    Markup,
+}
+
+impl TrackChangesMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Accept => "accept",
+            Self::Markup => "markup",
+        }
+    }
+
+    #[must_use]
+    pub fn parse_label(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "accept" => Some(Self::Accept),
+            "markup" => Some(Self::Markup),
+            _ => None,
+        }
+    }
+}
+
 /// 隐藏内容判定依据。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

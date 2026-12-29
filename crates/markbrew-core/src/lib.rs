@@ -27,7 +27,7 @@ pub use inspect::{
 pub use ir::{
     Block, Chunk, ChunkLevel, CnFormatStats, DocMeta, Document, FormatKind, HiddenAction,
     HiddenBasis, HiddenFinding, HiddenKind, HiddenPolicy, HiddenSummary, ModelEstimate,
-    PipelineReport, RedactionFinding, RedactionReport, TokenReport,
+    PipelineReport, RedactionFinding, RedactionReport, TokenReport, TrackChangesMode,
 };
 pub use limits::Limits;
 pub use ocr::{

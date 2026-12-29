@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::Command;
 #[cfg(feature = "mcp")]
-use std::process::Stdio;
+use std::process::{ChildStdin, ChildStdout, Stdio};
 
 #[cfg(feature = "mcp")]
 use serde_json::{Value, json};
@@ -739,5 +739,156 @@ fn mcp_stdio_visibility_guard_and_fail_on_hidden() {
 
     drop(stdin2);
     let _ = child2.wait().expect("wait mcp2 exit");
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn mcp_stdio_docx_track_changes_accept_markup_and_validation() {
+    let base = workspace_tmp_dir("mcp-track-changes");
+    let docx_path = base.join("review.docx");
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:r><w:t>乙方</w:t></w:r>
+      <w:del w:id="1" w:author="法务甲" w:date="2026-12-29T09:00:00Z">
+        <w:r><w:delText>原句</w:delText></w:r>
+      </w:del>
+      <w:ins w:id="2" w:author="法务乙" w:date="2026-12-29T09:30:00Z">
+        <w:r><w:t>新句 ops@example.com</w:t></w:r>
+      </w:ins>
+    </w:p>
+  </w:body>
+</w:document>"#;
+    {
+        let file = fs::File::create(&docx_path).expect("create docx");
+        let mut writer = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        writer
+            .start_file("word/document.xml", opts)
+            .expect("start document.xml");
+        writer
+            .write_all(doc_xml.as_bytes())
+            .expect("write document.xml");
+        writer.finish().expect("finish zip");
+    }
+
+    let mut child = Command::new(bin_path())
+        .args([
+            "mcp",
+            "--allow-root",
+            base.to_str().expect("utf8 root path"),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn markbrew mcp");
+    let mut stdin = child.stdin.take().expect("mcp stdin");
+    let stdout = child.stdout.take().expect("mcp stdout");
+    let mut reader = BufReader::new(stdout);
+
+    let send = |tx: &mut ChildStdin, payload: &Value| {
+        let line = serde_json::to_string(payload).expect("serialize rpc");
+        writeln!(tx, "{line}").expect("write rpc");
+        tx.flush().expect("flush rpc");
+    };
+    let recv = |rx: &mut BufReader<ChildStdout>| -> Value {
+        let mut line = String::new();
+        let n = rx.read_line(&mut line).expect("read rpc");
+        assert!(n > 0, "unexpected EOF from mcp server");
+        serde_json::from_str(&line).expect("parse rpc")
+    };
+
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "markbrew-track-test", "version": "0.1.0" }
+            }
+        }),
+    );
+    let _ = recv(&mut reader);
+    send(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    );
+
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "convert_file",
+                "arguments": { "path": "review.docx" }
+            }
+        }),
+    );
+    let accept_resp = recv(&mut reader);
+    assert_ne!(accept_resp["result"]["isError"], true);
+    let accept_text = accept_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(accept_text.contains("乙方新句 ops@example.com"));
+    assert!(!accept_text.contains("原句"));
+    assert!(!accept_text.contains("{++"));
+
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "convert_file",
+                "arguments": {
+                    "path": "review.docx",
+                    "track_changes": "markup",
+                    "clean_cn": true,
+                    "redact": true
+                }
+            }
+        }),
+    );
+    let markup_resp = recv(&mut reader);
+    assert_ne!(markup_resp["result"]["isError"], true);
+    let markup_text = markup_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        markup_text.contains("{--原句--}[法务甲，2026-12-29]"),
+        "got: {markup_text}"
+    );
+    assert!(
+        markup_text.contains("{++新句 [REDACTED:EMAIL]++}[法务乙，2026-12-29]"),
+        "got: {markup_text}"
+    );
+    assert!(!markup_text.contains("ops@example.com"));
+
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "convert_file",
+                "arguments": { "path": "review.docx", "track_changes": "invalid" }
+            }
+        }),
+    );
+    let bad_resp = recv(&mut reader);
+    assert_eq!(bad_resp["result"]["isError"], true);
+
+    drop(stdin);
+    let _ = child.wait().expect("wait mcp exit");
     let _ = fs::remove_dir_all(&base);
 }

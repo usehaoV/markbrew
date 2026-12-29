@@ -15,8 +15,8 @@ use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 use markbrew_core::{
     CoreError, DEFAULT_OCR_CONCURRENCY, DEFAULT_OCR_MAX_PAGES, DEFAULT_OCR_MIN_CHARS, FormatKind,
-    HiddenPolicy, Limits, PipelineOptions, PipelineOutput, TokenEncoding, convert_bytes,
-    convert_file,
+    HiddenPolicy, Limits, PipelineOptions, PipelineOutput, TokenEncoding, TrackChangesMode,
+    convert_bytes, convert_file,
 };
 #[cfg(feature = "ocr")]
 use markbrew_core::{
@@ -65,6 +65,24 @@ impl From<HiddenPolicyArg> for HiddenPolicy {
             HiddenPolicyArg::Keep => Self::Keep,
             HiddenPolicyArg::Isolate => Self::Isolate,
             HiddenPolicyArg::Strict => Self::Strict,
+        }
+    }
+}
+
+/// DOCX 修订痕迹处理模式命令行枚举。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum TrackChangesArg {
+    /// 默认 Human-View：忽略 w:del / w:moveFrom，保留 w:ins / w:moveTo 净文本
+    Accept,
+    /// 显式审阅模式：以 CriticMarkup 标记输出增删与移动修订及作者／日期元数据
+    Markup,
+}
+
+impl From<TrackChangesArg> for TrackChangesMode {
+    fn from(arg: TrackChangesArg) -> Self {
+        match arg {
+            TrackChangesArg::Accept => Self::Accept,
+            TrackChangesArg::Markup => Self::Markup,
         }
     }
 }
@@ -283,6 +301,15 @@ pub(crate) struct Cli {
     /// 排除 PPTX 演讲者备注（默认保留）
     #[arg(long)]
     exclude_notes: bool,
+
+    /// DOCX 修订痕迹处理模式：accept（默认 Human-View）/ markup（CriticMarkup 审阅标记）
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = TrackChangesArg::Accept,
+        value_name = "MODE"
+    )]
+    track_changes: TrackChangesArg,
 
     /// 输出 BPE Token 统计与主流模型上下文／费用估算（写入 stderr，不污染 stdout）
     #[arg(long)]
@@ -525,6 +552,7 @@ fn run(cli: &Cli) -> Result<()> {
         fail_on_hidden: cli.fail_on_hidden,
         show_hidden: cli.show_hidden,
         exclude_notes: cli.exclude_notes,
+        track_changes: TrackChangesMode::from(cli.track_changes),
         limits: Limits {
             max_input_bytes,
             ..Limits::default()

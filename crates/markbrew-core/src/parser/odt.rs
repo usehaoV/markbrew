@@ -7,6 +7,7 @@ use zip::ZipArchive;
 use crate::error::CoreError;
 use crate::ir::{Block, Document, FormatKind};
 use crate::limits::Limits;
+use crate::parser::docx::format_comment_paragraph;
 use crate::parser::zip_guard::{preflight_zip_archive, read_zip_entry_string};
 use crate::text::sanitize_source_name;
 use crate::traits::FormatParser;
@@ -106,6 +107,35 @@ struct TableState {
     rows: Vec<Vec<String>>,
 }
 
+struct OdtNoteCapture {
+    is_endnote: bool,
+    in_body: bool,
+    in_sub_para: bool,
+    cur_sub_para: String,
+    paras: Vec<String>,
+    nested_depth: usize,
+}
+
+#[derive(Default)]
+struct OdtAnnotationCapture {
+    in_creator: bool,
+    in_date: bool,
+    in_sub_para: bool,
+    author: String,
+    date: String,
+    cur_sub_para: String,
+    paras: Vec<String>,
+    nested_depth: usize,
+}
+
+fn push_trimmed_note_para(target: &mut Vec<String>, buf: &mut String) {
+    let trimmed = buf.trim();
+    if !trimmed.is_empty() {
+        target.push(trimmed.to_string());
+    }
+    buf.clear();
+}
+
 fn parse_odt_content_xml(xml: &str, limits: &Limits) -> Result<Vec<Block>, CoreError> {
     let mut reader = XmlReader::from_str(xml);
     let mut blocks = Vec::new();
@@ -127,6 +157,15 @@ fn parse_odt_content_xml(xml: &str, limits: &Limits) -> Result<Vec<Block>, CoreE
     let mut cur_cell = String::new();
     let mut in_cell = false;
     let mut cur_cell_repeat = 1usize;
+
+    let mut active_note: Option<OdtNoteCapture> = None;
+    let mut active_annotation: Option<OdtAnnotationCapture> = None;
+    let mut footnote_idx = 0usize;
+    let mut endnote_idx = 0usize;
+    let mut comment_idx = 0usize;
+    let mut footnote_items: Vec<Block> = Vec::new();
+    let mut endnote_items: Vec<Block> = Vec::new();
+    let mut comment_items: Vec<Block> = Vec::new();
 
     let append_text = |text: &str,
                        link_active: bool,
@@ -156,8 +195,54 @@ fn parse_odt_content_xml(xml: &str, limits: &Limits) -> Result<Vec<Block>, CoreE
                     });
                 }
                 let local = e.local_name();
+                if let Some(note) = active_note.as_mut() {
+                    match local.as_ref() {
+                        "note" => note.nested_depth += 1,
+                        "note-body" if note.nested_depth == 0 => note.in_body = true,
+                        "p" if note.in_body && note.nested_depth == 0 => {
+                            note.in_sub_para = true;
+                            note.cur_sub_para.clear();
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+                if let Some(ann) = active_annotation.as_mut() {
+                    match local.as_ref() {
+                        "annotation" => ann.nested_depth += 1,
+                        "creator" if ann.nested_depth == 0 => {
+                            ann.in_creator = true;
+                            ann.author.clear();
+                        }
+                        "date" if ann.nested_depth == 0 => {
+                            ann.in_date = true;
+                            ann.date.clear();
+                        }
+                        "p" if ann.nested_depth == 0 => {
+                            ann.in_sub_para = true;
+                            ann.cur_sub_para.clear();
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
                 match local.as_ref() {
                     "text" if !in_body => in_body = true,
+                    "note" if in_body => {
+                        let is_endnote = find_attr(&e, "note-class")
+                            .is_some_and(|c| c.eq_ignore_ascii_case("endnote"));
+                        active_note = Some(OdtNoteCapture {
+                            is_endnote,
+                            in_body: false,
+                            in_sub_para: false,
+                            cur_sub_para: String::new(),
+                            paras: Vec::new(),
+                            nested_depth: 0,
+                        });
+                    }
+                    "annotation" if in_body => {
+                        active_annotation = Some(OdtAnnotationCapture::default());
+                    }
                     "h" if in_body => {
                         let level = find_attr(&e, "outline-level")
                             .and_then(|s| s.parse::<u8>().ok())
@@ -205,6 +290,40 @@ fn parse_odt_content_xml(xml: &str, limits: &Limits) -> Result<Vec<Block>, CoreE
             }
             Ok(Event::Empty(e)) => {
                 let local = e.local_name();
+                if let Some(note) = active_note.as_mut() {
+                    if note.in_sub_para && note.nested_depth == 0 {
+                        match local.as_ref() {
+                            "s" => {
+                                let count = find_attr(&e, "c")
+                                    .and_then(|s| s.parse::<usize>().ok())
+                                    .unwrap_or(1)
+                                    .min(64);
+                                note.cur_sub_para.extend(std::iter::repeat_n(' ', count));
+                            }
+                            "tab" => note.cur_sub_para.push('\t'),
+                            "line-break" => note.cur_sub_para.push('\n'),
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
+                if let Some(ann) = active_annotation.as_mut() {
+                    if ann.in_sub_para && ann.nested_depth == 0 {
+                        match local.as_ref() {
+                            "s" => {
+                                let count = find_attr(&e, "c")
+                                    .and_then(|s| s.parse::<usize>().ok())
+                                    .unwrap_or(1)
+                                    .min(64);
+                                ann.cur_sub_para.extend(std::iter::repeat_n(' ', count));
+                            }
+                            "tab" => ann.cur_sub_para.push('\t'),
+                            "line-break" => ann.cur_sub_para.push('\n'),
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
                 match local.as_ref() {
                     "s" if in_para => {
                         let count = find_attr(&e, "c")
@@ -246,25 +365,142 @@ fn parse_odt_content_xml(xml: &str, limits: &Limits) -> Result<Vec<Block>, CoreE
                     _ => {}
                 }
             }
-            Ok(Event::Text(t)) if in_para => {
-                let raw = t.xml_content(XmlVersion::Implicit1_0);
-                append_text(
-                    &raw,
-                    active_link_url.is_some(),
-                    &mut active_link_text,
-                    &mut cur_para,
-                    in_para,
-                );
+            Ok(Event::Text(t)) => {
+                if let Some(note) = active_note.as_mut() {
+                    if note.in_sub_para && note.nested_depth == 0 {
+                        note.cur_sub_para
+                            .push_str(&t.xml_content(XmlVersion::Implicit1_0));
+                    }
+                    continue;
+                }
+                if let Some(ann) = active_annotation.as_mut() {
+                    if ann.nested_depth == 0 {
+                        let raw = t.xml_content(XmlVersion::Implicit1_0);
+                        if ann.in_creator {
+                            ann.author.push_str(&raw);
+                        } else if ann.in_date {
+                            ann.date.push_str(&raw);
+                        } else if ann.in_sub_para {
+                            ann.cur_sub_para.push_str(&raw);
+                        }
+                    }
+                    continue;
+                }
+                if in_para {
+                    let raw = t.xml_content(XmlVersion::Implicit1_0);
+                    append_text(
+                        &raw,
+                        active_link_url.is_some(),
+                        &mut active_link_text,
+                        &mut cur_para,
+                        in_para,
+                    );
+                }
             }
-            Ok(Event::GeneralRef(g)) if in_para => {
-                if active_link_url.is_some() {
-                    append_general_ref(&mut active_link_text, &g);
-                } else {
-                    append_general_ref(&mut cur_para, &g);
+            Ok(Event::GeneralRef(g)) => {
+                if let Some(note) = active_note.as_mut() {
+                    if note.in_sub_para && note.nested_depth == 0 {
+                        append_general_ref(&mut note.cur_sub_para, &g);
+                    }
+                    continue;
+                }
+                if let Some(ann) = active_annotation.as_mut() {
+                    if ann.nested_depth == 0 {
+                        if ann.in_creator {
+                            append_general_ref(&mut ann.author, &g);
+                        } else if ann.in_date {
+                            append_general_ref(&mut ann.date, &g);
+                        } else if ann.in_sub_para {
+                            append_general_ref(&mut ann.cur_sub_para, &g);
+                        }
+                    }
+                    continue;
+                }
+                if in_para {
+                    if active_link_url.is_some() {
+                        append_general_ref(&mut active_link_text, &g);
+                    } else {
+                        append_general_ref(&mut cur_para, &g);
+                    }
                 }
             }
             Ok(Event::End(e)) => {
                 let local = e.local_name();
+                if let Some(note) = active_note.as_mut() {
+                    match local.as_ref() {
+                        "note" if note.nested_depth > 0 => {
+                            note.nested_depth -= 1;
+                        }
+                        "p" if note.in_sub_para && note.nested_depth == 0 => {
+                            note.in_sub_para = false;
+                            push_trimmed_note_para(&mut note.paras, &mut note.cur_sub_para);
+                        }
+                        "note-body" if note.nested_depth == 0 => {
+                            note.in_body = false;
+                        }
+                        "note" if note.nested_depth == 0 => {
+                            if let Some(finished) = active_note.take() {
+                                let body = finished.paras.join("\n  ");
+                                if !body.is_empty() {
+                                    let label = if finished.is_endnote {
+                                        endnote_idx += 1;
+                                        let lbl = format!("[^e{endnote_idx}]");
+                                        endnote_items
+                                            .push(Block::Paragraph(format!("{lbl}: {body}")));
+                                        lbl
+                                    } else {
+                                        footnote_idx += 1;
+                                        let lbl = format!("[^{footnote_idx}]");
+                                        footnote_items
+                                            .push(Block::Paragraph(format!("{lbl}: {body}")));
+                                        lbl
+                                    };
+                                    append_text(
+                                        &label,
+                                        active_link_url.is_some(),
+                                        &mut active_link_text,
+                                        &mut cur_para,
+                                        in_para,
+                                    );
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    depth = depth.saturating_sub(1);
+                    continue;
+                }
+                if let Some(ann) = active_annotation.as_mut() {
+                    match local.as_ref() {
+                        "annotation" if ann.nested_depth > 0 => {
+                            ann.nested_depth -= 1;
+                        }
+                        "creator" if ann.nested_depth == 0 => ann.in_creator = false,
+                        "date" if ann.nested_depth == 0 => ann.in_date = false,
+                        "p" if ann.in_sub_para && ann.nested_depth == 0 => {
+                            ann.in_sub_para = false;
+                            push_trimmed_note_para(&mut ann.paras, &mut ann.cur_sub_para);
+                        }
+                        "annotation" if ann.nested_depth == 0 => {
+                            if let Some(finished) = active_annotation.take() {
+                                let body = finished.paras.join("\n");
+                                if !body.is_empty() {
+                                    comment_idx += 1;
+                                    let text = format_comment_paragraph(
+                                        comment_idx,
+                                        Some(&finished.author),
+                                        Some(&finished.date),
+                                        &body,
+                                    );
+                                    comment_items.push(Block::Paragraph(text));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    depth = depth.saturating_sub(1);
+                    continue;
+                }
                 match local.as_ref() {
                     "a" if active_link_url.is_some() => {
                         let url = active_link_url.take().unwrap_or_default();
@@ -382,6 +618,25 @@ fn parse_odt_content_xml(xml: &str, limits: &Limits) -> Result<Vec<Block>, CoreE
             }
             _ => {}
         }
+    }
+
+    if !footnote_items.is_empty() {
+        blocks.push(Block::SectionBreak {
+            label: Some(String::from("脚注")),
+        });
+        blocks.extend(footnote_items);
+    }
+    if !endnote_items.is_empty() {
+        blocks.push(Block::SectionBreak {
+            label: Some(String::from("尾注")),
+        });
+        blocks.extend(endnote_items);
+    }
+    if !comment_items.is_empty() {
+        blocks.push(Block::SectionBreak {
+            label: Some(String::from("批注")),
+        });
+        blocks.extend(comment_items);
     }
 
     Ok(blocks)
@@ -507,6 +762,86 @@ mod tests {
                 .any(|b| matches!(b, Block::List { items, .. } if items.len() == 2))
         );
         assert!(doc.blocks.iter().any(|b| matches!(b, Block::Table { headers, rows } if headers == &["格式", "状态"] && rows == &[vec!["ODT", "已支持"]])));
+    }
+
+    #[test]
+    fn parses_odt_footnotes_endnotes_and_annotations() {
+        let content = r#"<?xml version="1.0"?>
+        <office:document-content
+            xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+            xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+            xmlns:dc="http://purl.org/dc/elements/1.1/">
+          <office:body>
+            <office:text>
+              <text:p>合同条款<text:note text:id="ftn1" text:note-class="footnote">
+                <text:note-citation>1</text:note-citation>
+                <text:note-body><text:p>脚注解释<text:s c="1"/>A &amp; B</text:p></text:note-body>
+              </text:note>以及尾注<text:note text:id="end1" text:note-class="endnote">
+                <text:note-citation>i</text:note-citation>
+                <text:note-body><text:p>尾注说明</text:p></text:note-body>
+              </text:note><office:annotation>
+                <dc:creator>法务甲</dc:creator>
+                <dc:date>2026-12-29T10:00:00Z</dc:date>
+                <text:p>请核对金额</text:p>
+                <text:p>第二行批注</text:p>
+              </office:annotation>正文结束</text:p>
+              <office:annotation>
+                <dc:creator>法务乙</dc:creator>
+                <text:p>独立段落批注</text:p>
+              </office:annotation>
+              <office:annotation>
+                <text:p>   </text:p>
+              </office:annotation>
+            </office:text>
+          </office:body>
+        </office:document-content>"#;
+        let bytes = build_zip(&[("content.xml", content.as_bytes())]);
+        let doc = OdtParser
+            .parse(&bytes, "notes.odt", &Limits::default())
+            .expect("odt with notes parses");
+        assert!(
+            doc.blocks.iter().any(
+                |b| matches!(b, Block::Paragraph(t) if t == "合同条款[^1]以及尾注[^e1]正文结束")
+            )
+        );
+        assert!(
+            doc.blocks
+                .iter()
+                .any(|b| matches!(b, Block::SectionBreak { label: Some(l) } if l == "脚注"))
+        );
+        assert!(
+            doc.blocks
+                .iter()
+                .any(|b| matches!(b, Block::Paragraph(t) if t == "[^1]: 脚注解释 A & B"))
+        );
+        assert!(
+            doc.blocks
+                .iter()
+                .any(|b| matches!(b, Block::SectionBreak { label: Some(l) } if l == "尾注"))
+        );
+        assert!(
+            doc.blocks
+                .iter()
+                .any(|b| matches!(b, Block::Paragraph(t) if t == "[^e1]: 尾注说明"))
+        );
+        assert!(
+            doc.blocks
+                .iter()
+                .any(|b| matches!(b, Block::SectionBreak { label: Some(l) } if l == "批注"))
+        );
+        assert!(doc.blocks.iter().any(|b| matches!(
+            b,
+            Block::Paragraph(t) if t == "[批注 #1 | 法务甲, 2026-12-29T10:00:00Z]：请核对金额\n第二行批注"
+        )));
+        assert!(doc.blocks.iter().any(|b| matches!(
+            b,
+            Block::Paragraph(t) if t == "[批注 #2 | 法务乙]：独立段落批注"
+        )));
+        assert!(
+            !doc.blocks
+                .iter()
+                .any(|b| matches!(b, Block::Paragraph(t) if t.contains("[批注 #3")))
+        );
     }
 
     #[test]

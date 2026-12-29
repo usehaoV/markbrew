@@ -189,6 +189,14 @@ fn is_token_boundary_before(bytes: &[u8], idx: usize) -> bool {
     idx == 0 || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_')
 }
 
+fn ends_with_critic_open(bytes: &[u8]) -> bool {
+    bytes.ends_with(b"{++") || bytes.ends_with(b"{--")
+}
+
+fn starts_with_critic_close(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"++}") || bytes.starts_with(b"--}")
+}
+
 fn is_token_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')
 }
@@ -206,7 +214,8 @@ fn match_bearer_token(s: &str, start: usize) -> Option<usize> {
         pos += 1;
     }
     let tok_start = pos;
-    while pos < bytes.len() && is_token_char(bytes[pos]) {
+    while pos < bytes.len() && !starts_with_critic_close(&bytes[pos..]) && is_token_char(bytes[pos])
+    {
         pos += 1;
     }
     if pos - tok_start >= 16 {
@@ -226,7 +235,7 @@ fn match_jwt(s: &str, start: usize) -> Option<usize> {
     let mut dots = 0usize;
     let mut part_len = 0usize;
 
-    while pos < bytes.len() {
+    while pos < bytes.len() && !starts_with_critic_close(&bytes[pos..]) {
         let b = bytes[pos];
         if is_b64(b) {
             part_len += 1;
@@ -272,6 +281,7 @@ fn match_known_api_key(s: &str, start: usize) -> Option<usize> {
         if bytes[start..].starts_with(prefix.as_bytes()) {
             let mut pos = start + prefix.len();
             while pos < bytes.len()
+                && !starts_with_critic_close(&bytes[pos..])
                 && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_' || bytes[pos] == b'-')
             {
                 pos += 1;
@@ -287,6 +297,7 @@ fn match_known_api_key(s: &str, start: usize) -> Option<usize> {
 fn match_email(s: &str, start: usize) -> Option<usize> {
     let bytes = s.as_bytes();
     if start > 0
+        && !ends_with_critic_open(&bytes[..start])
         && (bytes[start - 1].is_ascii_alphanumeric()
             || matches!(bytes[start - 1], b'.' | b'_' | b'+' | b'-' | b'@'))
     {
@@ -310,6 +321,7 @@ fn match_email(s: &str, start: usize) -> Option<usize> {
 
     let domain_start = pos;
     while pos < bytes.len()
+        && !starts_with_critic_close(&bytes[pos..])
         && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'.' || bytes[pos] == b'-')
     {
         pos += 1;
@@ -455,5 +467,17 @@ mod tests {
         let (redacted, report) = redact_sensitive_data("联系 dev@example.com. 谢谢");
         assert_eq!(report.total_redactions, 1);
         assert_eq!(redacted, "联系 [REDACTED:EMAIL]. 谢谢");
+    }
+
+    #[test]
+    fn redacts_email_and_api_key_inside_critic_markup_delimiters() {
+        let input =
+            "修订{++ops@example.com++}与{--old@example.org--}以及{--sk-test1234567890abcdefghij--}";
+        let (redacted, report) = redact_sensitive_data(input);
+        assert_eq!(
+            redacted,
+            "修订{++[REDACTED:EMAIL]++}与{--[REDACTED:EMAIL]--}以及{--[REDACTED:API_KEY]--}"
+        );
+        assert_eq!(report.total_redactions, 3);
     }
 }

@@ -6,7 +6,7 @@ use crate::chunker::{ChunkOptions, chunk_document};
 use crate::emitter::markdown::MarkdownEmitter;
 use crate::error::CoreError;
 use crate::hidden::{build_hidden_blocked_error, should_fail_on_hidden, summarize_hidden};
-use crate::ir::{Chunk, Document, FormatKind, HiddenPolicy, PipelineReport};
+use crate::ir::{Chunk, Document, FormatKind, HiddenPolicy, PipelineReport, TrackChangesMode};
 use crate::limits::Limits;
 use crate::ocr::PdfOcrOptions;
 use crate::parser::parse_by_format_with_context_and_ocr;
@@ -40,6 +40,7 @@ pub struct PipelineOptions {
     pub fail_on_hidden: bool,
     pub show_hidden: bool,
     pub exclude_notes: bool,
+    pub track_changes: TrackChangesMode,
     pub limits: Limits,
 }
 
@@ -64,6 +65,7 @@ impl Default for PipelineOptions {
             fail_on_hidden: false,
             show_hidden: false,
             exclude_notes: false,
+            track_changes: TrackChangesMode::default(),
             limits: Limits::default(),
         }
     }
@@ -141,6 +143,7 @@ pub fn convert_bytes_with_ocr(
         hidden_policy: opts.hidden_policy,
         capture_hidden_preview: opts.show_hidden,
         exclude_notes: opts.exclude_notes,
+        track_changes: opts.track_changes,
     };
     let mut doc = parse_by_format_with_context_and_ocr(
         format,

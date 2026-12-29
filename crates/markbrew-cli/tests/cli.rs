@@ -1490,3 +1490,87 @@ fn cli_html_visibility_policies_inspect_security_and_batch_exit_codes() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+fn write_synthetic_track_changes_docx(path: &std::path::Path) {
+    use std::io::Write;
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:r><w:t>甲方</w:t></w:r>
+      <w:del w:id="1" w:author="法务A" w:date="2026-12-29T10:00:00Z">
+        <w:r><w:delText>旧条款</w:delText></w:r>
+      </w:del>
+      <w:ins w:id="2" w:author="法务B" w:date="2026-12-29T11:00:00Z">
+        <w:r><w:t>新条款 ops@example.com</w:t></w:r>
+      </w:ins>
+    </w:p>
+  </w:body>
+</w:document>"#;
+    let file = std::fs::File::create(path).expect("create synthetic docx");
+    let mut writer = zip::ZipWriter::new(file);
+    let opts = zip::write::SimpleFileOptions::default();
+    writer
+        .start_file("word/document.xml", opts)
+        .expect("start document.xml");
+    writer
+        .write_all(doc_xml.as_bytes())
+        .expect("write document.xml");
+    writer.finish().expect("finish zip");
+}
+
+#[test]
+fn cli_docx_track_changes_accept_and_markup_modes() {
+    let tmp_dir = temp_test_dir("cli-track-changes");
+    let docx_path = tmp_dir.join("track.docx");
+    write_synthetic_track_changes_docx(&docx_path);
+
+    let accept_out = Command::new(bin_path())
+        .args([docx_path.to_str().expect("utf8")])
+        .output()
+        .expect("run default accept mode");
+    assert!(accept_out.status.success());
+    let accept_md = String::from_utf8_lossy(&accept_out.stdout);
+    assert!(accept_md.contains("甲方新条款 ops@example.com"));
+    assert!(!accept_md.contains("旧条款"));
+    assert!(!accept_md.contains("{++"));
+    assert!(!accept_md.contains("{--"));
+
+    let markup_out = Command::new(bin_path())
+        .args([
+            docx_path.to_str().expect("utf8"),
+            "--track-changes",
+            "markup",
+            "--clean-cn",
+            "--redact",
+        ])
+        .output()
+        .expect("run markup mode");
+    assert!(
+        markup_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&markup_out.stderr)
+    );
+    let markup_md = String::from_utf8_lossy(&markup_out.stdout);
+    assert!(
+        markup_md.contains("{--旧条款--}[法务 A, 2026-12-29]"),
+        "md: {markup_md}"
+    );
+    assert!(
+        markup_md.contains("{++新条款 [REDACTED:EMAIL]++}[法务 B, 2026-12-29]"),
+        "md: {markup_md}"
+    );
+    assert!(!markup_md.contains("ops@example.com"));
+
+    let invalid_out = Command::new(bin_path())
+        .args([
+            docx_path.to_str().expect("utf8"),
+            "--track-changes",
+            "bogus",
+        ])
+        .output()
+        .expect("run invalid track-changes mode");
+    assert_eq!(invalid_out.status.code(), Some(2));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

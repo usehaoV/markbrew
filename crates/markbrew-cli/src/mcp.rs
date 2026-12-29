@@ -10,8 +10,8 @@ use markbrew_core::text::{
 };
 use markbrew_core::{
     Block, CoreError, FormatKind, HiddenPolicy, Limits, PipelineOptions, PipelineOutput,
-    RedactionFinding, TokenEncoding, convert_bytes, convert_file, count_tokens_for_chunking,
-    redact_sensitive_data,
+    RedactionFinding, TokenEncoding, TrackChangesMode, convert_bytes, convert_file,
+    count_tokens_for_chunking, redact_sensitive_data,
 };
 #[cfg(feature = "tokens")]
 use markbrew_core::{TokenReport, meter_tokens};
@@ -297,6 +297,8 @@ pub(crate) struct ConvertFileArgs {
     pub fail_on_hidden: Option<bool>,
     /// 可选：是否排除 PPTX 演讲者备注（默认 false）。
     pub exclude_notes: Option<bool>,
+    /// 可选：DOCX 修订痕迹处理模式（`accept` 默认 Human-View / `markup` CriticMarkup 审阅标记）。
+    pub track_changes: Option<String>,
 }
 
 /// `convert_text` 工具参数。
@@ -332,6 +334,8 @@ pub(crate) struct ConvertTextArgs {
     pub fail_on_hidden: Option<bool>,
     /// 可选：是否排除 PPTX 演讲者备注（默认 false）。
     pub exclude_notes: Option<bool>,
+    /// 可选：DOCX 修订痕迹处理模式（`accept` 默认 Human-View / `markup` CriticMarkup 审阅标记）。
+    pub track_changes: Option<String>,
 }
 
 /// `analyze_markdown` 工具参数（`path` 与 `text` 二选一）。
@@ -438,6 +442,7 @@ struct ConvertParams<'a> {
     hidden_policy: Option<&'a str>,
     fail_on_hidden: Option<bool>,
     exclude_notes: Option<bool>,
+    track_changes: Option<&'a str>,
     text_only: bool,
 }
 
@@ -546,6 +551,17 @@ impl MarkbrewMcpServer {
             }
         };
 
+        let track_changes = match params
+            .track_changes
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None => TrackChangesMode::default(),
+            Some(raw) => TrackChangesMode::parse_label(raw).ok_or_else(|| {
+                format!("不支持的 `track_changes` 值「{raw}」，可选 `accept` 或 `markup`。")
+            })?,
+        };
+
         let effective_max_chars = params.max_chars.or(Some(DEFAULT_MAX_OUTPUT_CHARS));
         if effective_max_chars == Some(0) {
             return Err(String::from("`max_chars` 必须为大于 0 的正整数。"));
@@ -572,6 +588,7 @@ impl MarkbrewMcpServer {
             fail_on_hidden: params.fail_on_hidden.unwrap_or(false),
             show_hidden: false,
             exclude_notes: params.exclude_notes.unwrap_or(false),
+            track_changes,
             limits: Limits {
                 max_input_bytes: self.max_input_bytes,
                 max_output_chars: effective_max_chars,
@@ -802,6 +819,7 @@ impl MarkbrewMcpServer {
             hidden_policy: args.hidden_policy.as_deref(),
             fail_on_hidden: args.fail_on_hidden,
             exclude_notes: args.exclude_notes,
+            track_changes: args.track_changes.as_deref(),
             text_only: false,
         }) {
             Ok(o) => o,
@@ -853,6 +871,7 @@ impl MarkbrewMcpServer {
             hidden_policy: args.hidden_policy.as_deref(),
             fail_on_hidden: args.fail_on_hidden,
             exclude_notes: args.exclude_notes,
+            track_changes: args.track_changes.as_deref(),
             text_only: true,
         }) {
             Ok(o) => o,
@@ -1213,6 +1232,7 @@ mod tests {
                 hidden_policy: Some("keep"),
                 fail_on_hidden: None,
                 exclude_notes: None,
+                track_changes: None,
                 text_only: true,
             })
             .expect_err("keep must be denied by default");
@@ -1235,12 +1255,14 @@ mod tests {
                 hidden_policy: Some("keep"),
                 fail_on_hidden: Some(true),
                 exclude_notes: Some(true),
+                track_changes: Some("markup"),
                 text_only: true,
             })
             .expect("keep allowed with server flag");
         assert_eq!(opts.hidden_policy, HiddenPolicy::Keep);
         assert!(opts.fail_on_hidden);
         assert!(opts.exclude_notes);
+        assert_eq!(opts.track_changes, TrackChangesMode::Markup);
     }
 
     #[test]
