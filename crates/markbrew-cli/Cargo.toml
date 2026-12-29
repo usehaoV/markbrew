@@ -10,7 +10,7 @@ readme = "../../README.en.md"
 description = "Pure-Rust offline document-to-Markdown CLI and stdio MCP server"
 keywords = ["markdown", "cli", "mcp", "pdf", "docx"]
 categories = ["command-line-utilities", "text-processing", "parsing"]
-exclude = ["tests/cli.rs"]
+exclude = ["tests/cli.rs", "tests/ocr.rs"]
 
 [[bin]]
 name = "markbrew"
@@ -29,7 +29,7 @@ base64 = { workspace = true, optional = true }
 clap.workspace = true
 clap_complete.workspace = true
 ignore.workspace = true
-markbrew-core = { path = "../markbrew-core", version = "0.6.0", default-features = false }
+markbrew-core = { path = "../markbrew-core", version = "0.7.0", default-features = false }
 rayon.workspace = true
 rmcp = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }

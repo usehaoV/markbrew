@@ -6,6 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-29
+
+### Added
+
+- **Optional external OCR routing (`--features ocr`, default-off)**: Kept `default = ["tokens", "pdf", "mcp"]` unchanged and zero bundled OCR models/ONNX/Python dependencies; enabling `--features ocr` from source unlocks per-page BYOK OCR routing for scanned PDFs in CLI single-file and `stdin` modes only (`markbrew mcp` never exposes or invokes external OCR).
+- **Zero-new-dependency PDF main image extraction (`markbrew-core`)**: Added `OcrProvider`, `OcrPageRequest`, `OcrDryRunReport`, `PdfOcrOptions`, `DocMeta::ocr_pages` (omitted when empty), and main-image extraction via `pdf_oxide` (`DCTDecode` JPEG pass-through or decoded PNG).
+- **Top 3 OCR adapters (`markbrew-cli`)**:
+  - **`openai-compat`**: Supports any `/chat/completions`-compatible VLM endpoint (e.g., Zhipu BigModel `glm-4v-flash`, local Ollama, or compatible gateways) with a built-in anti-hallucination Markdown prompt (`--ocr-prompt` override) and default `OPENAI_API_KEY`.
+  - **`mineru`**: Implements MinerU API v4 async batch workflow (`POST /file-urls/batch` -> bare `PUT` without `Authorization` -> poll `GET /extract-results/batch/{batch_id}` -> download ZIP without `Authorization` and extract `full.md` or first `.md`), defaulting to `https://mineru.net/api/v4`, `vlm`, and `MINERU_API_KEY` with ZIP entry/size safety limits.
+  - **`cmd`**: Shell-free local executable hook (`--ocr-cmd`, repeatable `--ocr-cmd-arg` with `allow_hyphen_values = true`), supporting `{input}` / `{page}` / `{mime}` placeholders, `MARKBREW_OCR_*` env vars, RAII temp cleanup, bounded stdout/stderr draining, and 60s timeout kill+wait.
+- **Cost, caching, and security guardrails**: Composite scanned-page trigger (`--ocr-min-chars`, default `30`, requiring an embedded image object), `--ocr-max-pages` (default `20`), concurrency `2`, zero-request `--ocr-dry-run`, local OS cache keyed by `sha256(pdf) + page + provider + model` (`--ocr-cache-dir` / `--no-ocr-cache`), no-redirect HTTP agent, public plaintext `http://` rejection, and fail-fast page errors. Uses `ureq` (`rustls-no-provider`, `platform-verifier`) + `rustls` (`aws-lc-rs`) and scopes `CDLA-Permissive-2.0` strictly to `webpki-root-certs` in `deny.toml`.
+- **Offline integration tests**: Added `crates/markbrew-cli/tests/ocr.rs` covering mock HTTP (`openai-compat`, `mineru` v4), shell-free fake CLI (`cmd`), caching, dry-run, and security guards (excluded from the crates.io package alongside `tests/cli.rs`).
+
+### Changed
+
+- **Scope & docs**: Updated `AGENTS.md`, `docs/architecture.md`, `docs/guides/mcp-setup.md`, `README.md`, and `README.en.md` to distinguish banned bundled OCR models from opt-in external OCR routing, document CLI flags and exit codes `2`/`4`, and reaffirm MCP external OCR isolation.
+
 ## [0.6.0] - 2026-12-29
 
 ### Added

@@ -6,7 +6,7 @@ Pour in messy docs. Brew pure Markdown for LLMs.
 
 `markbrew` is a pure-Rust, single-binary document-to-Markdown CLI and `stdio` MCP Server with **zero Python** and **zero ONNX** dependencies. It converts office documents, PDFs, web pages, emails, and structured text offline into clean, redacted, token-efficient Markdown, JSON, or JSONL.
 
-> Status: `v0.6.0` -- **17 offline formats** supported (`.docx`, `.xlsx`, `.pptx`, `.epub`, `.odt`, `.pdf`, `.csv`, `.html`, `.json`, `.xml`, `.eml`, `.rtf`, `.ipynb`, `.yaml`, `.toml`, `.log`, `.txt`), with Human-View hidden-content isolation and DOCX / PPTX OMML-to-LaTeX math enabled by default.
+> Status: `v0.7.0` -- **17 offline formats** supported (`.docx`, `.xlsx`, `.pptx`, `.epub`, `.odt`, `.pdf`, `.csv`, `.html`, `.json`, `.xml`, `.eml`, `.rtf`, `.ipynb`, `.yaml`, `.toml`, `.log`, `.txt`), with Human-View hidden-content isolation, DOCX / PPTX OMML-to-LaTeX math enabled by default, and optional default-off `--features ocr` external OCR routing.
 
 ## Pipeline at a Glance
 
@@ -41,7 +41,7 @@ If unsure, **pick the default build**. Choose the slim build only when binary si
 | Feature | Default (`default`) | Slim (`slim` / `--no-default-features`) |
 | :--- | :--- | :--- |
 | Cargo features enabled | `tokens` + `pdf` + `mcp` | None |
-| Windows x64 binary (`v0.6.0`) | `22.52 MiB` | `4.39 MiB` |
+| Windows x64 binary (`v0.7.0`) | `22.61 MiB` | `4.41 MiB` |
 | Formats | 17 (incl. text-layer `.pdf`) | 16 (no `.pdf`; PDF exits with code `3`) |
 | Transform passes (strip-links / clean-cn / redact / frontmatter) | All included | All included |
 | `--preset` / `inspect` / `completions` | All included | All included (`inspect` on PDF exits `0` with `feature_enabled: false`) |
@@ -139,8 +139,8 @@ Prerequisite: Rust toolchain (`edition = "2024"`, `rustc >= 1.92`).
 ```powershell
 cargo test --workspace                        # Default build (tokens + pdf + mcp)
 cargo test --workspace --no-default-features  # Slim build (zero heavy optional deps)
-cargo build --release                         # Default (22.52 MiB on Windows x64 v0.6.0)
-cargo build --release --no-default-features -p markbrew  # Slim (4.39 MiB)
+cargo build --release                         # Default (22.61 MiB on Windows x64 v0.7.0)
+cargo build --release --no-default-features -p markbrew  # Slim (4.41 MiB)
 cargo build --release --features ocr -p markbrew         # Default + optional external OCR routing
 ```
 
@@ -156,7 +156,7 @@ Windows 10 x64 (8 logical CPUs), 14 zero-PII samples (8 PDFs + DOCX/XLSX/PPTX/HT
 | 14-file batch (with process startup) | `116.59 ms` | `7,006.48 ms` (~**60.1x** slower) |
 | 14-file batch peak RSS | `27.76 MiB` | `139.88 MiB` (**5.0x** higher) |
 
-> Note: Benchmark table reflects commit `01c18ef`. `v0.6.0` Windows x64 Release sizes are `22.52 MiB` (default) and `4.39 MiB` (slim). Because the slim build excludes `.pdf`, it was not included in the 14-file PDF-inclusive timing and RSS runs above.
+> Note: Benchmark table reflects commit `01c18ef`. `v0.7.0` Windows x64 Release sizes are `22.61 MiB` (default) and `4.41 MiB` (slim). Because the slim build excludes `.pdf`, it was not included in the 14-file PDF-inclusive timing and RSS runs above.
 
 ## Exit Codes
 
