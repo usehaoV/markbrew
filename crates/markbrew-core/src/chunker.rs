@@ -168,7 +168,7 @@ pub fn chunk_document(doc: &mut Document, opts: &ChunkOptions) -> Result<Vec<Chu
                     _ => (false, "文本段"),
                 };
 
-                let is_list = matches!(block, Block::List { .. });
+                let is_line_block = matches!(block, Block::List { .. } | Block::Quote(_));
                 let atoms = if protected {
                     vec![RenderedAtom {
                         text: rendered,
@@ -176,8 +176,8 @@ pub fn chunk_document(doc: &mut Document, opts: &ChunkOptions) -> Result<Vec<Chu
                         kind_label,
                     }]
                 } else {
-                    let pieces = if is_list {
-                        split_oversized_list(&rendered, opts.max_tokens, opts.encoding)
+                    let pieces = if is_line_block {
+                        split_oversized_lines(&rendered, opts.max_tokens, opts.encoding)
                     } else {
                         split_oversized_text(&rendered, opts.max_tokens, opts.encoding)
                     };
@@ -245,9 +245,9 @@ pub fn chunk_document(doc: &mut Document, opts: &ChunkOptions) -> Result<Vec<Chu
                         continue;
                     }
 
-                    let list_atom_break = is_list && atom_idx > 0;
+                    let line_atom_break = is_line_block && atom_idx > 0;
                     if current_has_body
-                        && (list_atom_break
+                        && (line_atom_break
                             || current_tokens.saturating_add(atom_tokens) > opts.max_tokens)
                     {
                         flush_current(
@@ -437,9 +437,9 @@ fn align_non_whitespace_span(tail: &str, needle: &str) -> Option<(usize, usize, 
     None
 }
 
-/// 若超长列表块超过 Token 预算，按行边界切分并保留 `\n` 分隔符，避免相邻列表项粘连；
-/// 单行列表项自身仍超预算时，再退化为普通文本句界／字符安全切分。
-fn split_oversized_list(text: &str, max_tokens: usize, encoding: TokenEncoding) -> Vec<String> {
+/// 若超长行结构块（列表／引用）超过 Token 预算，按行边界切分并保留 `\n` 分隔符，避免相邻项粘连；
+/// 单行自身仍超预算时，再退化为普通文本句界／字符安全切分。
+fn split_oversized_lines(text: &str, max_tokens: usize, encoding: TokenEncoding) -> Vec<String> {
     if count_tokens_for_chunking(text, encoding) <= max_tokens {
         return vec![text.to_string()];
     }
@@ -644,16 +644,57 @@ fn extract_overlap_suffix(text: &str, overlap_tokens: usize, encoding: TokenEnco
     if overlap_tokens == 0 || text.trim().is_empty() {
         return String::new();
     }
-    // 绝不把含围栏或表格竖线的片段带入 overlap
-    if text.contains("```") || text.contains("~~~") || text.starts_with('|') {
+    // 绝不把含代码围栏或 Markdown 表格行（含非首行表格）的片段带入 overlap
+    if text.contains("```")
+        || text.contains("~~~")
+        || text.lines().any(|line| line.trim_start().starts_with('|'))
+    {
         return String::new();
     }
     if count_tokens_for_chunking(text, encoding) <= overlap_tokens {
         return text.trim().to_string();
     }
 
+    // 多行结构（列表／引用等）优先按完整行回选并保留 `\n`，避免被拼成 `- a - b`
+    if text.contains('\n') {
+        let mut selected_lines: Vec<&str> = Vec::new();
+        let mut last_non_empty: Option<&str> = None;
+
+        for line in text.lines().rev() {
+            let trimmed_end = line.trim_end();
+            if trimmed_end.trim().is_empty() {
+                continue;
+            }
+            if last_non_empty.is_none() {
+                last_non_empty = Some(trimmed_end);
+            }
+            let candidate = if selected_lines.is_empty() {
+                trimmed_end.to_string()
+            } else {
+                let mut next = vec![trimmed_end];
+                next.extend(selected_lines.iter().rev().copied());
+                next.join("\n")
+            };
+            if count_tokens_for_chunking(&candidate, encoding) <= overlap_tokens {
+                selected_lines.push(trimmed_end);
+            } else {
+                break;
+            }
+        }
+
+        if !selected_lines.is_empty() {
+            selected_lines.reverse();
+            return selected_lines.join("\n");
+        }
+
+        if let Some(last_line) = last_non_empty {
+            return extract_overlap_suffix(last_line, overlap_tokens, encoding);
+        }
+        return String::new();
+    }
+
     let sentences = split_into_sentences(text);
-    let mut selected: Vec<String> = Vec::new();
+    let mut selected = String::new();
     for sentence in sentences.into_iter().rev() {
         let trimmed = sentence.trim();
         if trimmed.is_empty() {
@@ -662,22 +703,20 @@ fn extract_overlap_suffix(text: &str, overlap_tokens: usize, encoding: TokenEnco
         let candidate = if selected.is_empty() {
             trimmed.to_string()
         } else {
-            let mut next = vec![trimmed.to_string()];
-            next.extend(selected.iter().cloned());
-            next.join(" ")
+            join_sentence_fragments(trimmed, &selected)
         };
         if count_tokens_for_chunking(&candidate, encoding) <= overlap_tokens {
-            selected.insert(0, trimmed.to_string());
+            selected = candidate;
         } else {
             break;
         }
     }
 
     if !selected.is_empty() {
-        return selected.join(" ");
+        return selected;
     }
 
-    // 兜底按尾部字符窗口截取
+    // 兜底按尾部字符窗口截取，尽量避免从英文单词中间或孤立 Markdown 标记处起截
     let chars: Vec<char> = text.chars().collect();
     let mut lo = 1usize;
     let mut hi = chars.len();
@@ -695,11 +734,31 @@ fn extract_overlap_suffix(text: &str, overlap_tokens: usize, encoding: TokenEnco
             hi = mid - 1;
         }
     }
-    chars[chars.len() - best..]
-        .iter()
-        .collect::<String>()
-        .trim()
-        .to_string()
+
+    let start = chars.len() - best;
+    if start > 0
+        && chars[start - 1].is_ascii_alphanumeric()
+        && chars[start].is_ascii_alphanumeric()
+        && let Some(ws_offset) = chars[start..].iter().position(|c| c.is_whitespace())
+    {
+        let aligned: String = chars[start + ws_offset..].iter().collect();
+        let trimmed_aligned = aligned.trim();
+        if !trimmed_aligned.is_empty() && !is_bare_markdown_marker(trimmed_aligned) {
+            return trimmed_aligned.to_string();
+        }
+    }
+
+    let raw_tail: String = chars[start..].iter().collect();
+    let trimmed = raw_tail.trim();
+    if trimmed.is_empty() || is_bare_markdown_marker(trimmed) {
+        String::new()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn is_bare_markdown_marker(text: &str) -> bool {
+    matches!(text, "-" | ">" | "*" | "+" | "```" | "~~~")
 }
 
 #[cfg(test)]
@@ -1170,5 +1229,109 @@ mod tests {
             "following item must stay on its own list line: {}",
             last.content
         );
+    }
+
+    #[test]
+    fn splits_oversized_blockquote_preserving_newlines_and_spans() {
+        let mut doc = Document::new(String::from("quote.md"), FormatKind::Txt, 512);
+        let quote_text = (1..=8)
+            .map(|i| format!("第{i}行引用内容说明 Markdown 块结构保真。"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        doc.blocks = vec![Block::Quote(quote_text)];
+
+        let full_md = MarkdownEmitter {
+            preserve_tables: true,
+            frontmatter: false,
+        }
+        .emit(&doc, None, &PipelineReport::default())
+        .expect("full md");
+
+        let chunks = chunk_document(
+            &mut doc,
+            &ChunkOptions {
+                max_tokens: 45,
+                overlap_tokens: 0,
+                encoding: TokenEncoding::O200kBase,
+                preserve_tables: true,
+                inject_context: false,
+            },
+        )
+        .expect("quote chunks");
+
+        assert!(chunks.len() >= 2, "quote must split into >= 2 chunks");
+        let full_chars: Vec<char> = full_md.chars().collect();
+        let mut prev_end = 0usize;
+        for chunk in &chunks {
+            for line in chunk.content.lines() {
+                assert!(line.starts_with("> "), "invalid quote line: {line}");
+                assert!(!line[2..].contains("> "), "glued quote lines: {line}");
+            }
+            let start = chunk.char_start.expect("char_start");
+            let end = chunk.char_end.expect("char_end");
+            assert!(start >= prev_end);
+            let sliced: String = full_chars[start..end].iter().collect();
+            assert_eq!(chunk.content, sliced);
+            prev_end = end;
+        }
+    }
+
+    #[test]
+    fn extract_overlap_suffix_preserves_chinese_spacing_and_list_structure() {
+        // 中文句间不得误插半角空格
+        let zh = "第一句用于测试。第二句用于测试。第三句用于测试。";
+        let zh_overlap = extract_overlap_suffix(zh, 14, TokenEncoding::O200kBase);
+        assert!(
+            !zh_overlap.contains("。 "),
+            "Chinese overlap must not insert ASCII space: {zh_overlap:?}"
+        );
+        assert!(zh_overlap.ends_with("第三句用于测试。"));
+
+        // 英文句间仍应保留空格
+        let en = "First sentence here. Second sentence here. Third sentence here.";
+        let en_overlap = extract_overlap_suffix(en, 10, TokenEncoding::O200kBase);
+        assert!(
+            en_overlap.contains(". ") || en_overlap == "Third sentence here.",
+            "English overlap spacing broken: {en_overlap:?}"
+        );
+
+        // 多行列表 overlap 保留 `\n` 分隔符，不粘连成 `- a - b`
+        let list = "- 第一项内容\n- 第二项内容\n- 第三项内容";
+        let list_overlap = extract_overlap_suffix(list, 12, TokenEncoding::O200kBase);
+        assert!(
+            list_overlap.lines().all(|l| l.starts_with("- ")),
+            "list overlap must keep valid list lines: {list_overlap:?}"
+        );
+        assert!(
+            !list_overlap.contains(" - "),
+            "list overlap must not glue items with space: {list_overlap:?}"
+        );
+    }
+
+    #[test]
+    fn extract_overlap_suffix_blocks_inline_table_and_avoids_broken_tail_prefix() {
+        // 非首行包含 Markdown 表格时仍应拦截 overlap
+        let with_table = "前导说明文字\n| 列A | 列B |\n| --- | --- |\n| 1 | 2 |";
+        assert_eq!(
+            extract_overlap_suffix(with_table, 32, TokenEncoding::O200kBase),
+            ""
+        );
+
+        // 兜底窗口若切在英文单词中间，应退到下一个词边界而不是截出半个词
+        let long_en = "prefix supercalifragilisticexpialidocious alpha beta";
+        let tail = extract_overlap_suffix(long_en, 4, TokenEncoding::O200kBase);
+        assert!(
+            !tail.starts_with("alistic") && !tail.starts_with("ious"),
+            "must not cut mid-word: {tail:?}"
+        );
+        assert!(
+            tail.is_empty() || long_en.split_whitespace().any(|w| tail.starts_with(w)),
+            "tail should start on a word boundary: {tail:?}"
+        );
+
+        // 不应返回孤立的 Markdown 符号标记
+        assert!(is_bare_markdown_marker("-"));
+        assert!(is_bare_markdown_marker(">"));
+        assert!(!is_bare_markdown_marker("- 内容"));
     }
 }
