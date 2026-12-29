@@ -279,6 +279,8 @@ pub(crate) struct ConvertFileArgs {
     pub redact: Option<bool>,
     /// 可选：按标题与章节边界执行语义切块时的单块 Token 软上限（需大于 0；按语义边界切分，单段超长不硬拆）。
     pub chunk_tokens: Option<usize>,
+    /// 可选：启用父子块切块并指定父块 Token 上限（需配合 chunk_tokens 使用且严格大于 chunk_tokens）。
+    pub chunk_parent_tokens: Option<usize>,
     /// 可选：相邻切块之间保留的安全文本重叠 Token 数（需配合 chunk_tokens 使用且小于 chunk_tokens，默认 0）。
     pub chunk_overlap: Option<usize>,
     /// 可选：是否在每个切块开头注入标题面包屑上下文头（`[上下文：H1 > H2]`，需配合 chunk_tokens 使用，默认 false）。
@@ -312,6 +314,8 @@ pub(crate) struct ConvertTextArgs {
     pub redact: Option<bool>,
     /// 可选：按标题与章节边界执行语义切块时的单块 Token 软上限（需大于 0；按语义边界切分，单段超长不硬拆）。
     pub chunk_tokens: Option<usize>,
+    /// 可选：启用父子块切块并指定父块 Token 上限（需配合 chunk_tokens 使用且严格大于 chunk_tokens）。
+    pub chunk_parent_tokens: Option<usize>,
     /// 可选：相邻切块之间保留的安全文本重叠 Token 数（默认 0）。
     pub chunk_overlap: Option<usize>,
     /// 可选：是否在每个切块开头注入标题面包屑上下文头（`[上下文：H1 > H2]`，需配合 chunk_tokens 使用，默认 false）。
@@ -426,6 +430,7 @@ struct ConvertParams<'a> {
     clean_cn: Option<bool>,
     redact: Option<bool>,
     chunk_tokens: Option<usize>,
+    chunk_parent_tokens: Option<usize>,
     chunk_overlap: Option<usize>,
     chunk_context: Option<bool>,
     max_chars: Option<usize>,
@@ -502,6 +507,23 @@ impl MarkbrewMcpServer {
                 "`chunk_overlap` ({overlap}) 必须小于 `chunk_tokens` ({max_tok})。"
             ));
         }
+        if let Some(parent_tok) = params.chunk_parent_tokens {
+            if parent_tok == 0 {
+                return Err(String::from(
+                    "`chunk_parent_tokens` 必须为大于 0 的正整数。",
+                ));
+            }
+            let Some(child_tok) = params.chunk_tokens else {
+                return Err(String::from(
+                    "使用 `chunk_parent_tokens` 时必须同时指定 `chunk_tokens`。",
+                ));
+            };
+            if parent_tok <= child_tok {
+                return Err(format!(
+                    "`chunk_parent_tokens` ({parent_tok}) 必须大于 `chunk_tokens` ({child_tok})。"
+                ));
+            }
+        }
 
         let hidden_policy = match params
             .hidden_policy
@@ -543,6 +565,7 @@ impl MarkbrewMcpServer {
             count_tokens: false,
             token_encoding: TokenEncoding::default(),
             chunk_tokens: params.chunk_tokens,
+            chunk_parent_tokens: params.chunk_parent_tokens,
             chunk_overlap: overlap,
             chunk_context,
             hidden_policy,
@@ -771,6 +794,7 @@ impl MarkbrewMcpServer {
             clean_cn: args.clean_cn,
             redact: args.redact,
             chunk_tokens: args.chunk_tokens,
+            chunk_parent_tokens: args.chunk_parent_tokens,
             chunk_overlap: args.chunk_overlap,
             chunk_context: args.chunk_context,
             max_chars: args.max_chars,
@@ -821,6 +845,7 @@ impl MarkbrewMcpServer {
             clean_cn: args.clean_cn,
             redact: args.redact,
             chunk_tokens: args.chunk_tokens,
+            chunk_parent_tokens: args.chunk_parent_tokens,
             chunk_overlap: args.chunk_overlap,
             chunk_context: args.chunk_context,
             max_chars: args.max_chars,
@@ -1180,6 +1205,7 @@ mod tests {
                 clean_cn: None,
                 redact: None,
                 chunk_tokens: None,
+                chunk_parent_tokens: None,
                 chunk_overlap: None,
                 chunk_context: None,
                 max_chars: None,
@@ -1201,6 +1227,7 @@ mod tests {
                 clean_cn: None,
                 redact: None,
                 chunk_tokens: None,
+                chunk_parent_tokens: None,
                 chunk_overlap: None,
                 chunk_context: None,
                 max_chars: None,

@@ -25,9 +25,9 @@ pub use inspect::{
     SecurityInspectInfo, ZipInspectInfo, inspect_bytes, inspect_file,
 };
 pub use ir::{
-    Block, Chunk, CnFormatStats, DocMeta, Document, FormatKind, HiddenAction, HiddenBasis,
-    HiddenFinding, HiddenKind, HiddenPolicy, HiddenSummary, ModelEstimate, PipelineReport,
-    RedactionFinding, RedactionReport, TokenReport,
+    Block, Chunk, ChunkLevel, CnFormatStats, DocMeta, Document, FormatKind, HiddenAction,
+    HiddenBasis, HiddenFinding, HiddenKind, HiddenPolicy, HiddenSummary, ModelEstimate,
+    PipelineReport, RedactionFinding, RedactionReport, TokenReport,
 };
 pub use limits::Limits;
 pub use ocr::{

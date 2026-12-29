@@ -33,6 +33,7 @@ pub struct PipelineOptions {
     pub count_tokens: bool,
     pub token_encoding: TokenEncoding,
     pub chunk_tokens: Option<usize>,
+    pub chunk_parent_tokens: Option<usize>,
     pub chunk_overlap: usize,
     pub chunk_context: bool,
     pub hidden_policy: HiddenPolicy,
@@ -56,6 +57,7 @@ impl Default for PipelineOptions {
             count_tokens: false,
             token_encoding: TokenEncoding::default(),
             chunk_tokens: None,
+            chunk_parent_tokens: None,
             chunk_overlap: 0,
             chunk_context: false,
             hidden_policy: HiddenPolicy::default(),
@@ -110,6 +112,23 @@ pub fn convert_bytes_with_ocr(
         return Err(CoreError::InvalidOption(String::from(
             "使用 --chunk-context 时必须同时指定 --chunk-tokens。",
         )));
+    }
+    if let Some(parent_tokens) = opts.chunk_parent_tokens {
+        if parent_tokens == 0 {
+            return Err(CoreError::InvalidOption(String::from(
+                "--chunk-parent-tokens 必须为大于 0 的正整数。",
+            )));
+        }
+        let Some(child_tokens) = opts.chunk_tokens else {
+            return Err(CoreError::InvalidOption(String::from(
+                "使用 --chunk-parent-tokens 时必须同时指定 --chunk-tokens。",
+            )));
+        };
+        if parent_tokens <= child_tokens {
+            return Err(CoreError::InvalidOption(format!(
+                "--chunk-parent-tokens ({parent_tokens}) 必须大于 --chunk-tokens ({child_tokens})。"
+            )));
+        }
     }
 
     let started = Instant::now();
@@ -167,6 +186,7 @@ pub fn convert_bytes_with_ocr(
             &mut doc,
             &ChunkOptions {
                 max_tokens,
+                parent_max_tokens: opts.chunk_parent_tokens,
                 overlap_tokens: opts.chunk_overlap,
                 encoding: opts.token_encoding,
                 preserve_tables: opts.preserve_tables,

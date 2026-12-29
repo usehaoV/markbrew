@@ -228,6 +228,10 @@ pub(crate) struct Cli {
     #[arg(long, value_name = "TOKENS")]
     chunk_tokens: Option<usize>,
 
+    /// 启用父子块切块并指定父块 Token 上限（需配合 `--chunk-tokens` 使用且严格大于 `--chunk-tokens`）
+    #[arg(long, value_name = "TOKENS")]
+    chunk_parent_tokens: Option<usize>,
+
     /// 相邻切块之间保留的安全文本重叠 Token 数（需配合 `--chunk-tokens` 或 `--preset rag` 使用）
     #[arg(long, value_name = "TOKENS")]
     chunk_overlap: Option<usize>,
@@ -482,6 +486,26 @@ fn run(cli: &Cli) -> Result<()> {
         ))
         .into());
     }
+    if let Some(parent_tokens) = cli.chunk_parent_tokens {
+        if parent_tokens == 0 {
+            return Err(CliUsageError(String::from(
+                "--chunk-parent-tokens 必须为大于 0 的正整数。",
+            ))
+            .into());
+        }
+        let Some(child_tokens) = resolved.chunk_tokens else {
+            return Err(CliUsageError(String::from(
+                "使用 --chunk-parent-tokens 时必须同时指定 --chunk-tokens（或 --preset rag）。",
+            ))
+            .into());
+        };
+        if parent_tokens <= child_tokens {
+            return Err(CliUsageError(format!(
+                "--chunk-parent-tokens ({parent_tokens}) 必须大于 --chunk-tokens ({child_tokens})。"
+            ))
+            .into());
+        }
+    }
 
     let opts = PipelineOptions {
         format_override,
@@ -494,6 +518,7 @@ fn run(cli: &Cli) -> Result<()> {
         count_tokens: cli.tokens,
         token_encoding,
         chunk_tokens: resolved.chunk_tokens,
+        chunk_parent_tokens: cli.chunk_parent_tokens,
         chunk_overlap: resolved.chunk_overlap,
         chunk_context: cli.chunk_context,
         hidden_policy: resolved.hidden_policy,

@@ -408,6 +408,67 @@ fn mcp_stdio_end_to_end_and_path_guard() {
     assert_eq!(mcp_bad_ctx["id"], 11);
     assert_eq!(mcp_bad_ctx["result"]["isError"], true);
 
+    send_msg(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "convert_text",
+                "arguments": {
+                    "text": format!(
+                        "<h1>章节</h1><p>{}</p><p>{}</p>",
+                        "第一段用于测试 MCP 父子块切分。".repeat(8),
+                        "第二段用于测试子块指向父块 ID。".repeat(8)
+                    ),
+                    "from": "html",
+                    "format": "jsonl",
+                    "chunk_tokens": 50,
+                    "chunk_parent_tokens": 160
+                }
+            }
+        }),
+    );
+    let mcp_pc_resp = read_response(&mut reader);
+    assert_eq!(mcp_pc_resp["id"], 12);
+    assert_ne!(
+        mcp_pc_resp["result"]["isError"], true,
+        "mcp_pc_resp: {mcp_pc_resp}"
+    );
+    let mcp_pc_lines: Vec<Value> = mcp_pc_resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("jsonl text")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid jsonl line"))
+        .collect();
+    assert!(mcp_pc_lines.iter().any(|v| v["chunk_level"] == "parent"));
+    assert!(
+        mcp_pc_lines
+            .iter()
+            .any(|v| v["chunk_level"] == "child" && v["parent_chunk_id"].as_str().is_some())
+    );
+
+    send_msg(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "convert_text",
+                "arguments": {
+                    "text": "hello",
+                    "chunk_tokens": 50,
+                    "chunk_parent_tokens": 50
+                }
+            }
+        }),
+    );
+    let mcp_bad_pc = read_response(&mut reader);
+    assert_eq!(mcp_bad_pc["id"], 13);
+    assert_eq!(mcp_bad_pc["result"]["isError"], true);
+
     drop(stdin);
     let output = child.wait_with_output().expect("wait mcp exit");
     assert!(

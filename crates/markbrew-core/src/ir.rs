@@ -313,6 +313,14 @@ impl Document {
     }
 }
 
+/// 语义切块层级（仅在启用父子块切块 `--chunk-parent-tokens` 时输出）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChunkLevel {
+    Parent,
+    Child,
+}
+
 /// 供后续标题感知切块器与 `Emitter` 复用的语义块视图。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Chunk {
@@ -327,6 +335,12 @@ pub struct Chunk {
     /// 非重叠主体在无 frontmatter 渲染正文中的 Unicode 字符结束索引（右开）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub char_end: Option<usize>,
+    /// 可选：父子块层级（未启用父子块切块时为 `None` 且不序列化）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_level: Option<ChunkLevel>,
+    /// 可选：子块所属父块的 `index`（未启用父子块切块或父块自身时为 `None`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_index: Option<usize>,
 }
 
 /// 中文排版净化统计。

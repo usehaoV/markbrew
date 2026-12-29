@@ -1,7 +1,9 @@
+use std::collections::HashMap;
+
 use serde::Serialize;
 
 use crate::error::CoreError;
-use crate::ir::{Chunk, Document, FormatKind, PipelineReport};
+use crate::ir::{Chunk, ChunkLevel, Document, FormatKind, PipelineReport};
 use crate::text::sha256_hex;
 use crate::traits::Emitter;
 
@@ -39,6 +41,10 @@ struct JsonlChunkRecord<'a> {
     format: FormatKind,
     chunk_index: usize,
     chunk_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chunk_level: Option<ChunkLevel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_chunk_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     char_start: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -85,16 +91,50 @@ impl Emitter for JsonlEmitter {
             let total = chunk_slice.len();
             let doc_key = doc.meta.sha256.as_deref().unwrap_or(&doc.meta.source_name);
             let mut hashes: Vec<(String, String)> = Vec::with_capacity(total);
-            for chunk in chunk_slice {
+            let mut id_by_index: HashMap<usize, usize> = HashMap::with_capacity(total);
+            for (pos, chunk) in chunk_slice.iter().enumerate() {
                 let content_sha = sha256_hex(chunk.content.as_bytes());
                 let full_id =
                     sha256_hex(format!("{doc_key}:{}:{content_sha}", chunk.index).as_bytes());
                 hashes.push((content_sha, full_id[..16].to_string()));
+                id_by_index.insert(chunk.index, pos);
             }
+
+            let has_hierarchy = chunk_slice.iter().any(|c| c.chunk_level.is_some());
+            let mut prev_pos: Vec<Option<usize>> = vec![None; total];
+            let mut next_pos: Vec<Option<usize>> = vec![None; total];
+            if has_hierarchy {
+                let mut last_parent: Option<usize> = None;
+                let mut last_child: Option<usize> = None;
+                for (pos, chunk) in chunk_slice.iter().enumerate() {
+                    let slot = match chunk.chunk_level {
+                        Some(ChunkLevel::Parent) => &mut last_parent,
+                        Some(ChunkLevel::Child) => &mut last_child,
+                        None => continue,
+                    };
+                    if let Some(prev) = *slot {
+                        prev_pos[pos] = Some(prev);
+                        next_pos[prev] = Some(pos);
+                    }
+                    *slot = Some(pos);
+                }
+            } else {
+                for pos in 0..total {
+                    prev_pos[pos] = pos.checked_sub(1);
+                    if pos + 1 < total {
+                        next_pos[pos] = Some(pos + 1);
+                    }
+                }
+            }
+
             for (pos, chunk) in chunk_slice.iter().enumerate() {
                 let (content_sha, chunk_id) = &hashes[pos];
-                let prev_chunk_id = pos.checked_sub(1).map(|i| hashes[i].1.as_str());
-                let next_chunk_id = hashes.get(pos + 1).map(|h| h.1.as_str());
+                let prev_chunk_id = prev_pos[pos].map(|i| hashes[i].1.as_str());
+                let next_chunk_id = next_pos[pos].map(|i| hashes[i].1.as_str());
+                let parent_chunk_id = chunk
+                    .parent_index
+                    .and_then(|pi| id_by_index.get(&pi).copied())
+                    .map(|i| hashes[i].1.as_str());
                 let record = JsonlChunkRecord {
                     schema_version: JSONL_SCHEMA_VERSION,
                     chunk_id: chunk_id.clone(),
@@ -106,6 +146,8 @@ impl Emitter for JsonlEmitter {
                     format: doc.meta.format,
                     chunk_index: chunk.index,
                     chunk_count: total,
+                    chunk_level: chunk.chunk_level,
+                    parent_chunk_id,
                     char_start: chunk.char_start,
                     char_end: chunk.char_end,
                     heading_path: &chunk.heading_path,
@@ -178,6 +220,8 @@ mod tests {
                 token_count: Some(4),
                 char_start: Some(0),
                 char_end: Some(3),
+                chunk_level: None,
+                parent_index: None,
             },
             Chunk {
                 index: 1,
@@ -187,6 +231,8 @@ mod tests {
                 token_count: Some(4),
                 char_start: Some(5),
                 char_end: Some(8),
+                chunk_level: None,
+                parent_index: None,
             },
         ];
         let multi = JsonlEmitter::default()
@@ -202,6 +248,8 @@ mod tests {
         assert_ne!(first["chunk_id"], second["chunk_id"]);
         assert_eq!(first["chunk_index"], 0);
         assert_eq!(first["chunk_count"], 2);
+        assert!(first.get("chunk_level").is_none());
+        assert!(first.get("parent_chunk_id").is_none());
         assert!(first.get("prev_chunk_id").is_none());
         assert_eq!(first["next_chunk_id"], second["chunk_id"]);
         assert_eq!(first["char_start"], 0);
@@ -222,6 +270,8 @@ mod tests {
             token_count: Some(3),
             char_start: None,
             char_end: None,
+            chunk_level: None,
+            parent_index: None,
         }];
         let single_chunk_jsonl = JsonlEmitter::default()
             .emit(&doc, Some(&single_chunk), &report)
@@ -233,5 +283,87 @@ mod tests {
         assert!(only.get("next_chunk_id").is_none());
         assert!(only.get("char_start").is_none());
         assert!(only.get("char_end").is_none());
+        assert!(only.get("chunk_level").is_none());
+        assert!(only.get("parent_chunk_id").is_none());
+    }
+
+    #[test]
+    fn emits_parent_child_links_with_same_level_siblings() {
+        let doc = Document::new(String::from("docs/spec.pdf"), FormatKind::Pdf, 128);
+        let report = PipelineReport::default();
+        let chunks = vec![
+            Chunk {
+                index: 0,
+                heading_path: vec![String::from("第一章")],
+                section_label: None,
+                content: String::from("父块 A"),
+                token_count: Some(10),
+                char_start: Some(0),
+                char_end: Some(4),
+                chunk_level: Some(ChunkLevel::Parent),
+                parent_index: None,
+            },
+            Chunk {
+                index: 1,
+                heading_path: vec![String::from("第一章")],
+                section_label: None,
+                content: String::from("子块 A1"),
+                token_count: Some(5),
+                char_start: Some(0),
+                char_end: Some(2),
+                chunk_level: Some(ChunkLevel::Child),
+                parent_index: Some(0),
+            },
+            Chunk {
+                index: 2,
+                heading_path: vec![String::from("第二章")],
+                section_label: None,
+                content: String::from("父块 B"),
+                token_count: Some(10),
+                char_start: Some(6),
+                char_end: Some(10),
+                chunk_level: Some(ChunkLevel::Parent),
+                parent_index: None,
+            },
+            Chunk {
+                index: 3,
+                heading_path: vec![String::from("第二章")],
+                section_label: None,
+                content: String::from("子块 B1"),
+                token_count: Some(5),
+                char_start: Some(6),
+                char_end: Some(8),
+                chunk_level: Some(ChunkLevel::Child),
+                parent_index: Some(2),
+            },
+        ];
+
+        let out = JsonlEmitter::default()
+            .emit(&doc, Some(&chunks), &report)
+            .expect("parent-child jsonl");
+        let parsed: Vec<serde_json::Value> = out
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("valid line"))
+            .collect();
+        assert_eq!(parsed.len(), 4);
+        assert_eq!(parsed[0]["schema_version"], JSONL_SCHEMA_VERSION);
+        assert_eq!(parsed[0]["chunk_level"], "parent");
+        assert!(parsed[0].get("parent_chunk_id").is_none());
+        assert!(parsed[0].get("prev_chunk_id").is_none());
+        assert_eq!(parsed[0]["next_chunk_id"], parsed[2]["chunk_id"]);
+
+        assert_eq!(parsed[1]["chunk_level"], "child");
+        assert_eq!(parsed[1]["parent_chunk_id"], parsed[0]["chunk_id"]);
+        assert!(parsed[1].get("prev_chunk_id").is_none());
+        assert_eq!(parsed[1]["next_chunk_id"], parsed[3]["chunk_id"]);
+
+        assert_eq!(parsed[2]["chunk_level"], "parent");
+        assert_eq!(parsed[2]["prev_chunk_id"], parsed[0]["chunk_id"]);
+        assert!(parsed[2].get("next_chunk_id").is_none());
+
+        assert_eq!(parsed[3]["chunk_level"], "child");
+        assert_eq!(parsed[3]["parent_chunk_id"], parsed[2]["chunk_id"]);
+        assert_eq!(parsed[3]["prev_chunk_id"], parsed[1]["chunk_id"]);
+        assert!(parsed[3].get("next_chunk_id").is_none());
     }
 }

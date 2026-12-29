@@ -423,6 +423,73 @@ fn cli_outputs_json_and_jsonl_with_semantic_chunking() {
             .unwrap_or_default()
             .starts_with("[上下文：")
     );
+
+    // 7. --chunk-parent-tokens 单独使用或 <= --chunk-tokens 返回退出码 2
+    let bad_parent_only = Command::new(bin_path())
+        .args(["-", "--chunk-parent-tokens", "120"])
+        .output()
+        .expect("run chunk-parent-tokens without chunk-tokens");
+    assert_eq!(bad_parent_only.status.code(), Some(2));
+
+    let bad_parent_le = Command::new(bin_path())
+        .args(["-", "--chunk-tokens", "40", "--chunk-parent-tokens", "40"])
+        .output()
+        .expect("run chunk-parent-tokens <= chunk-tokens");
+    assert_eq!(bad_parent_le.status.code(), Some(2));
+
+    // 8. JSONL 父子块输出：保持 schema_version = 1，含 chunk_level / parent_chunk_id 与同层导航链
+    let long_html = format!(
+        "<h1>总览</h1><p>{}</p><h2>明细</h2><p>{}</p>",
+        "第一段用于验证父子块切分与同层导航链。".repeat(8),
+        "第二段用于验证子块引用父块哈希标识。".repeat(8),
+    );
+    let mut child_pc = Command::new(bin_path())
+        .args([
+            "-",
+            "--format",
+            "jsonl",
+            "--from",
+            "html",
+            "--chunk-tokens",
+            "50",
+            "--chunk-parent-tokens",
+            "160",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn markbrew parent-child");
+    child_pc
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(long_html.as_bytes())
+        .expect("write long_html");
+    let out_pc = child_pc.wait_with_output().expect("wait parent-child");
+    assert!(
+        out_pc.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_pc.stderr)
+    );
+    let pc_lines: Vec<serde_json::Value> = String::from_utf8_lossy(&out_pc.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid jsonl"))
+        .collect();
+    let parents: Vec<&serde_json::Value> = pc_lines
+        .iter()
+        .filter(|v| v["chunk_level"] == "parent")
+        .collect();
+    let children: Vec<&serde_json::Value> = pc_lines
+        .iter()
+        .filter(|v| v["chunk_level"] == "child")
+        .collect();
+    assert!(parents.len() >= 2);
+    assert!(children.len() > parents.len());
+    assert_eq!(pc_lines[0]["schema_version"], 1);
+    assert_eq!(parents[0]["next_chunk_id"], parents[1]["chunk_id"]);
+    assert_eq!(children[0]["parent_chunk_id"], parents[0]["chunk_id"]);
+    assert_eq!(children[0]["next_chunk_id"], children[1]["chunk_id"]);
 }
 
 #[test]

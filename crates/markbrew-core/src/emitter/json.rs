@@ -99,6 +99,8 @@ mod tests {
             token_count: Some(8),
             char_start: Some(0),
             char_end: Some(10),
+            chunk_level: None,
+            parent_index: None,
         }];
         let with_chunks = JsonEmitter::default()
             .emit(&doc, Some(&chunks), &report)
