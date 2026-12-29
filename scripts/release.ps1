@@ -7,13 +7,16 @@
   Use -Bump to update Cargo.toml workspace version and markbrew-core dependency pin.
   Use -Publish ONLY after explicit confirmation to create/push tag vX.Y.Z, watch release.yml,
   and verify published GitHub Release assets.
-  Add -UpgradeLocal with -Publish to run install.ps1 and verify `markbrew --version` after Release is live.
+  Use -VerifyOnly to resume watching an existing tag's release.yml run, print per-job durations,
+  and verify published assets (without creating or pushing tags).
+  Add -UpgradeLocal with -Publish or -VerifyOnly to run install.ps1 and verify `markbrew --version` after Release is live.
   This script never runs `git commit`, never pushes branches, and never enables external registry publishing.
 
 .EXAMPLE
   powershell -File scripts/release.ps1 -Version 0.4.0
   powershell -File scripts/release.ps1 -Version 0.4.0 -Bump
   powershell -File scripts/release.ps1 -Version 0.4.0 -Publish -UpgradeLocal
+  powershell -File scripts/release.ps1 -Version 0.4.0 -VerifyOnly -UpgradeLocal
 #>
 
 [CmdletBinding()]
@@ -23,6 +26,7 @@ param(
 
     [switch]$Bump,
     [switch]$Publish,
+    [switch]$VerifyOnly,
     [switch]$UpgradeLocal,
     [switch]$AllowDirty,
     [switch]$SkipCiCheck,
@@ -47,12 +51,183 @@ function Write-Fail([string]$Message) {
     Write-Host "[FAIL] $Message" -ForegroundColor Red
 }
 
-function Invoke-Git([string[]]$GitArgs) {
-    $output = & git @GitArgs 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        throw "git $($GitArgs -join ' ') failed: $($output -join [Environment]::NewLine)"
+function Invoke-NativeCapture([string]$FilePath, [string[]]$CommandArgs) {
+    # PowerShell 5.1 treats native stderr lines as ErrorRecord under $ErrorActionPreference = "Stop" when redirected via 2>&1.
+    $prevPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        $raw = & $FilePath @CommandArgs 2>&1
+        $exitCode = $LASTEXITCODE
     }
-    return ($output -join [Environment]::NewLine).Trim()
+    finally {
+        $ErrorActionPreference = $prevPreference
+    }
+    $lines = @($raw | ForEach-Object {
+        if ($_ -is [System.Management.Automation.ErrorRecord]) {
+            $_.Exception.Message
+        } else {
+            [string]$_
+        }
+    })
+    return [pscustomobject]@{
+        ExitCode = $exitCode
+        Output   = ($lines -join [Environment]::NewLine).Trim()
+    }
+}
+
+function Invoke-Git([string[]]$GitArgs) {
+    $res = Invoke-NativeCapture -FilePath "git" -CommandArgs $GitArgs
+    if ($res.ExitCode -ne 0) {
+        throw "git $($GitArgs -join ' ') failed (exit $($res.ExitCode)): $($res.Output)"
+    }
+    return $res.Output
+}
+
+function Format-Duration([double]$TotalSeconds) {
+    if ($TotalSeconds -lt 0) { return "n/a" }
+    $ts = [TimeSpan]::FromSeconds([Math]::Round($TotalSeconds))
+    if ($ts.TotalHours -ge 1) {
+        return "{0}h {1}m {2}s" -f [int][Math]::Floor($ts.TotalHours), $ts.Minutes, $ts.Seconds
+    }
+    if ($ts.TotalMinutes -ge 1) {
+        return "{0}m {1}s" -f [int][Math]::Floor($ts.TotalMinutes), $ts.Seconds
+    }
+    return "{0}s" -f $ts.Seconds
+}
+
+function Show-ReleaseJobTimings([string]$RunId) {
+    $res = Invoke-NativeCapture -FilePath "gh" -CommandArgs @(
+        "run", "view", $RunId, "--json", "jobs"
+    )
+    if ($res.ExitCode -ne 0 -or -not $res.Output) {
+        Write-WarnLine "Could not fetch job timings for release run $RunId."
+        return
+    }
+    try {
+        $data = $res.Output | ConvertFrom-Json
+        if (-not $data.jobs) { return }
+        Write-Host ""
+        Write-Host "Release job timings (run $RunId):" -ForegroundColor Cyan
+        foreach ($job in @($data.jobs)) {
+            $status = if ($job.conclusion) { $job.conclusion } else { $job.status }
+            $dur = "n/a"
+            if ($job.startedAt -and $job.completedAt) {
+                $start = [DateTimeOffset]::Parse([string]$job.startedAt)
+                $end = [DateTimeOffset]::Parse([string]$job.completedAt)
+                $dur = Format-Duration ($end - $start).TotalSeconds
+            }
+            Write-Host ("  - {0}: {1} ({2})" -f $job.name, $status, $dur)
+        }
+        Write-Host ""
+    }
+    catch {
+        Write-WarnLine "Failed to parse job timings JSON for run $RunId : $($_.Exception.Message)"
+    }
+}
+
+function Watch-And-VerifyRelease([string]$Tag, [string]$HeadSha, [bool]$RunUpgradeLocal, [string]$RepoRoot) {
+    $ghCmd = Get-Command gh -ErrorAction SilentlyContinue
+    if (-not $ghCmd) {
+        throw "gh CLI not found in PATH"
+    }
+
+    $ReleaseRunId = $null
+    for ($attempt = 1; $attempt -le 12; $attempt++) {
+        $listArgs = @("run", "list", "--workflow=release.yml", "--limit", "10", "--json", "databaseId,headBranch,headSha,status,conclusion")
+        if ($HeadSha) {
+            $listArgs = @("run", "list", "--workflow=release.yml", "--commit", $HeadSha, "--limit", "10", "--json", "databaseId,headBranch,headSha,status,conclusion")
+        }
+        $relRes = Invoke-NativeCapture -FilePath "gh" -CommandArgs $listArgs
+        if ($relRes.ExitCode -eq 0 -and $relRes.Output) {
+            $relRuns = @($relRes.Output | ConvertFrom-Json)
+            foreach ($r in $relRuns) {
+                if ($r.headBranch -eq $Tag) {
+                    $ReleaseRunId = [string]$r.databaseId
+                    break
+                }
+            }
+        }
+        if ($ReleaseRunId) { break }
+        Start-Sleep -Seconds 5
+    }
+
+    if (-not $ReleaseRunId) {
+        throw "Could not find triggered release.yml run for tag $Tag after 60s. Check GitHub Actions UI."
+    }
+
+    Write-Pass "Watching release.yml run $ReleaseRunId ..."
+    & gh run watch $ReleaseRunId --exit-status
+    $watchExit = $LASTEXITCODE
+    Show-ReleaseJobTimings -RunId $ReleaseRunId
+    if ($watchExit -ne 0) {
+        throw "Release workflow run $ReleaseRunId failed or was cancelled."
+    }
+    Write-Pass "Release workflow run $ReleaseRunId succeeded"
+
+    $viewRes = Invoke-NativeCapture -FilePath "gh" -CommandArgs @(
+        "release", "view", $Tag, "--json", "url,assets,isDraft,isPrerelease"
+    )
+    if ($viewRes.ExitCode -ne 0) {
+        throw "Failed to inspect GitHub Release $Tag : $($viewRes.Output)"
+    }
+    $release = $viewRes.Output | ConvertFrom-Json
+    $assetNames = @($release.assets | ForEach-Object { $_.name })
+
+    $RequiredPatterns = @(
+        "^SHA256SUMS\.txt$",
+        "^server\.json$",
+        "^markbrew-mcp-$Tag-.*\.mcpb$",
+        "^markbrew-$Tag-x86_64-unknown-linux-gnu\.tar\.gz$",
+        "^markbrew-slim-$Tag-x86_64-unknown-linux-gnu\.tar\.gz$",
+        "^markbrew-$Tag-x86_64-unknown-linux-musl\.tar\.gz$",
+        "^markbrew-slim-$Tag-x86_64-unknown-linux-musl\.tar\.gz$",
+        "^markbrew-$Tag-aarch64-unknown-linux-gnu\.tar\.gz$",
+        "^markbrew-slim-$Tag-aarch64-unknown-linux-gnu\.tar\.gz$",
+        "^markbrew-$Tag-x86_64-apple-darwin\.tar\.gz$",
+        "^markbrew-slim-$Tag-x86_64-apple-darwin\.tar\.gz$",
+        "^markbrew-$Tag-aarch64-apple-darwin\.tar\.gz$",
+        "^markbrew-slim-$Tag-aarch64-apple-darwin\.tar\.gz$",
+        "^markbrew-$Tag-x86_64-pc-windows-msvc\.zip$",
+        "^markbrew-slim-$Tag-x86_64-pc-windows-msvc\.zip$"
+    )
+    foreach ($pat in $RequiredPatterns) {
+        $matched = @($assetNames | Where-Object { $_ -match $pat })
+        if ($matched.Count -eq 0) {
+            throw "Release $Tag missing required asset matching '$pat'. Actual assets: $($assetNames -join ', ')"
+        }
+    }
+
+    $ExpectedAssetCount = 20
+    if ($assetNames.Count -ne $ExpectedAssetCount) {
+        throw "Release $Tag expected $ExpectedAssetCount assets, found $($assetNames.Count): $($assetNames -join ', ')"
+    }
+
+    $mcpbCount = @($assetNames | Where-Object { $_ -match "^markbrew-mcp-$Tag-.*\.mcpb$" }).Count
+    if ($mcpbCount -ne 6) {
+        throw "Release $Tag expected 6 .mcpb assets, found $mcpbCount."
+    }
+
+    if ($release.isDraft -or $release.isPrerelease) {
+        Write-WarnLine "Release $Tag flags: isDraft=$($release.isDraft), isPrerelease=$($release.isPrerelease)"
+    }
+
+    Write-Pass "Verified Release $Tag ($($assetNames.Count)/$ExpectedAssetCount assets, $mcpbCount .mcpb): $($release.url)"
+
+    if ($RunUpgradeLocal) {
+        $installScript = Join-Path $RepoRoot "install.ps1"
+        if (-not (Test-Path $installScript)) {
+            throw "install.ps1 not found at $installScript"
+        }
+        & powershell -ExecutionPolicy Bypass -File $installScript
+        if ($LASTEXITCODE -ne 0) {
+            throw "install.ps1 exited with code $LASTEXITCODE"
+        }
+        $verRes = Invoke-NativeCapture -FilePath "markbrew" -CommandArgs @("--version")
+        if ($verRes.ExitCode -ne 0) {
+            throw "markbrew --version failed after local upgrade: $($verRes.Output)"
+        }
+        Write-Pass "Local upgrade complete: $($verRes.Output)"
+    }
 }
 
 try {
@@ -65,9 +240,28 @@ try {
     }
     $Tag = "v$Normalized"
 
+    if ($Publish -and $VerifyOnly) {
+        throw "Parameters -Publish and -VerifyOnly are mutually exclusive."
+    }
+    if ($Bump -and ($Publish -or $VerifyOnly)) {
+        throw "Parameter -Bump cannot be combined with -Publish or -VerifyOnly."
+    }
+
     $RootCargoPath = Join-Path $RepoRoot "Cargo.toml"
     $CliCargoPath = Join-Path $RepoRoot "crates\markbrew-cli\Cargo.toml"
     $ChangelogPath = Join-Path $RepoRoot "CHANGELOG.md"
+
+    if ($VerifyOnly) {
+        $tagSha = ""
+        $lsRes = Invoke-NativeCapture -FilePath "git" -CommandArgs @("rev-list", "-n", "1", $Tag)
+        if ($lsRes.ExitCode -eq 0 -and $lsRes.Output) {
+            $tagSha = $lsRes.Output
+        }
+        Watch-And-VerifyRelease -Tag $Tag -HeadSha $tagSha -RunUpgradeLocal ([bool]$UpgradeLocal) -RepoRoot $RepoRoot
+        Write-Host ""
+        Write-Pass "Verify-only check for $Tag complete!"
+        exit 0
+    }
 
     if ($Bump) {
         $rootText = [System.IO.File]::ReadAllText($RootCargoPath, [System.Text.Encoding]::UTF8)
@@ -182,12 +376,14 @@ try {
             Write-Fail "gh CLI not found in PATH"
             $Failures.Add("gh CLI missing")
         } else {
-            $runsRaw = & gh run list --workflow=ci.yml --commit $HeadSha --limit 5 --json databaseId,status,conclusion,url 2>&1
-            if ($LASTEXITCODE -ne 0) {
-                Write-Fail "Failed to query CI runs via gh: $($runsRaw -join ' ')"
+            $runsRes = Invoke-NativeCapture -FilePath "gh" -CommandArgs @(
+                "run", "list", "--workflow=ci.yml", "--commit", $HeadSha, "--limit", "5", "--json", "databaseId,status,conclusion,url"
+            )
+            if ($runsRes.ExitCode -ne 0) {
+                Write-Fail "Failed to query CI runs via gh: $($runsRes.Output)"
                 $Failures.Add("gh run list failed")
             } else {
-                $runs = ($runsRaw -join [Environment]::NewLine) | ConvertFrom-Json
+                $runs = if ($runsRes.Output) { @($runsRes.Output | ConvertFrom-Json) } else { @() }
                 if (-not $runs -or $runs.Count -eq 0) {
                     Write-Fail "No CI run found for HEAD $ShortSha (if docs-only, paths-ignore skipped it; verify last code commit)"
                     $Failures.Add("No CI run for HEAD")
@@ -236,66 +432,7 @@ try {
     Invoke-Git @("push", "origin", $Tag) | Out-Null
     Write-Pass "Pushed tag $Tag to origin"
 
-    $ReleaseRunId = $null
-    for ($attempt = 1; $attempt -le 12; $attempt++) {
-        Start-Sleep -Seconds 5
-        $relRaw = & gh run list --workflow=release.yml --commit $HeadSha --limit 5 --json databaseId,headBranch,status,conclusion 2>&1
-        if ($LASTEXITCODE -eq 0) {
-            $relRuns = ($relRaw -join [Environment]::NewLine) | ConvertFrom-Json
-            foreach ($r in $relRuns) {
-                if ($r.headBranch -eq $Tag) {
-                    $ReleaseRunId = $r.databaseId
-                    break
-                }
-            }
-        }
-        if ($ReleaseRunId) { break }
-    }
-
-    if (-not $ReleaseRunId) {
-        throw "Could not find triggered release.yml run for tag $Tag after 60s. Check GitHub Actions UI."
-    }
-
-    Write-Pass "Watching release.yml run $ReleaseRunId ..."
-    & gh run watch $ReleaseRunId --exit-status
-    if ($LASTEXITCODE -ne 0) {
-        throw "Release workflow run $ReleaseRunId failed or was cancelled."
-    }
-    Write-Pass "Release workflow run $ReleaseRunId succeeded"
-
-    $viewRaw = & gh release view $Tag --json url,assets,isDraft,isPrerelease 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to inspect GitHub Release $Tag : $($viewRaw -join ' ')"
-    }
-    $release = ($viewRaw -join [Environment]::NewLine) | ConvertFrom-Json
-    $assetNames = @($release.assets | ForEach-Object { $_.name })
-
-    $RequiredPatterns = @(
-        "^SHA256SUMS\.txt$",
-        "^server\.json$",
-        "^markbrew-mcp-$Tag-.*\.mcpb$"
-    )
-    foreach ($pat in $RequiredPatterns) {
-        $matched = @($assetNames | Where-Object { $_ -match $pat })
-        if ($matched.Count -eq 0) {
-            throw "Release $Tag missing required asset matching '$pat'."
-        }
-    }
-
-    Write-Pass "Verified Release $Tag ($($assetNames.Count) assets): $($release.url)"
-
-    if ($UpgradeLocal) {
-        $installScript = Join-Path $RepoRoot "install.ps1"
-        if (-not (Test-Path $installScript)) {
-            throw "install.ps1 not found at $installScript"
-        }
-        & powershell -ExecutionPolicy Bypass -File $installScript
-        if ($LASTEXITCODE -ne 0) {
-            throw "install.ps1 exited with code $LASTEXITCODE"
-        }
-        $verOut = & markbrew --version 2>&1
-        Write-Pass "Local upgrade complete: $($verOut -join ' ')"
-    }
+    Watch-And-VerifyRelease -Tag $Tag -HeadSha $HeadSha -RunUpgradeLocal ([bool]$UpgradeLocal) -RepoRoot $RepoRoot
 
     Write-Host ""
     Write-Pass "Release $Tag complete! Remember to record the timestamp and Release URL in ROADMAP.md."
