@@ -15,6 +15,7 @@ repository = "https://github.com/usehaoV/markbrew"
 
 [workspace.dependencies]
 anyhow = "1"
+base64 = "0.23"
 calamine = "0.41"
 chardetng = "1"
 clap = { version = "4", features = ["derive"] }
@@ -29,6 +30,7 @@ pdf_oxide = { version = "0.3", default-features = false, features = ["legacy-cry
 quick-xml = "0.43"
 rayon = "1"
 rmcp = { version = "3.17", default-features = false, features = ["server", "macros", "transport-io"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -36,6 +38,7 @@ sha2 = "0.11"
 thiserror = "2"
 tiktoken-rs = "0.12"
 tokio = { version = "1", features = ["rt", "macros", "io-std"] }
+ureq = { version = "3.5", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [profile.release]

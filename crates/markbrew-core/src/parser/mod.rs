@@ -23,16 +23,18 @@ pub mod zip_guard;
 use crate::error::CoreError;
 use crate::ir::{Document, FormatKind};
 use crate::limits::Limits;
+use crate::ocr::PdfOcrOptions;
 use crate::traits::{FormatParser, ParseContext};
 
-/// 按已识别的格式与上下文分发到对应 `FormatParser` 并执行解析（PDF 可按页码范围过滤）。
-pub fn parse_by_format_with_context(
+/// 按已识别的格式与上下文分发到对应 `FormatParser` 并执行解析（PDF 可按页码范围与可选 OCR 路由处理）。
+pub fn parse_by_format_with_context_and_ocr(
     format: FormatKind,
     bytes: &[u8],
     source_name: &str,
     limits: &Limits,
     pages: Option<&[pdf::PageRange]>,
     ctx: &ParseContext,
+    ocr: Option<&PdfOcrOptions<'_>>,
 ) -> Result<Document, CoreError> {
     match format {
         FormatKind::Docx => docx::DocxParser.parse_with_context(bytes, source_name, limits, ctx),
@@ -41,7 +43,7 @@ pub fn parse_by_format_with_context(
         FormatKind::Epub => epub::EpubParser.parse_with_context(bytes, source_name, limits, ctx),
         FormatKind::Odt => odt::OdtParser.parse_with_context(bytes, source_name, limits, ctx),
         FormatKind::Pdf => {
-            pdf::parse_pdf_with_pages_and_context(bytes, source_name, limits, pages, ctx)
+            pdf::parse_pdf_with_pages_and_ocr(bytes, source_name, limits, pages, ctx, ocr)
         }
         FormatKind::Csv => csv::CsvParser.parse_with_context(bytes, source_name, limits, ctx),
         FormatKind::Html => html::HtmlParser.parse_with_context(bytes, source_name, limits, ctx),
@@ -55,6 +57,18 @@ pub fn parse_by_format_with_context(
         FormatKind::Log => log::LogParser.parse_with_context(bytes, source_name, limits, ctx),
         FormatKind::Txt => txt::TxtParser.parse_with_context(bytes, source_name, limits, ctx),
     }
+}
+
+/// 按已识别的格式与上下文分发到对应 `FormatParser` 并执行解析（PDF 可按页码范围过滤）。
+pub fn parse_by_format_with_context(
+    format: FormatKind,
+    bytes: &[u8],
+    source_name: &str,
+    limits: &Limits,
+    pages: Option<&[pdf::PageRange]>,
+    ctx: &ParseContext,
+) -> Result<Document, CoreError> {
+    parse_by_format_with_context_and_ocr(format, bytes, source_name, limits, pages, ctx, None)
 }
 
 /// 按已识别的格式分发到对应 `FormatParser` 并执行解析（PDF 可按页码范围过滤）。

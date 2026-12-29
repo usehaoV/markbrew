@@ -98,6 +98,8 @@ pub struct DocMeta {
     pub page_count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ocr_pages: Vec<usize>,
     pub warnings: Vec<String>,
 }
 
@@ -286,6 +288,7 @@ impl Document {
                 created_at: None,
                 page_count: None,
                 sha256: None,
+                ocr_pages: Vec::new(),
                 warnings: Vec::new(),
             },
             blocks: Vec::new(),

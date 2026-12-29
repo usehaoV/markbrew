@@ -2,6 +2,8 @@ mod batch;
 mod inspect_cmd;
 #[cfg(feature = "mcp")]
 mod mcp;
+#[cfg(feature = "ocr")]
+mod ocr;
 
 use std::fs;
 use std::io::{self, IsTerminal, Read};
@@ -12,8 +14,14 @@ use anyhow::{Context, Result};
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 use markbrew_core::{
-    CoreError, FormatKind, HiddenPolicy, Limits, PipelineOptions, PipelineOutput, TokenEncoding,
-    convert_bytes, convert_file,
+    CoreError, DEFAULT_OCR_CONCURRENCY, DEFAULT_OCR_MAX_PAGES, DEFAULT_OCR_MIN_CHARS, FormatKind,
+    HiddenPolicy, Limits, PipelineOptions, PipelineOutput, TokenEncoding, convert_bytes,
+    convert_file,
+};
+#[cfg(feature = "ocr")]
+use markbrew_core::{
+    PdfOcrOptions, convert_bytes_with_ocr, convert_file_with_ocr, parse_page_ranges,
+    plan_pdf_ocr_dry_run,
 };
 
 use crate::batch::{render_output, run_directory_batch, write_all_stdout_safe};
@@ -284,6 +292,46 @@ pub(crate) struct Cli {
     #[arg(long, default_value_t = 64, value_name = "MIB")]
     max_input_mb: usize,
 
+    /// 显式启用外部 OCR 路由的适配器名称（需启用 `ocr` feature，当前支持 `openai-compat`）
+    #[arg(long, value_name = "PROVIDER")]
+    ocr_provider: Option<String>,
+
+    /// 外部 OCR 服务端点基础 URL（如 `http://localhost:11434/v1` 或 `https://...`）
+    #[arg(long, value_name = "URL")]
+    ocr_base_url: Option<String>,
+
+    /// 外部 OCR 使用的模型名称
+    #[arg(long, value_name = "MODEL")]
+    ocr_model: Option<String>,
+
+    /// 读取 OCR API Key 的环境变量名（默认 `OPENAI_API_KEY`；本地无鉴权服务可留空）
+    #[arg(long, default_value = "OPENAI_API_KEY", value_name = "ENV")]
+    ocr_api_key_env: String,
+
+    /// 覆写内置 OCR 提示词
+    #[arg(long, value_name = "PROMPT")]
+    ocr_prompt: Option<String>,
+
+    /// 判定为扫描页的去空白字符数阈值（低于该值且含图像对象时触发 OCR）
+    #[arg(long, default_value_t = DEFAULT_OCR_MIN_CHARS, value_name = "CHARS")]
+    ocr_min_chars: usize,
+
+    /// 单次 PDF 允许 OCR 的最大扫描页数（默认 20，防止误烧费用）
+    #[arg(long, default_value_t = DEFAULT_OCR_MAX_PAGES, value_name = "PAGES")]
+    ocr_max_pages: usize,
+
+    /// OCR 结果本地缓存目录（默认使用系统用户缓存目录）
+    #[arg(long, value_name = "DIR")]
+    ocr_cache_dir: Option<PathBuf>,
+
+    /// 禁用 OCR 本地结果缓存
+    #[arg(long)]
+    no_ocr_cache: bool,
+
+    /// 仅预估 PDF 待 OCR 扫描页与图像体积，不发出任何网络请求
+    #[arg(long)]
+    ocr_dry_run: bool,
+
     /// 静默模式：抑制非致命告警输出到 stderr
     #[arg(short, long)]
     quiet: bool,
@@ -445,6 +493,12 @@ fn run(cli: &Cli) -> Result<()> {
     {
         let input_path = PathBuf::from(path_str);
         if input_path.is_dir() {
+            if cli.ocr_provider.is_some() || cli.ocr_dry_run {
+                return Err(CliUsageError(String::from(
+                    "当前版本外部 OCR 路由（`--ocr-provider` / `--ocr-dry-run`）仅支持单文件或标准输入模式。",
+                ))
+                .into());
+            }
             return run_directory_batch(cli, &input_path, &opts);
         }
     }
@@ -458,6 +512,18 @@ fn run(cli: &Cli) -> Result<()> {
             "`--output-dir` 仅适用于目录批处理；单文件或标准输入请使用 `-o / --output`。",
         ))
         .into());
+    }
+
+    if cli.ocr_dry_run {
+        return run_ocr_dry_run(cli, &opts);
+    }
+
+    if let Some(ref provider_raw) = cli.ocr_provider {
+        let output = run_with_ocr(cli, provider_raw, &opts)?;
+        let rendered = render_output(cli.format, &output, !cli.no_tables)?;
+        write_rendered(cli.output.as_deref(), &rendered)?;
+        print_diagnostics(cli, &resolved, &output);
+        return Ok(());
     }
 
     let output = match cli.input.as_deref() {
@@ -486,6 +552,120 @@ fn run(cli: &Cli) -> Result<()> {
     write_rendered(cli.output.as_deref(), &rendered)?;
     print_diagnostics(cli, &resolved, &output);
     Ok(())
+}
+
+fn run_ocr_dry_run(cli: &Cli, opts: &PipelineOptions) -> Result<()> {
+    #[cfg(feature = "ocr")]
+    {
+        let (source_name, bytes) = match cli.input.as_deref() {
+            Some("-") => (
+                String::from("stdin"),
+                read_stdin_limited(opts.limits.max_input_bytes)?,
+            ),
+            Some(path_str) => {
+                let path = PathBuf::from(path_str);
+                let data = fs::read(&path)
+                    .with_context(|| format!("读取输入文件失败：{}", path.display()))?;
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("untitled")
+                    .to_string();
+                (name, data)
+            }
+            None => {
+                if io::stdin().is_terminal() {
+                    return Err(CliUsageError(String::from(
+                        "未提供输入路径，且标准输入为交互终端。请传入 PDF 路径或通过管道输入。",
+                    ))
+                    .into());
+                }
+                (
+                    String::from("stdin"),
+                    read_stdin_limited(opts.limits.max_input_bytes)?,
+                )
+            }
+        };
+        let parsed_pages = match opts.pages.as_deref() {
+            Some(raw) => Some(parse_page_ranges(raw)?),
+            None => None,
+        };
+        let report = plan_pdf_ocr_dry_run(
+            &bytes,
+            &opts.limits,
+            parsed_pages.as_deref(),
+            cli.ocr_min_chars,
+        )?;
+        let text = ocr::format_dry_run_report(&source_name, &report);
+        write_rendered(cli.output.as_deref(), &text)?;
+        Ok(())
+    }
+    #[cfg(not(feature = "ocr"))]
+    {
+        let _ = (cli, opts);
+        Err(CliUsageError(String::from(
+            "当前二进制构建未启用 `ocr` 特性，请使用 `--features ocr` 重新编译后重试。",
+        ))
+        .into())
+    }
+}
+
+fn run_with_ocr(cli: &Cli, provider_raw: &str, opts: &PipelineOptions) -> Result<PipelineOutput> {
+    #[cfg(feature = "ocr")]
+    {
+        if cli.ocr_max_pages == 0 {
+            return Err(
+                CliUsageError(String::from("`--ocr-max-pages` 必须为大于 0 的正整数。")).into(),
+            );
+        }
+        let kind = ocr::OcrProviderKind::parse_label(provider_raw).map_err(CliUsageError)?;
+        let base_url = cli.ocr_base_url.as_deref().unwrap_or("");
+        let model = cli.ocr_model.as_deref().unwrap_or("");
+        let provider = ocr::build_provider(
+            kind,
+            base_url,
+            model,
+            &cli.ocr_api_key_env,
+            cli.ocr_prompt.as_deref(),
+            cli.ocr_cache_dir.as_ref(),
+            cli.no_ocr_cache,
+        )?;
+        let ocr_opts = PdfOcrOptions {
+            min_chars: cli.ocr_min_chars,
+            max_pages: cli.ocr_max_pages,
+            concurrency: DEFAULT_OCR_CONCURRENCY,
+            provider: &provider,
+        };
+        match cli.input.as_deref() {
+            Some("-") => {
+                let bytes = read_stdin_limited(opts.limits.max_input_bytes)?;
+                convert_bytes_with_ocr("stdin", &bytes, opts, Some(&ocr_opts)).map_err(Into::into)
+            }
+            Some(path_str) => {
+                let path = PathBuf::from(path_str);
+                convert_file_with_ocr(&path, opts, Some(&ocr_opts))
+                    .with_context(|| format!("处理输入文件失败：{}", path.display()))
+            }
+            None => {
+                if io::stdin().is_terminal() {
+                    return Err(CliUsageError(String::from(
+                        "未提供输入路径，且标准输入为交互终端。请传入 PDF 路径、`-` 或通过管道输入。",
+                    ))
+                    .into());
+                }
+                let bytes = read_stdin_limited(opts.limits.max_input_bytes)?;
+                convert_bytes_with_ocr("stdin", &bytes, opts, Some(&ocr_opts)).map_err(Into::into)
+            }
+        }
+    }
+    #[cfg(not(feature = "ocr"))]
+    {
+        let _ = (cli, provider_raw, opts, DEFAULT_OCR_CONCURRENCY);
+        Err(CliUsageError(String::from(
+            "当前二进制构建未启用 `ocr` 特性，请使用 `--features ocr` 重新编译后重试。",
+        ))
+        .into())
+    }
 }
 
 fn run_completions(args: &CompletionsArgs) -> Result<()> {

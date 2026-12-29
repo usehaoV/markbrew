@@ -1,6 +1,9 @@
 use crate::error::CoreError;
 use crate::ir::Document;
 use crate::limits::Limits;
+#[cfg(feature = "pdf")]
+use crate::ocr::{OcrDryRunPage, OcrPageImage, OcrPageRequest};
+use crate::ocr::{OcrDryRunReport, PdfOcrOptions};
 use crate::traits::{FormatParser, ParseContext};
 
 #[cfg(feature = "pdf")]
@@ -117,7 +120,159 @@ pub fn parse_pdf_with_pages_and_context(
     pages: Option<&[PageRange]>,
     ctx: &ParseContext,
 ) -> Result<Document, CoreError> {
-    parse_pdf_impl(bytes, source_name, limits, pages, ctx)
+    parse_pdf_with_pages_and_ocr(bytes, source_name, limits, pages, ctx, None)
+}
+
+/// 按可选页码范围、可见性上下文与外部 OCR 路由器解析 PDF 文档。
+pub fn parse_pdf_with_pages_and_ocr(
+    bytes: &[u8],
+    source_name: &str,
+    limits: &Limits,
+    pages: Option<&[PageRange]>,
+    ctx: &ParseContext,
+    ocr: Option<&PdfOcrOptions<'_>>,
+) -> Result<Document, CoreError> {
+    parse_pdf_impl(bytes, source_name, limits, pages, ctx, ocr)
+}
+
+/// 离线预估 PDF 中将被外部 OCR 路由命中的扫描页与待发送图像体积（不发出任何网络请求）。
+pub fn plan_pdf_ocr_dry_run(
+    bytes: &[u8],
+    limits: &Limits,
+    pages: Option<&[PageRange]>,
+    min_chars: usize,
+) -> Result<OcrDryRunReport, CoreError> {
+    plan_pdf_ocr_dry_run_impl(bytes, limits, pages, min_chars)
+}
+
+#[cfg(feature = "pdf")]
+enum PageDraft {
+    Text { page_idx: usize, trimmed_md: String },
+    Ocr { page_idx: usize, markdown: String },
+}
+
+#[cfg(feature = "pdf")]
+fn extract_main_page_image(
+    pdf_doc: &pdf_oxide::PdfDocument,
+    page_idx: usize,
+) -> Result<Option<OcrPageImage>, CoreError> {
+    use pdf_oxide::extractors::images::PdfFilter;
+
+    let handles = pdf_doc
+        .page_image_handles(page_idx)
+        .map_err(map_pdf_error)?;
+    let Some(best) = handles
+        .into_iter()
+        .filter(|h| h.width > 0 && h.height > 0)
+        .max_by_key(|h| u64::from(h.width).saturating_mul(u64::from(h.height)))
+    else {
+        return Ok(None);
+    };
+
+    // 单纯 RGB/灰度 JPEG 且无遮罩/自定义 Decode 数组时直接透传原始字节，避免无谓解码重编码
+    let can_passthrough_jpeg = !best.has_smask
+        && !best.has_mask
+        && !best.image_mask
+        && best.decode_array.is_none()
+        && best.color_space.components() != 4;
+    if can_passthrough_jpeg
+        && let Ok(encoded) = best.encoded_bytes()
+        && matches!(encoded.codec, Some(PdfFilter::DCTDecode))
+        && encoded.data.starts_with(&[0xFF, 0xD8, 0xFF])
+    {
+        return Ok(Some(OcrPageImage {
+            page_index: page_idx,
+            width: best.width,
+            height: best.height,
+            mime_type: "image/jpeg",
+            bytes: encoded.data,
+        }));
+    }
+
+    let decoded = best.decode().map_err(map_pdf_error)?;
+    let png_bytes = decoded.to_png_bytes().map_err(map_pdf_error)?;
+    Ok(Some(OcrPageImage {
+        page_index: page_idx,
+        width: decoded.width(),
+        height: decoded.height(),
+        mime_type: "image/png",
+        bytes: png_bytes,
+    }))
+}
+
+#[cfg(feature = "pdf")]
+fn page_has_usable_image(pdf_doc: &pdf_oxide::PdfDocument, page_idx: usize) -> bool {
+    pdf_doc
+        .page_image_handles(page_idx)
+        .map(|handles| handles.iter().any(|h| h.width > 0 && h.height > 0))
+        .unwrap_or(false)
+}
+
+#[cfg(feature = "pdf")]
+fn run_ocr_requests_concurrent(
+    requests: Vec<OcrPageRequest>,
+    provider: &dyn crate::ocr::OcrProvider,
+    concurrency: usize,
+) -> Result<Vec<(usize, String)>, CoreError> {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
+    let workers = concurrency.clamp(1, 8).min(requests.len());
+    if workers == 1 {
+        let mut results = Vec::with_capacity(requests.len());
+        for req in requests {
+            let page_idx = req.image.page_index;
+            let md = provider.recognize_page(&req)?;
+            results.push((page_idx, md));
+        }
+        return Ok(results);
+    }
+
+    let queue = Mutex::new(requests.into_iter());
+    let results: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
+    let first_err: Mutex<Option<CoreError>> = Mutex::new(None);
+    let aborted = AtomicBool::new(false);
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    if aborted.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let next = queue.lock().ok().and_then(|mut it| it.next());
+                    let Some(req) = next else {
+                        break;
+                    };
+                    let page_idx = req.image.page_index;
+                    match provider.recognize_page(&req) {
+                        Ok(md) => {
+                            if let Ok(mut out) = results.lock() {
+                                out.push((page_idx, md));
+                            }
+                        }
+                        Err(err) => {
+                            aborted.store(true, Ordering::Relaxed);
+                            if let Ok(mut slot) = first_err.lock()
+                                && slot.is_none()
+                            {
+                                *slot = Some(err);
+                            }
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(err) = first_err.into_inner().unwrap_or(None) {
+        return Err(err);
+    }
+    Ok(results.into_inner().unwrap_or_default())
 }
 
 #[cfg(feature = "pdf")]
@@ -127,7 +282,10 @@ fn parse_pdf_impl(
     limits: &Limits,
     pages: Option<&[PageRange]>,
     ctx: &ParseContext,
+    ocr: Option<&PdfOcrOptions<'_>>,
 ) -> Result<Document, CoreError> {
+    use std::collections::HashMap;
+
     use pdf_oxide::PdfDocument;
 
     if bytes.is_empty() {
@@ -182,6 +340,9 @@ fn parse_pdf_impl(
     let mut clipped_warned = false;
     let mut span_audit_error_warned = false;
     let show_page_headers = total_pages > 1 || selected_indices.len() > 1;
+    let mut page_texts: Vec<(usize, String, usize)> = Vec::with_capacity(selected_indices.len());
+    let mut ocr_candidates: Vec<usize> = Vec::new();
+    let mut no_image_low_text_pages: Vec<usize> = Vec::new();
 
     for page_idx in selected_indices {
         match pdf_doc.extract_spans(page_idx) {
@@ -215,12 +376,89 @@ fn parse_pdf_impl(
         let page_md = pdf_doc
             .to_markdown(page_idx, &Default::default())
             .map_err(map_pdf_error)?;
-        let trimmed = page_md.trim();
-        if trimmed.is_empty() {
-            continue;
+        let trimmed = page_md.trim().to_string();
+        let non_ws_chars = trimmed.chars().filter(|c| !c.is_whitespace()).count();
+
+        if let Some(ocr_opts) = ocr
+            && non_ws_chars < ocr_opts.min_chars
+        {
+            if page_has_usable_image(&pdf_doc, page_idx) {
+                ocr_candidates.push(page_idx);
+            } else if non_ws_chars == 0 {
+                no_image_low_text_pages.push(page_idx + 1);
+            }
+        }
+        page_texts.push((page_idx, trimmed, non_ws_chars));
+    }
+
+    let mut ocr_results_map: HashMap<usize, String> = HashMap::new();
+    if let Some(ocr_opts) = ocr {
+        if ocr_candidates.len() > ocr_opts.max_pages {
+            return Err(CoreError::InvalidOption(format!(
+                "待 OCR 扫描页共 {} 页，超过安全上限 `--ocr-max-pages {}`；如确认继续，请显式传入 `--ocr-max-pages {}` 或用 `--pages` 缩小范围。",
+                ocr_candidates.len(),
+                ocr_opts.max_pages,
+                ocr_candidates.len()
+            )));
         }
 
-        extracted_text_chars += trimmed.chars().filter(|c| !c.is_whitespace()).count();
+        if !ocr_candidates.is_empty() {
+            let sha = crate::text::sha256_hex(bytes);
+            let mut requests = Vec::with_capacity(ocr_candidates.len());
+            for page_idx in ocr_candidates {
+                match extract_main_page_image(&pdf_doc, page_idx)? {
+                    Some(image) => {
+                        requests.push(OcrPageRequest {
+                            page_number: page_idx + 1,
+                            doc_sha256: sha.clone(),
+                            image,
+                        });
+                    }
+                    None => {
+                        no_image_low_text_pages.push(page_idx + 1);
+                    }
+                }
+            }
+
+            if !requests.is_empty() {
+                let results =
+                    run_ocr_requests_concurrent(requests, ocr_opts.provider, ocr_opts.concurrency)?;
+                for (page_idx, md) in results {
+                    ocr_results_map.insert(page_idx, md);
+                }
+            }
+        }
+    }
+
+    let mut ocr_used_pages: Vec<usize> = Vec::new();
+    let mut drafts: Vec<PageDraft> = Vec::with_capacity(page_texts.len());
+    for (page_idx, trimmed, _non_ws_chars) in page_texts {
+        if let Some(ocr_md) = ocr_results_map.remove(&page_idx) {
+            ocr_used_pages.push(page_idx + 1);
+            let ocr_trimmed = ocr_md.trim().to_string();
+            if !ocr_trimmed.is_empty() {
+                drafts.push(PageDraft::Ocr {
+                    page_idx,
+                    markdown: ocr_trimmed,
+                });
+            }
+        } else if !trimmed.is_empty() {
+            drafts.push(PageDraft::Text {
+                page_idx,
+                trimmed_md: trimmed,
+            });
+        }
+    }
+
+    for draft in drafts {
+        let (page_idx, md_for_blocks, is_ocr) = match draft {
+            PageDraft::Text {
+                page_idx,
+                trimmed_md,
+            } => (page_idx, trimmed_md, false),
+            PageDraft::Ocr { page_idx, markdown } => (page_idx, markdown, true),
+        };
+        extracted_text_chars += md_for_blocks.chars().filter(|c| !c.is_whitespace()).count();
         non_empty_pages += 1;
 
         if show_page_headers {
@@ -229,13 +467,13 @@ fn parse_pdf_impl(
             });
         }
 
-        let cleaned_md = if total_pages > 1 {
-            strip_trailing_glued_page_number_fence(trimmed, page_idx + 1, total_pages)
+        let cleaned_md = if !is_ocr && total_pages > 1 {
+            strip_trailing_glued_page_number_fence(&md_for_blocks, page_idx + 1, total_pages)
         } else {
-            trimmed
+            md_for_blocks.as_str()
         };
         let mut page_blocks = markdown_to_blocks(cleaned_md);
-        if total_pages > 1 {
+        if !is_ocr && total_pages > 1 {
             strip_edge_page_number_blocks(&mut page_blocks, page_idx + 1, total_pages);
         }
         demote_sentence_like_headings(&mut page_blocks);
@@ -273,6 +511,35 @@ fn parse_pdf_impl(
         }
     }
 
+    if !no_image_low_text_pages.is_empty() {
+        let joined = no_image_low_text_pages
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        doc.meta.warnings.push(format!(
+            "PDF 第 {joined} 页无可提取文字且未检测到内嵌图像（可能是空白页或纯矢量扫描页），如需识别请先用外部 `pdftoppm` 渲染为图片。"
+        ));
+    }
+
+    if !ocr_used_pages.is_empty()
+        && let Some(ocr_opts) = ocr
+    {
+        ocr_used_pages.sort_unstable();
+        let joined = ocr_used_pages
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        doc.meta.warnings.push(format!(
+            "OCR 已识别 {} 页（第 {joined} 页，provider={}，model={}）。",
+            ocr_used_pages.len(),
+            ocr_opts.provider.name(),
+            ocr_opts.provider.model()
+        ));
+        doc.meta.ocr_pages = ocr_used_pages;
+    }
+
     if extracted_text_chars == 0 {
         return Err(CoreError::NeedsOcr {
             pages: total_pages,
@@ -284,6 +551,125 @@ fn parse_pdf_impl(
 
     doc.meta.section_count = non_empty_pages;
     Ok(doc)
+}
+
+#[cfg(feature = "pdf")]
+fn plan_pdf_ocr_dry_run_impl(
+    bytes: &[u8],
+    limits: &Limits,
+    pages: Option<&[PageRange]>,
+    min_chars: usize,
+) -> Result<OcrDryRunReport, CoreError> {
+    use pdf_oxide::PdfDocument;
+
+    if bytes.is_empty() {
+        return Err(CoreError::EmptyInput);
+    }
+    if bytes.len() > limits.max_input_bytes {
+        return Err(CoreError::InputTooLarge {
+            limit: limits.max_input_bytes,
+            actual: bytes.len(),
+        });
+    }
+    if !is_pdf_magic(bytes) {
+        return Err(CoreError::InvalidMagic {
+            expected: "PDF (%PDF-)",
+            detail: String::from("文件头缺少 %PDF- 魔数，不是有效的 PDF 文档。"),
+        });
+    }
+
+    let pdf_doc = PdfDocument::from_bytes(bytes.to_vec()).map_err(map_pdf_error)?;
+    let total_pages = pdf_doc.page_count().map_err(map_pdf_error)?;
+    if total_pages == 0 {
+        return Err(CoreError::ParseError {
+            format: "PDF",
+            detail: String::from("PDF 结构损坏或不包含任何有效页面（0 页）。"),
+        });
+    }
+
+    let mut warnings = Vec::new();
+    let selected_indices = resolve_page_indices(total_pages, pages, &mut warnings)?;
+    let mut report = OcrDryRunReport {
+        total_pages,
+        selected_pages: selected_indices.len(),
+        ..OcrDryRunReport::default()
+    };
+
+    for page_idx in selected_indices {
+        let page_md = pdf_doc
+            .to_markdown(page_idx, &Default::default())
+            .map_err(map_pdf_error)?;
+        let text_chars = page_md.chars().filter(|c| !c.is_whitespace()).count();
+        if text_chars >= min_chars {
+            report.text_pages += 1;
+            continue;
+        }
+
+        if !page_has_usable_image(&pdf_doc, page_idx) {
+            report.skipped_no_image_pages += 1;
+            report.pages.push(OcrDryRunPage {
+                page_number: page_idx + 1,
+                text_chars,
+                has_image: false,
+                width: 0,
+                height: 0,
+                mime_type: "",
+                image_bytes: 0,
+                status: "no_image",
+                note: Some(String::from(
+                    "无内嵌图像（可能是空白页或矢量扫描页，可改用外部 pdftoppm）",
+                )),
+            });
+            continue;
+        }
+
+        match extract_main_page_image(&pdf_doc, page_idx) {
+            Ok(Some(img)) => {
+                report.scanned_pages += 1;
+                report.total_image_bytes = report.total_image_bytes.saturating_add(img.bytes.len());
+                report.pages.push(OcrDryRunPage {
+                    page_number: page_idx + 1,
+                    text_chars,
+                    has_image: true,
+                    width: img.width,
+                    height: img.height,
+                    mime_type: img.mime_type,
+                    image_bytes: img.bytes.len(),
+                    status: "ready",
+                    note: None,
+                });
+            }
+            Ok(None) => {
+                report.skipped_no_image_pages += 1;
+                report.pages.push(OcrDryRunPage {
+                    page_number: page_idx + 1,
+                    text_chars,
+                    has_image: false,
+                    width: 0,
+                    height: 0,
+                    mime_type: "",
+                    image_bytes: 0,
+                    status: "no_image",
+                    note: None,
+                });
+            }
+            Err(err) => {
+                report.pages.push(OcrDryRunPage {
+                    page_number: page_idx + 1,
+                    text_chars,
+                    has_image: true,
+                    width: 0,
+                    height: 0,
+                    mime_type: "",
+                    image_bytes: 0,
+                    status: "extract_failed",
+                    note: Some(err.to_string()),
+                });
+            }
+        }
+    }
+
+    Ok(report)
 }
 
 /// 清理 `pdf_oxide` 将正文末尾加粗标记与等宽页码开围栏黏连的尾部残留
@@ -682,7 +1068,23 @@ fn parse_pdf_impl(
     _limits: &Limits,
     _pages: Option<&[PageRange]>,
     _ctx: &ParseContext,
+    _ocr: Option<&PdfOcrOptions<'_>>,
 ) -> Result<Document, CoreError> {
+    Err(CoreError::UnsupportedFormat {
+        format: String::from("PDF"),
+        hint: String::from(
+            "当前构建未启用 pdf 特性，请使用默认构建或添加 `--features pdf` 重新编译。",
+        ),
+    })
+}
+
+#[cfg(not(feature = "pdf"))]
+fn plan_pdf_ocr_dry_run_impl(
+    _bytes: &[u8],
+    _limits: &Limits,
+    _pages: Option<&[PageRange]>,
+    _min_chars: usize,
+) -> Result<OcrDryRunReport, CoreError> {
     Err(CoreError::UnsupportedFormat {
         format: String::from("PDF"),
         hint: String::from(

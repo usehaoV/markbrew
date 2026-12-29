@@ -5,6 +5,7 @@ pub mod hidden;
 pub mod inspect;
 pub mod ir;
 pub mod limits;
+pub mod ocr;
 pub mod parser;
 pub mod pipeline;
 pub mod sniffer;
@@ -29,8 +30,15 @@ pub use ir::{
     RedactionFinding, RedactionReport, TokenReport,
 };
 pub use limits::Limits;
-pub use parser::pdf::{PageRange, parse_page_ranges};
-pub use pipeline::{PipelineOptions, PipelineOutput, convert_bytes, convert_file};
+pub use ocr::{
+    DEFAULT_OCR_CONCURRENCY, DEFAULT_OCR_MAX_PAGES, DEFAULT_OCR_MIN_CHARS, OcrDryRunPage,
+    OcrDryRunReport, OcrPageImage, OcrPageRequest, OcrProvider, PdfOcrOptions,
+};
+pub use parser::pdf::{PageRange, parse_page_ranges, plan_pdf_ocr_dry_run};
+pub use pipeline::{
+    PipelineOptions, PipelineOutput, convert_bytes, convert_bytes_with_ocr, convert_file,
+    convert_file_with_ocr,
+};
 pub use tokens::{TokenEncoding, count_tokens_for_chunking, meter_tokens};
 pub use traits::{Emitter, FormatParser, ParseContext, TransformPass};
 pub use transform::cn_format::{CnFormatOptions, CnFormatPass, format_chinese_text};

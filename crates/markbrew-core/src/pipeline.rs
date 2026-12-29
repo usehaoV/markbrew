@@ -8,7 +8,8 @@ use crate::error::CoreError;
 use crate::hidden::{build_hidden_blocked_error, should_fail_on_hidden, summarize_hidden};
 use crate::ir::{Chunk, Document, FormatKind, HiddenPolicy, PipelineReport};
 use crate::limits::Limits;
-use crate::parser::parse_by_format_with_context;
+use crate::ocr::PdfOcrOptions;
+use crate::parser::parse_by_format_with_context_and_ocr;
 use crate::parser::pdf::parse_page_ranges;
 use crate::sniffer::detect_format;
 use crate::text::sha256_hex;
@@ -73,11 +74,21 @@ pub struct PipelineOutput {
     pub report: PipelineReport,
 }
 
-/// 从内存字节流运行完整离线转换与净化管道。
+/// 从内存字节流运行完整离线转换与净化管道（未挂载外部 OCR 路由器）。
 pub fn convert_bytes(
     source_name: &str,
     bytes: &[u8],
     opts: &PipelineOptions,
+) -> Result<PipelineOutput, CoreError> {
+    convert_bytes_with_ocr(source_name, bytes, opts, None)
+}
+
+/// 从内存字节流运行完整转换与净化管道（可显式传入外部 OCR 路由器，默认不启用）。
+pub fn convert_bytes_with_ocr(
+    source_name: &str,
+    bytes: &[u8],
+    opts: &PipelineOptions,
+    ocr: Option<&PdfOcrOptions<'_>>,
 ) -> Result<PipelineOutput, CoreError> {
     if bytes.is_empty() {
         return Err(CoreError::EmptyInput);
@@ -105,13 +116,14 @@ pub fn convert_bytes(
         capture_hidden_preview: opts.show_hidden,
         exclude_notes: opts.exclude_notes,
     };
-    let mut doc = parse_by_format_with_context(
+    let mut doc = parse_by_format_with_context_and_ocr(
         format,
         bytes,
         source_name,
         &opts.limits,
         parsed_pages.as_deref(),
         &parse_ctx,
+        ocr,
     )?;
     doc.meta.sha256 = Some(sha256_hex(bytes));
     let mut report = PipelineReport::default();
@@ -198,6 +210,15 @@ pub fn convert_bytes(
 
 /// 读取本地文件并执行完整离线转换与净化管道。
 pub fn convert_file(path: &Path, opts: &PipelineOptions) -> Result<PipelineOutput, CoreError> {
+    convert_file_with_ocr(path, opts, None)
+}
+
+/// 读取本地文件并执行完整转换与净化管道（可显式传入外部 OCR 路由器）。
+pub fn convert_file_with_ocr(
+    path: &Path,
+    opts: &PipelineOptions,
+    ocr: Option<&PdfOcrOptions<'_>>,
+) -> Result<PipelineOutput, CoreError> {
     let meta = fs::metadata(path)?;
     if meta.len() > opts.limits.max_input_bytes as u64 {
         return Err(CoreError::InputTooLarge {
@@ -210,7 +231,7 @@ pub fn convert_file(path: &Path, opts: &PipelineOptions) -> Result<PipelineOutpu
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("untitled");
-    convert_bytes(source_name, &bytes, opts)
+    convert_bytes_with_ocr(source_name, &bytes, opts, ocr)
 }
 
 #[cfg(test)]
