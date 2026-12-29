@@ -6,7 +6,7 @@ Pour in messy docs. Brew pure Markdown for LLMs.
 
 `markbrew` is a pure-Rust, single-binary document-to-Markdown CLI and `stdio` MCP Server with **zero Python** and **zero ONNX** dependencies. It converts office documents, PDFs, web pages, emails, and structured text offline into clean, redacted, token-efficient Markdown, JSON, or JSONL.
 
-> Status: `v0.3.0` -- **13 offline formats** supported (`.docx`, `.xlsx`, `.pptx`, `.epub`, `.odt`, `.pdf`, `.csv`, `.html`, `.json`, `.xml`, `.eml`, `.rtf`, `.txt`), with Human-View hidden-content isolation enabled by default.
+> Status: `v0.4.0` -- **13 offline formats** supported (`.docx`, `.xlsx`, `.pptx`, `.epub`, `.odt`, `.pdf`, `.csv`, `.html`, `.json`, `.xml`, `.eml`, `.rtf`, `.txt`), with Human-View hidden-content isolation and DOCX OMML-to-LaTeX math enabled by default.
 
 ## Pipeline at a Glance
 
@@ -28,7 +28,7 @@ flowchart LR
 
 | Category | Formats (aliases) | Key Highlights |
 | :--- | :--- | :--- |
-| Office & E-books | `.docx` / `.xlsx` / `.pptx` / `.epub` / `.odt` | ZIP magic & bomb preflight, PPTX slide order + notes, EPUB OPF `spine` order, ODT empty trailing column trim |
+| Office & E-books | `.docx` / `.xlsx` / `.pptx` / `.epub` / `.odt` | ZIP magic & bomb preflight, DOCX OMML-to-LaTeX math (`$...$`/`$$...$$`), PPTX slide order + notes, EPUB OPF `spine` order, ODT empty trailing column trim |
 | PDF | Text-layer `.pdf` (optional `pdf` feature) | `--pages` range extraction, multi-column & tables, scanned-PDF detection returning exit code `4` |
 | Tables & Web | `.csv` (`.tsv`) / `.html` (`.htm`) | Delimiter detection, script/style stripping, `title` / `author` metadata extraction |
 | Structured & Text | `.json` / `.xml` / `.eml` / `.rtf` / `.txt` (`.md`) | Flat JSON arrays to tables, comment-stripped XML code blocks, EML folding/MIME/attachments, RTF GBK/`\uN`, GBK/GB18030/Big5 auto-decode |

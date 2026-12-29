@@ -9,34 +9,46 @@ permissions:
 
 jobs:
   build:
-    name: Build (${{ matrix.target }})
+    name: Build (${{ matrix.label }})
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
+          - label: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            targets: x86_64-unknown-linux-gnu
+            rustup_targets: x86_64-unknown-linux-gnu
+            cache_key: release-x86_64-unknown-linux-gnu
             ext: tar.gz
             bin: markbrew
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
+          - label: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            targets: x86_64-unknown-linux-musl
+            rustup_targets: x86_64-unknown-linux-musl
+            cache_key: release-x86_64-unknown-linux-musl
             ext: tar.gz
             bin: markbrew
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
+          - label: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            targets: aarch64-unknown-linux-gnu
+            rustup_targets: aarch64-unknown-linux-gnu
+            cache_key: release-aarch64-unknown-linux-gnu
             ext: tar.gz
             bin: markbrew
-          # Cross-compile pure-Rust arm64 on macos-15-intel to avoid congested macos-latest ARM64 queue.
-          - os: macos-15-intel
-            target: aarch64-apple-darwin
+          # Build both macOS targets in one macos-15-intel job to share host proc-macro cache and avoid runner queue contention.
+          - label: macos-darwin
+            os: macos-15-intel
+            targets: x86_64-apple-darwin aarch64-apple-darwin
+            rustup_targets: x86_64-apple-darwin,aarch64-apple-darwin
+            cache_key: release-macos-dual
             ext: tar.gz
             bin: markbrew
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            ext: tar.gz
-            bin: markbrew
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
+          - label: x86_64-pc-windows-msvc
+            os: windows-latest
+            targets: x86_64-pc-windows-msvc
+            rustup_targets: x86_64-pc-windows-msvc
+            cache_key: release-x86_64-pc-windows-msvc
             ext: zip
             bin: markbrew.exe
     runs-on: ${{ matrix.os }}
@@ -44,74 +56,81 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install musl toolchain
-        if: matrix.target == 'x86_64-unknown-linux-musl'
+        if: matrix.targets == 'x86_64-unknown-linux-musl'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.rustup_targets }}
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.target }}
+          key: ${{ matrix.cache_key }}
 
-      - name: Build default binary
-        run: cargo build --release -p markbrew --target ${{ matrix.target }}
-
-      - name: Package default binary (Unix)
+      - name: Build and package binaries (Unix)
         if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p dist stage-default
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" stage-default/
-          cp LICENSE README.md README.en.md stage-default/
-          tar -czf "dist/markbrew-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz" -C stage-default .
-          python3 scripts/build_mcpb.py \
-            --binary "target/${{ matrix.target }}/release/${{ matrix.bin }}" \
-            --version "${GITHUB_REF_NAME}" \
-            --target "${{ matrix.target }}" \
-            --out-dir dist
+          mkdir -p dist
+          for target in ${{ matrix.targets }}; do
+            cargo build --release -p markbrew --target "${target}"
+            stage_default="stage-default-${target}"
+            rm -rf "${stage_default}"
+            mkdir -p "${stage_default}"
+            cp "target/${target}/release/${{ matrix.bin }}" "${stage_default}/"
+            cp LICENSE README.md README.en.md "${stage_default}/"
+            tar -czf "dist/markbrew-${GITHUB_REF_NAME}-${target}.tar.gz" -C "${stage_default}" .
+            python3 scripts/build_mcpb.py \
+              --binary "target/${target}/release/${{ matrix.bin }}" \
+              --version "${GITHUB_REF_NAME}" \
+              --target "${target}" \
+              --out-dir dist
 
-      - name: Package default binary (Windows)
+            cargo build --release -p markbrew --no-default-features --target "${target}"
+            stage_slim="stage-slim-${target}"
+            rm -rf "${stage_slim}"
+            mkdir -p "${stage_slim}"
+            cp "target/${target}/release/${{ matrix.bin }}" "${stage_slim}/"
+            cp LICENSE README.md README.en.md "${stage_slim}/"
+            tar -czf "dist/markbrew-slim-${GITHUB_REF_NAME}-${target}.tar.gz" -C "${stage_slim}" .
+          done
+
+      - name: Build and package binaries (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist, stage-default | Out-Null
-          Copy-Item "target\${{ matrix.target }}\release\${{ matrix.bin }}" stage-default\
-          Copy-Item LICENSE, README.md, README.en.md stage-default\
-          Compress-Archive -Path stage-default\* -DestinationPath "dist\markbrew-$env:GITHUB_REF_NAME-${{ matrix.target }}.zip"
-          python scripts/build_mcpb.py `
-            --binary "target\${{ matrix.target }}\release\${{ matrix.bin }}" `
-            --version "$env:GITHUB_REF_NAME" `
-            --target "${{ matrix.target }}" `
-            --out-dir dist
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          foreach ($target in "${{ matrix.targets }}".Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)) {
+            cargo build --release -p markbrew --target $target
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $stageDefault = "stage-default-$target"
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $stageDefault
+            New-Item -ItemType Directory -Force -Path $stageDefault | Out-Null
+            Copy-Item "target\$target\release\${{ matrix.bin }}" "$stageDefault\"
+            Copy-Item LICENSE, README.md, README.en.md "$stageDefault\"
+            Compress-Archive -Path "$stageDefault\*" -DestinationPath "dist\markbrew-$env:GITHUB_REF_NAME-$target.zip" -Force
+            python scripts/build_mcpb.py `
+              --binary "target\$target\release\${{ matrix.bin }}" `
+              --version "$env:GITHUB_REF_NAME" `
+              --target $target `
+              --out-dir dist
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Build slim binary
-        run: cargo build --release -p markbrew --no-default-features --target ${{ matrix.target }}
-
-      - name: Package slim binary (Unix)
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p stage-slim
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" stage-slim/
-          cp LICENSE README.md README.en.md stage-slim/
-          tar -czf "dist/markbrew-slim-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz" -C stage-slim .
-
-      - name: Package slim binary (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path stage-slim | Out-Null
-          Copy-Item "target\${{ matrix.target }}\release\${{ matrix.bin }}" stage-slim\
-          Copy-Item LICENSE, README.md, README.en.md stage-slim\
-          Compress-Archive -Path stage-slim\* -DestinationPath "dist\markbrew-slim-$env:GITHUB_REF_NAME-${{ matrix.target }}.zip"
+            cargo build --release -p markbrew --no-default-features --target $target
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $stageSlim = "stage-slim-$target"
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $stageSlim
+            New-Item -ItemType Directory -Force -Path $stageSlim | Out-Null
+            Copy-Item "target\$target\release\${{ matrix.bin }}" "$stageSlim\"
+            Copy-Item LICENSE, README.md, README.en.md "$stageSlim\"
+            Compress-Archive -Path "$stageSlim\*" -DestinationPath "dist\markbrew-slim-$env:GITHUB_REF_NAME-$target.zip" -Force
+          }
 
       - uses: actions/upload-artifact@v7
         with:
-          name: release-${{ matrix.target }}
+          name: release-${{ matrix.label }}
           path: dist/*
           if-no-files-found: error
 
@@ -196,12 +215,28 @@ jobs:
     permissions:
       id-token: write
       contents: read
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.47
+      MCP_PUBLISHER_SHA256: 3c85748eb18d1cc31b12c306e50cecf5a5b61eb8e501e57732cea5f361648917
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
+      - name: Install pinned mcp-publisher
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="${RUNNER_TEMP}/mcp-publisher_linux_amd64.tar.gz"
+          url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/mcp-publisher_linux_amd64.tar.gz"
+          curl --fail --location --silent --show-error --output "${archive}" "${url}"
+          echo "${MCP_PUBLISHER_SHA256}  ${archive}" | sha256sum -c -
+          install_dir="${RUNNER_TEMP}/mcp-publisher"
+          mkdir -p "${install_dir}"
+          tar -xzf "${archive}" -C "${install_dir}"
+          chmod +x "${install_dir}/mcp-publisher"
+          echo "MCP_PUBLISHER_BIN=${install_dir}/mcp-publisher" >> "${GITHUB_ENV}"
       - name: Validate and publish server.json
         run: |
           set -euo pipefail

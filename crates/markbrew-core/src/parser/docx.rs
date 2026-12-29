@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 
 use quick_xml::events::Event;
@@ -11,6 +11,7 @@ use crate::ir::{
     Block, Document, FormatKind, HiddenAction, HiddenBasis, HiddenFinding, HiddenKind, HiddenPolicy,
 };
 use crate::limits::Limits;
+use crate::parser::omml::{OmmlEvent, render_omml_events};
 use crate::parser::zip_guard::{
     populate_ooxml_core_meta, preflight_zip_archive, read_zip_entry_string,
 };
@@ -489,8 +490,9 @@ struct DocxParseState<'a> {
     para_stack: Vec<ParaFrame>,
     txbx_stack: Vec<Vec<Block>>,
     omath_depth: usize,
-    omath_in_t: bool,
-    omath_text: String,
+    omath_is_para: bool,
+    omath_events: Vec<OmmlEvent>,
+    omath_warned_tags: HashSet<String>,
     table_depth: usize,
     table_rows: Vec<Vec<String>>,
     cur_row: Vec<String>,
@@ -523,8 +525,9 @@ impl<'a> DocxParseState<'a> {
             para_stack: Vec::new(),
             txbx_stack: Vec::new(),
             omath_depth: 0,
-            omath_in_t: false,
-            omath_text: String::new(),
+            omath_is_para: false,
+            omath_events: Vec::new(),
+            omath_warned_tags: HashSet::new(),
             table_depth: 0,
             table_rows: Vec::new(),
             cur_row: Vec::new(),
@@ -561,7 +564,7 @@ impl<'a> DocxParseState<'a> {
 
     fn apply_event(&mut self, event: &BufferedDocxEvent) {
         match event {
-            BufferedDocxEvent::Start { ns, local, .. } => match (ns, local.as_str()) {
+            BufferedDocxEvent::Start { ns, local, attrs } => match (ns, local.as_str()) {
                 (DocxNs::Word, "del") => {
                     self.del_depth += 1;
                 }
@@ -575,15 +578,23 @@ impl<'a> DocxParseState<'a> {
                 }
                 (DocxNs::Math, "oMath" | "oMathPara") => {
                     if self.omath_depth == 0 {
-                        self.omath_text.clear();
-                        self.omath_in_t = false;
+                        self.omath_is_para = local == "oMathPara";
+                        self.omath_events.clear();
                     }
                     self.omath_depth += 1;
+                    self.omath_events.push(OmmlEvent::Start {
+                        is_math_ns: true,
+                        local: local.clone(),
+                        attrs: attrs.clone(),
+                    });
                 }
-                (DocxNs::Math, "t") if self.omath_depth > 0 => {
-                    self.omath_in_t = true;
+                _ if self.omath_depth > 0 => {
+                    self.omath_events.push(OmmlEvent::Start {
+                        is_math_ns: *ns == DocxNs::Math,
+                        local: local.clone(),
+                        attrs: attrs.clone(),
+                    });
                 }
-                _ if self.omath_depth > 0 => {}
                 (DocxNs::Word, "txbxContent") => {
                     self.txbx_stack.push(Vec::new());
                 }
@@ -693,8 +704,15 @@ impl<'a> DocxParseState<'a> {
                 (DocxNs::Word, "rFonts") => self.apply_r_fonts(event),
                 _ => {}
             },
-            BufferedDocxEvent::Empty { ns, local, .. } => match (ns, local.as_str()) {
-                _ if self.del_depth > 0 || self.omath_depth > 0 => {}
+            BufferedDocxEvent::Empty { ns, local, attrs } => match (ns, local.as_str()) {
+                _ if self.del_depth > 0 => {}
+                _ if self.omath_depth > 0 => {
+                    self.omath_events.push(OmmlEvent::Empty {
+                        is_math_ns: *ns == DocxNs::Math,
+                        local: local.clone(),
+                        attrs: attrs.clone(),
+                    });
+                }
                 (DocxNs::Word, "background") => {
                     if let Some(color) = event.attr("color")
                         && is_non_white_hex_fill(color)
@@ -748,9 +766,7 @@ impl<'a> DocxParseState<'a> {
                     return;
                 }
                 if self.omath_depth > 0 {
-                    if self.omath_in_t {
-                        self.omath_text.push_str(text);
-                    }
+                    self.omath_events.push(OmmlEvent::Text(text.clone()));
                 } else if let Some(frame) = self.para_stack.last_mut()
                     && frame.in_t
                 {
@@ -762,17 +778,36 @@ impl<'a> DocxParseState<'a> {
                     self.del_depth = self.del_depth.saturating_sub(1);
                 }
                 _ if self.del_depth > 0 => {}
-                (DocxNs::Math, "t") if self.omath_depth > 0 => {
-                    self.omath_in_t = false;
-                }
                 (DocxNs::Math, "oMath" | "oMathPara") if self.omath_depth > 0 => {
+                    self.omath_events.push(OmmlEvent::End {
+                        is_math_ns: true,
+                        local: local.clone(),
+                    });
                     self.omath_depth -= 1;
                     if self.omath_depth == 0 {
-                        let formula = std::mem::take(&mut self.omath_text);
-                        self.append_text_to_active_para(&formula);
+                        let events = std::mem::take(&mut self.omath_events);
+                        let in_table_cell = self
+                            .para_stack
+                            .last()
+                            .is_some_and(|f| f.in_tc_at_open && f.table_depth_at_open == 1)
+                            || self.in_tc;
+                        let display = self.omath_is_para && !in_table_cell;
+                        if let Some(formula) = render_omml_events(
+                            &events,
+                            display,
+                            &mut self.omath_warned_tags,
+                            &mut self.doc.meta.warnings,
+                        ) {
+                            self.append_text_to_active_para(&formula);
+                        }
                     }
                 }
-                _ if self.omath_depth > 0 => {}
+                _ if self.omath_depth > 0 => {
+                    self.omath_events.push(OmmlEvent::End {
+                        is_math_ns: *ns == DocxNs::Math,
+                        local: local.clone(),
+                    });
+                }
                 (DocxNs::Word, "t") => {
                     if let Some(frame) = self.para_stack.last_mut() {
                         frame.in_t = false;
@@ -1763,7 +1798,7 @@ mod tests {
             vec![
                 Block::Paragraph(String::from("FallbackBox")),
                 Block::Paragraph(String::from("OnlyChoice")),
-                Block::Paragraph(String::from("a+b")),
+                Block::Paragraph(String::from("$a+b$")),
             ]
         );
     }
@@ -1791,7 +1826,162 @@ mod tests {
 
         assert_eq!(
             doc.blocks,
-            vec![Block::Paragraph(String::from("Formula E=mc^2 done"))]
+            vec![Block::Paragraph(String::from("Formula $E=mc^2$ done"))]
+        );
+    }
+
+    #[test]
+    fn omml_converts_core_math_operators_and_display_blocks() {
+        let doc_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+  <w:body>
+    <w:p>
+      <w:r><w:t>行内</w:t></w:r>
+      <m:oMath>
+        <m:f>
+          <m:num><m:r><m:t>α</m:t></m:r><m:r><m:t>x+1</m:t></m:r></m:num>
+          <m:den><m:sSup><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup></m:den>
+        </m:f>
+      </m:oMath>
+      <w:r><w:t>结束</w:t></w:r>
+    </w:p>
+    <w:p>
+      <m:oMathPara>
+        <m:oMath>
+          <m:nary>
+            <m:naryPr><m:chr m:val="∑"/></m:naryPr>
+            <m:sub><m:r><m:t>i=1</m:t></m:r></m:sub>
+            <m:sup><m:r><m:t>n</m:t></m:r></m:sup>
+            <m:e>
+              <m:rad>
+                <m:radPr><m:degHide m:val="1"/></m:radPr>
+                <m:e><m:sSub><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sub><m:r><m:t>i</m:t></m:r></m:sub></m:sSub></m:e>
+              </m:rad>
+            </m:e>
+          </m:nary>
+        </m:oMath>
+      </m:oMathPara>
+    </w:p>
+    <w:p>
+      <m:oMathPara>
+        <m:oMath>
+          <m:d>
+            <m:dPr><m:begChr m:val="["/><m:endChr m:val="]"/></m:dPr>
+            <m:e>
+              <m:m>
+                <m:mr><m:e><m:r><m:t>1</m:t></m:r></m:e><m:e><m:r><m:t>2</m:t></m:r></m:e></m:mr>
+                <m:mr><m:e><m:r><m:t>3</m:t></m:r></m:e><m:e><m:acc><m:accPr><m:chr m:val="&#x0302;"/></m:accPr><m:e><m:r><m:t>y</m:t></m:r></m:e></m:acc></m:e></m:mr>
+              </m:m>
+            </m:e>
+          </m:d>
+        </m:oMath>
+      </m:oMathPara>
+    </w:p>
+    <w:tbl>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>项目</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>公式</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>均值</w:t></w:r></w:p></w:tc>
+        <w:tc>
+          <w:p>
+            <m:oMathPara>
+              <m:oMath>
+                <m:bar><m:barPr><m:pos m:val="top"/></m:barPr><m:e><m:r><m:t>x</m:t></m:r></m:e></m:bar>
+              </m:oMath>
+            </m:oMathPara>
+          </w:p>
+        </w:tc>
+      </w:tr>
+    </w:tbl>
+  </w:body>
+</w:document>"#;
+        let bytes = make_zip(&[("word/document.xml", doc_xml.as_bytes())]);
+        let doc = DocxParser
+            .parse(&bytes, "math_full.docx", &Limits::default())
+            .expect("docx parses");
+
+        assert_eq!(
+            doc.blocks,
+            vec![
+                Block::Paragraph(String::from(r"行内$\frac{\alpha x+1}{x^2}$结束")),
+                Block::Paragraph(String::from(r"$$\sum_{i=1}^n \sqrt{x_i}$$")),
+                Block::Paragraph(String::from(
+                    r"$$\left[\begin{matrix}1 & 2 \\ 3 & \hat{y}\end{matrix}\right]$$"
+                )),
+                Block::Table {
+                    headers: vec![String::from("项目"), String::from("公式")],
+                    rows: vec![vec![String::from("均值"), String::from(r"$\overline{x}$")]],
+                },
+            ]
+        );
+        assert!(doc.meta.warnings.is_empty());
+    }
+
+    #[test]
+    fn omml_unknown_operator_falls_back_to_text_with_deduped_warning() {
+        let doc_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+  <w:body>
+    <w:p>
+      <m:oMath>
+        <m:customOp><m:r><m:t>foo</m:t></m:r></m:customOp>
+        <m:r><m:t>+</m:t></m:r>
+        <m:customOp><m:r><m:t>bar</m:t></m:r></m:customOp>
+      </m:oMath>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        let bytes = make_zip(&[("word/document.xml", doc_xml.as_bytes())]);
+        let doc = DocxParser
+            .parse(&bytes, "math_unknown.docx", &Limits::default())
+            .expect("docx parses");
+
+        assert_eq!(
+            doc.blocks,
+            vec![Block::Paragraph(String::from("$foo+bar$"))]
+        );
+        assert_eq!(doc.meta.warnings.len(), 1);
+        assert!(doc.meta.warnings[0].contains("<m:customOp>"));
+    }
+
+    #[test]
+    fn omml_survives_cn_format_pass_unmodified() {
+        use crate::ir::PipelineReport;
+        use crate::traits::TransformPass;
+        use crate::transform::cn_format::CnFormatPass;
+
+        let doc_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+  <w:body>
+    <w:p>
+      <w:r><w:t>公式</w:t></w:r>
+      <m:oMath>
+        <m:f>
+          <m:num><m:r><m:t>a,b</m:t></m:r></m:num>
+          <m:den><m:r><m:t>c−d</m:t></m:r></m:den>
+        </m:f>
+      </m:oMath>
+      <w:r><w:t>结果清晰,写法规范!</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        let bytes = make_zip(&[("word/document.xml", doc_xml.as_bytes())]);
+        let mut doc = DocxParser
+            .parse(&bytes, "math_cn.docx", &Limits::default())
+            .expect("docx parses");
+        let mut report = PipelineReport::default();
+        CnFormatPass::default().apply(&mut doc, &mut report);
+
+        assert_eq!(
+            doc.blocks,
+            vec![Block::Paragraph(String::from(
+                r"公式$\frac{a,b}{c-d}$结果清晰，写法规范！"
+            ))]
         );
     }
 

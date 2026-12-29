@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-29
+
+### Added
+
+- **DOCX OMML -> LaTeX V1 (zero new dependencies, enabled by default)**: Added `omml.rs` and wired it into `DocxParser` to convert `m:oMath` and `m:oMathPara` equations into LaTeX (`$...$` inline, single-line `$$...$$` for standalone display equations, and automatic `$...$` fallback inside table cells). Covers runs/symbols (Greek letters and math operators with automatic command-boundary spacing), fractions/binomials (`m:f`), sub/superscripts (`m:sSup`, `m:sSub`, `m:sSubSup`, `m:sPre`), radicals (`m:rad`), n-ary operators (`m:nary`), delimiters (`m:d`), matrices (`m:m`), accents (`m:acc`), over/underbars (`m:bar`), functions/limits (`m:func`, `m:limLow`, `m:limUpp`), aligned equation arrays (`m:eqArr`), and group characters (`m:groupChr`). Enforces 128-level nesting and 16,384-node safety limits and degrades unknown OMML elements to visible text with deduplicated warnings.
+- **Chinese typography math protection**: Extended `CnFormatPass` (`--clean-cn`) protected spans to preserve `$...$` and `$$...$$` math verbatim without inserting spaces outside `$` delimiters, while avoiding false matches on currency amounts such as `$50` and `$100`.
+
+### Changed
+
+- **Release CI (`release.yml`)**: Merged `x86_64-apple-darwin` and `aarch64-apple-darwin` into a single `macos-15-intel` build job (`Build (macos-darwin)`, `timeout-minutes: 45`) to share host proc-macro compilation cache, isolate per-target staging directories, and eliminate macOS runner queue contention.
+- **MCP Registry publishing prep (`release.yml`)**: Added pinned, SHA-256-verified `mcp-publisher` (`v1.8.47`) installation inside `publish-mcp-registry` while keeping both `PUBLISH_CRATES` and `PUBLISH_MCP_REGISTRY` disabled by default.
+
 ## [0.3.0] - 2026-12-28
 
 ### Added

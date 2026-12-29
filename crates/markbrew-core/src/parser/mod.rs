@@ -6,6 +6,7 @@ pub mod html;
 pub mod json;
 pub mod md_blocks;
 pub mod odt;
+mod omml;
 pub mod pdf;
 pub mod pptx;
 pub mod rtf;

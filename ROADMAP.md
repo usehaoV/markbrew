@@ -4,7 +4,7 @@
 
 ## 当前阶段
 
-`v0.3.0` 已正式发布上线（`433288e`，GitHub Release `v0.3.0` 20 项资产齐备，本机 `~/.local/bin/markbrew.exe` 已热替换升级至 `0.3.0` 默认版）；`PUBLISH_CRATES` 与 `PUBLISH_MCP_REGISTRY` 保持默认关闭。
+`v0.4.0` 已在本地完成收口（DOCX `OMML -> LaTeX` V1 + `cn_format` 公式保护、`release.yml` 合并 `macos-15-intel` 单 job 与 `mcp-publisher v1.8.47` 校验安装、升版 `0.4.0`、双语 README / `docs/architecture.md` / `CHANGELOG.md` 同步与双轨验收，本地已提交、待推送与打标发版）；`PUBLISH_CRATES` 与 `PUBLISH_MCP_REGISTRY` 保持默认关闭。
 
 ## 进行中
 
@@ -12,8 +12,8 @@
 
 ## 待办
 
-- **`v0.4.0` 候选规划**：`release.yml` 将 `x86_64-apple-darwin` 与 `aarch64-apple-darwin` 合并为单个 `macos-15-intel` job（共享编译缓存并消除 macOS runner 队列竞争）；评估 B 翼 OMML -> LaTeX；按需评估开启 `PUBLISH_CRATES` / `PUBLISH_MCP_REGISTRY`
-- **`v0.2.1` / `v0.3.0` 分发与上游跟进项**：独立 Homebrew Tap / Scoop Bucket（上游 `quick-xml` / `miniz_oxide` / `base64` / `syn` / `windows-sys` 传递重复依赖随上游跟进）
+- **`v0.4.0` 推送与发版**：推送 `main` 待 CI 全绿后，按 `workflows/release.md` 跑 `scripts/release.ps1 -Version 0.4.0` 输出放行卡，获准后发布 GitHub Release `v0.4.0`（同步实测合并后的 `macos-15-intel` 单 job）
+- **后续候选项**：按需评估 PPTX 公式（OMML V2）、独立 Homebrew Tap / Scoop Bucket，以及在配置 Token / 实测 `mcp-publisher validate` 后单独评估开启 `PUBLISH_CRATES` / `PUBLISH_MCP_REGISTRY`（上游 `quick-xml` / `miniz_oxide` / `base64` / `syn` / `windows-sys` 传递重复依赖随上游跟进）
 - **已知限制（受限于上游 `pdf_oxide 0.3.82`，不做 ML 版面识别或脆弱坐标启发式，已移出高频待办）**：PPT 风格 PDF 的多栏卡片页可能被 `TableMode::Full` 误吞为无竖线表格或出现标题错序；`pdf_oxide` 内置 `strip_running_headers_footers: true` + `include_artifacts: false` 在真实长手册与课件上会误删正文行、子标题并拆碎目录页（已保持默认 `&Default::default()`，后续随上游升级按需复测）
 
 ## 阻塞与待确认
@@ -22,6 +22,7 @@
 
 ## 最近完成
 
+- 2026-12-29 08:20：完成 `v0.4.0` 本地收口（未推送/未打标）-- `.github/workflows/release.yml` 将 `x86_64-apple-darwin` 与 `aarch64-apple-darwin` 合并为单个 `macos-15-intel` job（顺序构建、共享 `release-macos-dual` 缓存、独立 `stage-*-<target>` 打包、`timeout-minutes: 45`），并在 `publish-mcp-registry` 补齐固定版本 `v1.8.47` + SHA-256 校验的 `mcp-publisher` 安装（`PUBLISH_CRATES` / `PUBLISH_MCP_REGISTRY` 仍默认关闭）；新增零依赖 `crates/markbrew-core/src/parser/omml.rs` 接入 `docx.rs`，默认将 DOCX `m:oMath` / `m:oMathPara` 转为 LaTeX（行内 `$...$`、独立块级单行 `$$...$$`、表格内自动降级 `$...$`，设 128 层深度与 16,384 节点上限，未知算子降级保文本并去重写入 `warnings`）；`cn_format.rs` 新增 `$...$` / `$$...$$` 保护区并排除 `$50` / `$100` 货币误判；通过 `scripts/release.ps1 -Version 0.4.0 -Bump` 升版至 `0.4.0` 并刷新 `Cargo.lock`，同步 `CHANGELOG.md` `[0.4.0]`、`README.md`、`README.en.md`、`docs/architecture.md` 与 `ROADMAP.md`
 - 2026-12-29 07:40：`v0.3.0` 正式发布上线 -- `main` 与 annotated tag `v0.3.0` 指向 `433288e`（含 A0--A5、`MITNC-1.1`、CLI 改名 `markbrew`、`deny.toml` `[[licenses.clarify]]` 修复、一键发布工作流 `scripts/release.ps1` / `workflows/release.md` 与 `macos-15-intel` 交叉编译 `aarch64-apple-darwin`）；`CI`（`52338537562`，5/5）与 `Release`（`52338606771`，6 平台构建 + `Publish GitHub Release`，7/7）全绿，`Publish to crates.io` / `Publish to MCP Registry` 按默认关闭跳过；GitHub Releases 上线 20 项资产（6 平台默认版/瘦身版/MCPB 共 18 个 + `server.json` + `SHA256SUMS.txt`）；本机经 `install.ps1` 原地热替换升级为 `markbrew 0.3.0` 默认版（旧版暂存 `markbrew.old.20261229074037.bak`，待重启 MCP 客户端后自动清理）
 - 2026-12-28 23:04：完成 `v0.3.0` 本地收口（Human-View A0--A5 + `MITNC-1.1` 落盘与文档同步，未提交/未发布）-- 经主人终审按 3 处微调（§2(b) 补回欧盟 DSM 第 4(3) 条 TDM opt-out、§2(b)(iii) `on` -> `using`、§3 补回合规下游接收方保护句）后以 `MITNC-1.1` 替换根 `LICENSE`；同步 `README.md` / `README.en.md`（含退出码 `5`）、`CONTRIBUTING.md`、`docs/architecture.md`、`packaging/*`、`deny.toml`、`CHANGELOG.md` `[0.3.0]` 与 `ROADMAP.md`；此前已完成 A0（DOCX/PPTX 状态机与命名空间修复）、A1（可见性 IR / 退出码 `5` / CLI+MCP+`inspect` 骨架）、A2（XLSX/HTML/EPUB 隔离）、A3（DOCX/PPTX 隔离与 MCP e2e 测试）、A4（PDF P2 `audit_only`）及 A5（`0.3.0` 升版、CLI 包改名 `markbrew`、`rust-version = "1.92"`、`build_mcpb.py` / `gen_server_json.py` 与默认关闭自动发布的 `release.yml`）
 - 2026-12-27 21:19：增强 `install.ps1` 支持 Windows 原地热替换与 `.bak` 静默清理 -- 新增 `Remove-StaleBackups`（下次安装时静默删除已解锁 `markbrew*.bak`，锁定文件跳过不报错）与 `Install-BinaryWithHotSwap`（同目录暂存 `.new.<guid>`，遇进程占用自动将旧 exe 改名为 `markbrew.old.<时间戳>.bak` 并换入新版，换入失败自动回滚）；同步更新 `README.md`、`README.en.md`、`CHANGELOG.md` `[Unreleased]` 与 `ROADMAP.md`
@@ -43,10 +44,10 @@
 - 2026-12-27 12:46：完成 `v0.1.0` 预发布收口（多格式回归夹具、社区文件与文档同步）-- 新增 `tests/fixtures/docs/` 6 份零敏感合成夹具及端到端测试；补齐 `CHANGELOG.md`、`CONTRIBUTING.md`、`SECURITY.md` 与 Issue 模板；同步更新 `README.md`、`README.en.md`、`docs/guides/mcp-setup.md`、`docs/architecture.md` 与 `ROADMAP.md`
 - 2026-12-27 12:44：完成全平台发行工作流、安全审计与安装脚本模板（本地提交 `cc91248`）-- `release.yml` 扩展至 6 个目标平台（含 Linux `musl`、`ubuntu-24.04-arm`、`macos-15-intel`），`ci.yml` 接入 `cargo-deny` 与 `deny.toml`，新增 `install.sh`、`install.ps1` 与 `packaging/` Homebrew/Scoop 模板
 - 2026-12-27 12:39：完成 JSONL 增量契约与 MCP 能力扩展（本地提交 `c5b85f4`）-- JSONL 补齐 `schema_version` / `chunk_id` / `sha256` / `doc_sha256`；MCP 新增 `list_files`、`pages` 与默认 `outline` 大纲返回
-- 2026-12-27 12:30：完成中文编码自动检测、PDF `--pages`、原生元数据与可选 `--frontmatter`（本地提交 `dc761e0`）-- 接入 `encoding_rs` + `chardetng` 自动解码 GBK / GB18030 / Big5，支持 PDF 按页提取与全格式元数据提取
 
 ## 最近验证
 
+- 2026-12-29 08:20：`v0.4.0` 升版后双轨测试、Clippy、文档自检与打包预检通过 -- `cargo fmt --check`、`git diff --check` 与文档占位符检查全过；默认轨与瘦身轨（`--no-default-features`）`cargo clippy --workspace --all-targets -- -D warnings` 均零警告；升版 `0.4.0` 后默认轨 `cargo test --workspace` 114/114 全过（`markbrew-core` 90 + `cli unit` 7 + `cli` 14 + `mcp` 3），瘦身轨 95/95 全过（`markbrew-core` 78 + `cli unit` 2 + `cli` 14 + `mcp` 1）；`scripts/release.ps1 -Version 0.4.0 -AllowDirty -SkipRemoteCheck -SkipCiCheck` 校验双处版本号与 `CHANGELOG.md` `[0.4.0]` 通过；`cargo package -p markbrew-core --allow-dirty` 打包与编译自检通过（44 文件，`145.8 KiB` compressed），`cargo package -p markbrew --allow-dirty --list` 确认清单 11 文件（含 `LICENSE` / `README.en.md`、排除 `tests/cli.rs`）；限制：`cargo package -p markbrew` 封包依赖 crates.io 已发布 `markbrew-core`，`release.yml` 合并后的 macOS 单 job 与 `mcp-publisher` 安装待推送与打标线上实跑验证
 - 2026-12-29 07:40：`v0.3.0` 线上 Release 校验与本机升级冒烟通过 -- `CI` run `52338537562`（`433288e`）5/5 全绿（含 `Security & License Audit` 26s）；`Release` run `52338606771` 补跑 `Build (x86_64-apple-darwin)`（9m 43s）后全绿并发布 `https://github.com/usehaoV/markbrew/releases/tag/v0.3.0`（`isDraft: false`、`isPrerelease: false`，20 项资产全部 `state: uploaded`，含交叉编译的 `aarch64-apple-darwin` 3 项产物、`server.json` 与 `SHA256SUMS.txt`）；本机运行 `install.ps1` 通过 SHA-256 校验并原地热替换装入 `~/.local/bin/markbrew.exe`，实测 `markbrew --version` 输出 `markbrew 0.3.0`，`markbrew inspect tests/fixtures/docs/sample.docx --security --format json` 返回退出码 `0` 且 `security.full_scan: true`；限制：运行中 MCP 客户端需重启以切换到新进程并自动清理 `markbrew.old.20261229074037.bak`
 - 2026-12-28 23:01：`v0.3.0`（A5）双轨验收、Release 体积对比与 `.mcpb`/`server.json` 本地演练通过 -- 双轨 `cargo test --workspace` 全绿（默认 84+24，slim 72+17），双轨 `cargo clippy --workspace --all-targets -- -D warnings` 零告警，`cargo fmt --check` / `git diff --check` 退出码 `0`；`cargo package -p markbrew-core --allow-dirty` 通过（43 文件，`136.3 KiB` compressed）；Windows x64 Release 默认版 `23,477,248 bytes`（`22.39 MiB`，较 `v0.2.1` `+0.37 MiB`）、slim 版 `4,494,336 bytes`（`4.29 MiB`，较 `v0.2.1` `+0.34 MiB`）；`build_mcpb.py` + `gen_server_json.py` 演练通过（SHA-256 `7d36569d6303c2cdab9425b6932157a530f70702f110b12e0dd2b7b3e8afbbb9` 一致，临时目录已清理）；限制：本机无 `cargo-deny`（待 CI 验证）、`bench/local-samples/` 为空
 - 2026-12-27 21:19：`install.ps1` Windows 热替换隔离实测 7/7 通过 -- 临时目录 `.tmp/hot-swap-test/` 启动两个真实 `markbrew.exe mcp` 进程制造文件锁，验证语法解析、已解锁 `.bak` 删除、锁定 `.bak` 静默跳过、运行中 `.exe` 自动改名热替换并可执行 `0.2.1`、无暂存文件残留、进程退出后清空全部 `.bak`、普通覆盖与全新安装均通过；`git diff --check` 通过；限制：仅实测 PowerShell 5.1 本地函数提取调用，尚未走线上 `irm ... | iex` 实跑（待推送 `main` 后按需验证）

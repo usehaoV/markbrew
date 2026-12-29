@@ -233,7 +233,7 @@ fn is_fence_close(line: &str, fence_byte: u8, fence_len: usize) -> bool {
     count >= fence_len && trimmed[count..].trim().is_empty()
 }
 
-/// 第二层切分：在单遍 O(N) 内隔离行内代码、URL、Markdown 链接目标 `](...)`、HTML 标签与 `{{变量}}`。
+/// 第二层切分：在单遍 O(N) 内隔离行内代码、数学公式 `$...$` / `$$...$$`、URL、Markdown 链接目标 `](...)`、HTML 标签与 `{{变量}}`。
 fn split_inline_protected<'a>(chunk: &'a str, out: &mut Vec<Segment<'a>>) {
     let bytes = chunk.as_bytes();
     let len = bytes.len();
@@ -252,6 +252,19 @@ fn split_inline_protected<'a>(chunk: &'a str, out: &mut Vec<Segment<'a>>) {
                 prose_start = i;
                 continue;
             }
+        }
+
+        if bytes[i] == b'$'
+            && !is_escaped_dollar(bytes, i)
+            && let Some(end) = find_math_span_end(chunk, i)
+        {
+            if prose_start < i {
+                out.push(Segment::Prose(&chunk[prose_start..i]));
+            }
+            out.push(Segment::Protected(&chunk[i..end]));
+            i = end;
+            prose_start = i;
+            continue;
         }
 
         if bytes[i] == b']'
@@ -333,6 +346,94 @@ fn find_closing_ticks(s: &str, mut pos: usize, tick_count: usize) -> Option<usiz
         pos += 1;
     }
     None
+}
+
+fn is_escaped_dollar(bytes: &[u8], pos: usize) -> bool {
+    let mut backslashes = 0usize;
+    let mut idx = pos;
+    while idx > 0 && bytes[idx - 1] == b'\\' {
+        backslashes += 1;
+        idx -= 1;
+    }
+    backslashes % 2 == 1
+}
+
+fn find_math_span_end(s: &str, start: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+
+    // 块级公式 $$...$$
+    if start + 1 < len && bytes[start + 1] == b'$' {
+        if start + 2 < len && bytes[start + 2] == b'$' {
+            return None;
+        }
+        let body_start = start + 2;
+        let mut pos = body_start;
+        while pos + 1 < len {
+            if bytes[pos] == b'\n' && bytes[pos + 1] == b'\n' {
+                return None;
+            }
+            if bytes[pos] == b'$' && bytes[pos + 1] == b'$' && !is_escaped_dollar(bytes, pos) {
+                let body = &s[body_start..pos];
+                if body.trim().is_empty() {
+                    return None;
+                }
+                return Some(pos + 2);
+            }
+            pos += 1;
+        }
+        return None;
+    }
+
+    // 行内公式 $...$（按 Pandoc/GFM 规则避开货币写法如 $50 和 $100）
+    if start > 0 && bytes[start - 1].is_ascii_digit() {
+        return None;
+    }
+    let body_start = start + 1;
+    if body_start >= len {
+        return None;
+    }
+    let first_ch = s[body_start..].chars().next()?;
+    if first_ch.is_whitespace() || first_ch == '$' {
+        return None;
+    }
+
+    let mut pos = body_start;
+    while pos < len {
+        if bytes[pos] == b'\n' {
+            return None;
+        }
+        if bytes[pos] == b'$' && !is_escaped_dollar(bytes, pos) {
+            if pos + 1 < len && (bytes[pos + 1] == b'$' || bytes[pos + 1].is_ascii_digit()) {
+                return None;
+            }
+            let body = &s[body_start..pos];
+            if body.is_empty() || body.chars().last().is_some_and(char::is_whitespace) {
+                return None;
+            }
+            if looks_like_currency_span(body) {
+                return None;
+            }
+            return Some(pos + 1);
+        }
+        pos += 1;
+    }
+    None
+}
+
+fn looks_like_currency_span(body: &str) -> bool {
+    let first_is_digit = body.as_bytes().first().is_some_and(u8::is_ascii_digit);
+    if !first_is_digit {
+        return false;
+    }
+    let has_cjk = body.chars().any(is_cjk);
+    let has_math_ops = body.chars().any(|c| {
+        matches!(
+            c,
+            '\\' | '=' | '^' | '_' | '+' | '-' | '*' | '/' | '<' | '>' | '(' | ')' | '{' | '}'
+        )
+    });
+    has_cjk && !has_math_ops
 }
 
 fn find_closing_paren(s: &str, mut pos: usize) -> Option<usize> {
@@ -711,6 +812,27 @@ mod tests {
             "参数 a：值，测试 **加粗**。\n  。保留行首缩进\n第 1 项、第 2 项）结束！"
         );
         assert_eq!(stats.whitespace_fixes, 6);
+    }
+
+    #[test]
+    fn protects_inline_and_display_latex_math_without_breaking_currency() {
+        let input =
+            "公式$E=mc^2,a--b$结束,块级$$\n\\frac{a,b}{c--d}\n$$以及单行$$x_1+y_2,z=0$$完成!";
+        let (formatted, stats) = format_chinese_text(input, CnFormatOptions::default());
+        assert_eq!(
+            formatted,
+            "公式$E=mc^2,a--b$结束，块级$$\n\\frac{a,b}{c--d}\n$$以及单行$$x_1+y_2,z=0$$完成！"
+        );
+        assert_eq!(stats.protected_blocks, 3);
+
+        let currency = "成本$50和预算$100\u{2014}\u{2014}对比清晰,差距很大!";
+        let (formatted_currency, currency_stats) =
+            format_chinese_text(currency, CnFormatOptions::default());
+        assert_eq!(
+            formatted_currency,
+            "成本$50 和预算$100 -- 对比清晰，差距很大！"
+        );
+        assert_eq!(currency_stats.protected_blocks, 0);
     }
 
     #[test]
