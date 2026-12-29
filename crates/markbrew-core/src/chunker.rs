@@ -168,6 +168,7 @@ pub fn chunk_document(doc: &mut Document, opts: &ChunkOptions) -> Result<Vec<Chu
                     _ => (false, "文本段"),
                 };
 
+                let is_list = matches!(block, Block::List { .. });
                 let atoms = if protected {
                     vec![RenderedAtom {
                         text: rendered,
@@ -175,7 +176,12 @@ pub fn chunk_document(doc: &mut Document, opts: &ChunkOptions) -> Result<Vec<Chu
                         kind_label,
                     }]
                 } else {
-                    split_oversized_text(&rendered, opts.max_tokens, opts.encoding)
+                    let pieces = if is_list {
+                        split_oversized_list(&rendered, opts.max_tokens, opts.encoding)
+                    } else {
+                        split_oversized_text(&rendered, opts.max_tokens, opts.encoding)
+                    };
+                    pieces
                         .into_iter()
                         .map(|piece| RenderedAtom {
                             text: piece,
@@ -185,7 +191,7 @@ pub fn chunk_document(doc: &mut Document, opts: &ChunkOptions) -> Result<Vec<Chu
                         .collect()
                 };
 
-                for atom in atoms {
+                for (atom_idx, atom) in atoms.into_iter().enumerate() {
                     if !pending_heading_blocks.is_empty() {
                         let headings_joined = pending_heading_blocks.join("\n\n");
                         let headings_tokens =
@@ -239,8 +245,10 @@ pub fn chunk_document(doc: &mut Document, opts: &ChunkOptions) -> Result<Vec<Chu
                         continue;
                     }
 
+                    let list_atom_break = is_list && atom_idx > 0;
                     if current_has_body
-                        && current_tokens.saturating_add(atom_tokens) > opts.max_tokens
+                        && (list_atom_break
+                            || current_tokens.saturating_add(atom_tokens) > opts.max_tokens)
                     {
                         flush_current(
                             &mut current_parts,
@@ -340,8 +348,8 @@ pub fn chunk_document(doc: &mut Document, opts: &ChunkOptions) -> Result<Vec<Chu
             section_label: raw.section_label,
             content,
             token_count: Some(token_count),
-            char_start: Some(char_start),
-            char_end: Some(char_end),
+            char_start,
+            char_end,
         });
     }
 
@@ -350,17 +358,24 @@ pub fn chunk_document(doc: &mut Document, opts: &ChunkOptions) -> Result<Vec<Chu
 
 /// 在无 frontmatter 渲染正文中按单调游标定位 `base_body` 的 Unicode 字符左闭右开区间 `[start, end)`。
 /// 优先精确子串匹配；若超长段落句界重组改写了空白符，则退化为非空白字符流对齐。
+/// 失配时返回 `(None, None)` 并将游标推至末尾，避免伪造偏移、误匹配前文重复片段或退化为 `O(K × N)` 扫描。
 fn find_chunk_char_span(
     full_md: &str,
     byte_cursor: &mut usize,
     char_cursor: &mut usize,
     base_body: &str,
-) -> (usize, usize) {
+) -> (Option<usize>, Option<usize>) {
     if base_body.is_empty() {
-        return (*char_cursor, *char_cursor);
+        return (Some(*char_cursor), Some(*char_cursor));
     }
 
-    let tail = &full_md[*byte_cursor..];
+    let Some(tail) = full_md.get(*byte_cursor..) else {
+        return (None, None);
+    };
+    if tail.is_empty() {
+        return (None, None);
+    }
+
     if let Some(rel_byte) = tail.find(base_body) {
         let start_byte = *byte_cursor + rel_byte;
         let end_byte = start_byte + base_body.len();
@@ -368,7 +383,7 @@ fn find_chunk_char_span(
         let char_end = char_start + base_body.chars().count();
         *byte_cursor = end_byte;
         *char_cursor = char_end;
-        return (char_start, char_end);
+        return (Some(char_start), Some(char_end));
     }
 
     if let Some((end_byte, start_char, end_char)) = align_non_whitespace_span(tail, base_body) {
@@ -376,15 +391,12 @@ fn find_chunk_char_span(
         let char_end = *char_cursor + end_char;
         *byte_cursor += end_byte;
         *char_cursor = char_end;
-        return (char_start, char_end);
+        return (Some(char_start), Some(char_end));
     }
 
-    let full_char_len = full_md.chars().count();
-    let fallback_start = (*char_cursor).min(full_char_len);
-    let fallback_end = fallback_start
-        .saturating_add(base_body.chars().count())
-        .min(full_char_len);
-    (fallback_start, fallback_end)
+    *byte_cursor = full_md.len();
+    *char_cursor += tail.chars().count();
+    (None, None)
 }
 
 fn align_non_whitespace_span(tail: &str, needle: &str) -> Option<(usize, usize, usize)> {
@@ -423,6 +435,79 @@ fn align_non_whitespace_span(tail: &str, needle: &str) -> Option<(usize, usize, 
     }
 
     None
+}
+
+/// 若超长列表块超过 Token 预算，按行边界切分并保留 `\n` 分隔符，避免相邻列表项粘连；
+/// 单行列表项自身仍超预算时，再退化为普通文本句界／字符安全切分。
+fn split_oversized_list(text: &str, max_tokens: usize, encoding: TokenEncoding) -> Vec<String> {
+    if count_tokens_for_chunking(text, encoding) <= max_tokens {
+        return vec![text.to_string()];
+    }
+
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut pending_blank = false;
+
+    for line in text.lines() {
+        let trimmed_end = line.trim_end();
+        if trimmed_end.trim().is_empty() {
+            if !current.is_empty() {
+                pending_blank = true;
+            }
+            continue;
+        }
+
+        if count_tokens_for_chunking(trimmed_end, encoding) > max_tokens {
+            let mut pieces = split_oversized_text(trimmed_end, max_tokens, encoding).into_iter();
+            if let Some(first) = pieces.next() {
+                if current.is_empty() {
+                    current = first;
+                } else {
+                    let sep = if pending_blank { "\n\n" } else { "\n" };
+                    let candidate = format!("{current}{sep}{first}");
+                    if count_tokens_for_chunking(&candidate, encoding) <= max_tokens {
+                        current = candidate;
+                    } else {
+                        out.push(std::mem::take(&mut current));
+                        current = first;
+                    }
+                }
+                pending_blank = false;
+            }
+            for piece in pieces {
+                out.push(std::mem::take(&mut current));
+                current = piece;
+            }
+            continue;
+        }
+
+        if current.is_empty() {
+            current.push_str(trimmed_end);
+            pending_blank = false;
+            continue;
+        }
+
+        let sep = if pending_blank { "\n\n" } else { "\n" };
+        let candidate = format!("{current}{sep}{trimmed_end}");
+        if count_tokens_for_chunking(&candidate, encoding) <= max_tokens {
+            current = candidate;
+            pending_blank = false;
+        } else {
+            out.push(std::mem::take(&mut current));
+            current.push_str(trimmed_end);
+            pending_blank = false;
+        }
+    }
+
+    if !current.is_empty() {
+        out.push(current);
+    }
+
+    if out.is_empty() {
+        vec![text.to_string()]
+    } else {
+        out
+    }
 }
 
 /// 若单个普通文本块超过 Token 预算，优先按换行与中英文句界切分，最后兜底按字符安全切分。
@@ -904,5 +989,186 @@ mod tests {
             );
             prev_end = end;
         }
+    }
+
+    #[test]
+    fn find_chunk_char_span_returns_none_on_mismatch_and_prevents_false_rematch() {
+        let full_md = "dup\n\nalpha\n\nbeta\n\ndup";
+        let full_len = full_md.len();
+        let full_chars = full_md.chars().count();
+
+        // 1. 正常精确匹配（含重复文本片段按顺序单调前进）
+        let mut bc = 0;
+        let mut cc = 0;
+        assert_eq!(
+            find_chunk_char_span(full_md, &mut bc, &mut cc, "dup"),
+            (Some(0), Some(3))
+        );
+        assert_eq!(
+            find_chunk_char_span(full_md, &mut bc, &mut cc, "alpha"),
+            (Some(5), Some(10))
+        );
+        assert_eq!(
+            find_chunk_char_span(full_md, &mut bc, &mut cc, "beta"),
+            (Some(12), Some(16))
+        );
+        assert_eq!(
+            find_chunk_char_span(full_md, &mut bc, &mut cc, "dup"),
+            (Some(18), Some(21))
+        );
+        assert_eq!(bc, full_len);
+        assert_eq!(cc, full_chars);
+
+        // 2. 非空白字符流对齐路径（游标处空白改写）
+        let ws_md = "第一行\n\n第二行";
+        let mut bc = 0;
+        let mut cc = 0;
+        assert_eq!(
+            find_chunk_char_span(ws_md, &mut bc, &mut cc, "第一行 第二行"),
+            (Some(0), Some(ws_md.chars().count()))
+        );
+
+        // 3. 失配返回 (None, None) 并终止后续游标对齐，避免误匹配前文重复片段
+        let mismatch_md = "repeat_token\n\nmiddle_section\n\nrepeat_token";
+        let mut bc = 0;
+        let mut cc = 0;
+        assert_eq!(
+            find_chunk_char_span(mismatch_md, &mut bc, &mut cc, "not_present_in_doc"),
+            (None, None)
+        );
+        assert_eq!(bc, mismatch_md.len());
+        assert_eq!(cc, mismatch_md.chars().count());
+        assert_eq!(
+            find_chunk_char_span(mismatch_md, &mut bc, &mut cc, "repeat_token"),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn splits_oversized_unordered_and_ordered_lists_preserving_newlines_and_spans() {
+        for (ordered, prefix_check) in [(false, "- "), (true, ". ")] {
+            let mut doc = Document::new(String::from("list.md"), FormatKind::Txt, 512);
+            let items: Vec<String> = (1..=10)
+                .map(|i| format!("第{i}项内容描述纯离线文档转换与中文排版"))
+                .collect();
+            doc.blocks = vec![Block::List { ordered, items }];
+
+            let full_md = MarkdownEmitter {
+                preserve_tables: true,
+                frontmatter: false,
+            }
+            .emit(&doc, None, &PipelineReport::default())
+            .expect("full md");
+
+            let chunks = chunk_document(
+                &mut doc,
+                &ChunkOptions {
+                    max_tokens: 45,
+                    overlap_tokens: 0,
+                    encoding: TokenEncoding::O200kBase,
+                    preserve_tables: true,
+                    inject_context: false,
+                },
+            )
+            .expect("list chunks");
+
+            assert!(
+                chunks.len() >= 2,
+                "ordered={ordered} must split into >= 2 chunks"
+            );
+            let full_chars: Vec<char> = full_md.chars().collect();
+            let mut prev_end = 0usize;
+            for chunk in &chunks {
+                for line in chunk.content.lines() {
+                    if ordered {
+                        let dot = line.find(prefix_check).expect("ordered list prefix '. '");
+                        assert!(
+                            dot > 0 && line[..dot].chars().all(|c| c.is_ascii_digit()),
+                            "invalid ordered list line: {line}"
+                        );
+                        assert_eq!(
+                            line[dot + 2..].matches(". ").count(),
+                            0,
+                            "glued ordered items in line: {line}"
+                        );
+                    } else {
+                        assert!(
+                            line.starts_with(prefix_check),
+                            "invalid unordered list line: {line}"
+                        );
+                        assert!(
+                            !line[2..].contains("- "),
+                            "glued unordered items in line: {line}"
+                        );
+                    }
+                }
+
+                let start = chunk.char_start.expect("char_start");
+                let end = chunk.char_end.expect("char_end");
+                assert!(
+                    start >= prev_end,
+                    "non-monotonic spans: {start} < {prev_end}"
+                );
+                let sliced: String = full_chars[start..end].iter().collect();
+                assert_eq!(
+                    chunk.content, sliced,
+                    "ordered={ordered} chunk must exactly match full_md slice"
+                );
+                prev_end = end;
+            }
+        }
+    }
+
+    #[test]
+    fn splits_oversized_single_list_item_without_breaking_following_items() {
+        let mut doc = Document::new(String::from("mixed-list.md"), FormatKind::Txt, 512);
+        let long_item = (1..=8)
+            .map(|i| format!("第{i}句说明超长列表项按句界拆分。"))
+            .collect::<String>();
+        doc.blocks = vec![Block::List {
+            ordered: false,
+            items: vec![
+                String::from("简短前项"),
+                long_item,
+                String::from("简短后项"),
+            ],
+        }];
+
+        let full_md = MarkdownEmitter {
+            preserve_tables: true,
+            frontmatter: false,
+        }
+        .emit(&doc, None, &PipelineReport::default())
+        .expect("full md");
+
+        let chunks = chunk_document(
+            &mut doc,
+            &ChunkOptions {
+                max_tokens: 35,
+                overlap_tokens: 0,
+                encoding: TokenEncoding::O200kBase,
+                preserve_tables: true,
+                inject_context: false,
+            },
+        )
+        .expect("mixed list chunks");
+
+        assert!(chunks.len() >= 3);
+        let full_chars: Vec<char> = full_md.chars().collect();
+        let mut prev_end = 0usize;
+        for chunk in &chunks {
+            let start = chunk.char_start.expect("char_start");
+            let end = chunk.char_end.expect("char_end");
+            assert!(start >= prev_end);
+            let sliced: String = full_chars[start..end].iter().collect();
+            assert_eq!(chunk.content, sliced);
+            prev_end = end;
+        }
+        let last = chunks.last().expect("last chunk");
+        assert!(
+            last.content.lines().any(|line| line == "- 简短后项"),
+            "following item must stay on its own list line: {}",
+            last.content
+        );
     }
 }
