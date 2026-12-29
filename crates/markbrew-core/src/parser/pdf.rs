@@ -186,8 +186,9 @@ fn parse_pdf_impl(
     for page_idx in selected_indices {
         match pdf_doc.extract_spans(page_idx) {
             Ok(spans) => {
+                let dark_backdrops = collect_non_white_fill_bboxes(&pdf_doc, page_idx, &spans);
                 let (page_findings, has_clipped, has_unisolated) =
-                    audit_pdf_page_spans(page_idx, &spans, ctx, limits);
+                    audit_pdf_page_spans(page_idx, &spans, &dark_backdrops, ctx, limits);
                 if has_clipped && !clipped_warned {
                     doc.meta.warnings.push(String::from(
                         "PDF 中检测到被裁剪路径隐藏的文本层；底层 pdf_oxide 默认已省略（ClippedText::Omit）。",
@@ -538,6 +539,7 @@ impl PdfPageHiddenBucket {
 fn audit_pdf_page_spans(
     page_idx: usize,
     spans: &[pdf_oxide::layout::TextSpan],
+    dark_backdrops: &[pdf_oxide::geometry::Rect],
     ctx: &ParseContext,
     limits: &Limits,
 ) -> (Vec<HiddenFinding>, bool, bool) {
@@ -561,7 +563,9 @@ fn audit_pdf_page_spans(
                 ctx.capture_hidden_preview,
                 limits.max_hidden_preview_chars,
             );
-        } else if is_pure_white_color(span.color) {
+        } else if is_pure_white_color(span.color)
+            && !span_has_non_white_backdrop(span.bbox, dark_backdrops)
+        {
             white.record(
                 &span.text,
                 ctx.capture_hidden_preview,
@@ -620,6 +624,55 @@ fn audit_pdf_page_spans(
 #[cfg(feature = "pdf")]
 fn is_pure_white_color(color: pdf_oxide::layout::Color) -> bool {
     color.r >= 0.99 && color.g >= 0.99 && color.b >= 0.99
+}
+
+#[cfg(feature = "pdf")]
+fn is_non_white_fill_color(color: pdf_oxide::layout::Color) -> bool {
+    let luminance = 0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b;
+    luminance < 0.80
+}
+
+/// 仅在当前页存在非裁剪、非不可见模式的纯白文本 span 时，惰性读取矢量路径填充框，
+/// 用于降噪图表徽章／深底框上的合法白字误报（零图像解码开销）。
+#[cfg(feature = "pdf")]
+fn collect_non_white_fill_bboxes(
+    pdf_doc: &pdf_oxide::PdfDocument,
+    page_idx: usize,
+    spans: &[pdf_oxide::layout::TextSpan],
+) -> Vec<pdf_oxide::geometry::Rect> {
+    let has_white_candidate = spans.iter().any(|span| {
+        !span.text.trim().is_empty()
+            && !span.clipped
+            && !matches!(span.render_mode, 3 | 7)
+            && is_pure_white_color(span.color)
+    });
+    if !has_white_candidate {
+        return Vec::new();
+    }
+    let Ok(paths) = pdf_doc.extract_paths(page_idx) else {
+        return Vec::new();
+    };
+    paths
+        .into_iter()
+        .filter(|path| {
+            path.fill_color.is_some_and(is_non_white_fill_color)
+                && path.bbox.width > 1.0
+                && path.bbox.height > 1.0
+        })
+        .map(|path| path.bbox)
+        .collect()
+}
+
+#[cfg(feature = "pdf")]
+fn span_has_non_white_backdrop(
+    span_bbox: pdf_oxide::geometry::Rect,
+    backdrops: &[pdf_oxide::geometry::Rect],
+) -> bool {
+    let cx = span_bbox.x + span_bbox.width * 0.5;
+    let cy = span_bbox.y + span_bbox.height * 0.5;
+    backdrops
+        .iter()
+        .any(|r| cx >= r.x && cx <= r.x + r.width && cy >= r.y && cy <= r.y + r.height)
 }
 
 #[cfg(not(feature = "pdf"))]
@@ -1081,5 +1134,80 @@ BT /F1 12 Tf 0 0 0 rg 0 Tr 72 550 Td (MIXED_PREFIX ) Tj 3 Tr (MIXED_TR3_INLINE) 
                 doc.pending_hidden
             );
         }
+    }
+
+    #[test]
+    fn white_font_text_ignores_dark_fill_backdrops_but_keeps_light_and_spec_rules() {
+        use crate::{PipelineOptions, convert_bytes};
+
+        // 1. 深色徽章（#1A3399，亮度 < 0.80）上的白字应降噪放行
+        // 2. 浅灰近白底框（#F2F2F2，亮度 >= 0.80）上的白字仍须告警防伪装
+        // 3. 无底框纯白字仍须告警
+        // 4. 深色徽章上的 3 Tr 不可见文字仍须按 SpecRule 上报
+        let content = concat!(
+            "0.1 0.2 0.6 rg 50 695 200 30 re f\n",
+            "BT /F1 12 Tf 1 1 1 rg 60 706 Td (BADGE_VISIBLE_LABEL) Tj ET\n",
+            "BT /F1 12 Tf 3 Tr 1 1 1 rg 60 698 Td (DARK_TR3_CANARY) Tj ET\n",
+            "0.95 0.95 0.95 rg 50 635 200 30 re f\n",
+            "BT /F1 12 Tf 0 Tr 1 1 1 rg 60 646 Td (LIGHT_BG_CANARY) Tj ET\n",
+            "BT /F1 12 Tf 0 Tr 1 1 1 rg 60 586 Td (PLAIN_WHITE_CANARY) Tj ET\n",
+            "BT /F1 12 Tf 0 Tr 0 0 0 rg 60 526 Td (Visible body text.) Tj ET\n",
+        );
+        let bytes = build_minimal_pdf(content);
+        let opts = PipelineOptions {
+            show_hidden: true,
+            ..PipelineOptions::default()
+        };
+        let result = convert_bytes("backdrop_test.pdf", &bytes, &opts).expect("convert pdf");
+        let hidden = result.report.hidden.expect("hidden report");
+
+        let white_f = hidden
+            .findings
+            .iter()
+            .find(|f| f.kind == HiddenKind::WhiteFontText)
+            .expect("white font finding");
+        assert_eq!(
+            white_f.count, 2,
+            "expected only light-bg and plain white: {white_f:?}"
+        );
+        let white_preview = white_f.preview.as_deref().unwrap_or("");
+        assert!(!white_preview.contains("BADGE_VISIBLE_LABEL"));
+        assert!(white_preview.contains("LIGHT_BG_CANARY"));
+        assert!(white_preview.contains("PLAIN_WHITE_CANARY"));
+
+        let inv_f = hidden
+            .findings
+            .iter()
+            .find(|f| f.kind == HiddenKind::PdfInvisibleMode)
+            .expect("invisible mode finding");
+        assert_eq!(inv_f.count, 1);
+        assert!(
+            inv_f
+                .preview
+                .as_deref()
+                .unwrap_or("")
+                .contains("DARK_TR3_CANARY")
+        );
+
+        // 边界条件：亮度阈值 0.80 与中心点包含判断
+        assert!(is_non_white_fill_color(pdf_oxide::layout::Color {
+            r: 0.79,
+            g: 0.79,
+            b: 0.79
+        }));
+        assert!(!is_non_white_fill_color(pdf_oxide::layout::Color {
+            r: 0.80,
+            g: 0.80,
+            b: 0.80
+        }));
+        let backdrop = pdf_oxide::geometry::Rect::new(10.0, 10.0, 50.0, 20.0);
+        assert!(span_has_non_white_backdrop(
+            pdf_oxide::geometry::Rect::new(20.0, 12.0, 20.0, 10.0),
+            &[backdrop]
+        ));
+        assert!(!span_has_non_white_backdrop(
+            pdf_oxide::geometry::Rect::new(70.0, 12.0, 20.0, 10.0),
+            &[backdrop]
+        ));
     }
 }
