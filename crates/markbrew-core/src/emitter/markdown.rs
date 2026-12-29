@@ -166,9 +166,15 @@ fn select_fence(code: &str) -> &'static str {
     if code.contains("```") { "~~~~" } else { "```" }
 }
 
-fn render_table(headers: &[String], rows: &[Vec<String>], preserve_tables: bool) -> String {
+/// 渲染表格的表头前缀（含分隔行或纯文本表头行）及各数据行，供 `Chunker` 按行拆分并重复表头。
+#[must_use]
+pub(crate) fn render_table_parts(
+    headers: &[String],
+    rows: &[Vec<String>],
+    preserve_tables: bool,
+) -> Option<(Option<String>, Vec<String>)> {
     if headers.is_empty() && rows.is_empty() {
-        return String::new();
+        return None;
     }
 
     let col_count = rows
@@ -180,29 +186,46 @@ fn render_table(headers: &[String], rows: &[Vec<String>], preserve_tables: bool)
         .max(1);
 
     if !preserve_tables {
-        let mut lines = Vec::with_capacity(rows.len() + 1);
-        if !headers.is_empty() {
-            lines.push(join_plain_row(headers));
-        }
-        for row in rows {
-            lines.push(join_plain_row(row));
-        }
-        return lines.join("\n");
+        let header_prefix = if headers.is_empty() {
+            None
+        } else {
+            Some(join_plain_row(headers))
+        };
+        let row_lines = rows.iter().map(|row| join_plain_row(row)).collect();
+        return Some((header_prefix, row_lines));
     }
 
-    let mut out = String::new();
-    push_md_table_row(&mut out, headers, col_count);
-    out.push('|');
+    let mut header = String::new();
+    push_md_table_row(&mut header, headers, col_count);
+    header.push('|');
     for _ in 0..col_count {
-        out.push_str(" --- |");
-    }
-    out.push('\n');
-
-    for row in rows {
-        push_md_table_row(&mut out, row, col_count);
+        header.push_str(" --- |");
     }
 
-    out.trim_end().to_string()
+    let row_lines = rows
+        .iter()
+        .map(|row| {
+            let mut line = String::new();
+            push_md_table_row(&mut line, row, col_count);
+            line.trim_end_matches('\n').to_string()
+        })
+        .collect();
+
+    Some((Some(header), row_lines))
+}
+
+fn render_table(headers: &[String], rows: &[Vec<String>], preserve_tables: bool) -> String {
+    let Some((header_prefix, row_lines)) = render_table_parts(headers, rows, preserve_tables)
+    else {
+        return String::new();
+    };
+
+    let mut lines = Vec::with_capacity(row_lines.len() + usize::from(header_prefix.is_some()));
+    if let Some(header) = header_prefix {
+        lines.push(header);
+    }
+    lines.extend(row_lines);
+    lines.join("\n")
 }
 
 fn join_plain_row(row: &[String]) -> String {
