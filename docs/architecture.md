@@ -1,7 +1,7 @@
 # markbrew 架构设计文档
 
-> 状态：现行版（`v0.7.0` 已发布上线）。
-> 面向人类开发者与 AI Agent：**先看第 1 节流程图与分层表，30 秒摸清全局**；细节见后续章节。
+> 状态：现行版（`v0.10.0` 已正式发布上线）。
+> 面向人类开发者与 AI Agent：**先看第 1 节流程图与分层表，30 秒摸清全局**；切块、可见性、OCR 与目录细节见后续章节。
 
 ## 1. 一页看懂（Agent 速读）
 
@@ -21,7 +21,7 @@ flowchart TD
         Hid["hidden.rs (HiddenSummary 对账 / fail-on-hidden)"]
         IR["Document IR (DocMeta + blocks + pending_hidden)"]
         Pass["TransformPass (strip-links / clean-cn / redact)"]
-        Chunk["chunker.rs (标题面包屑 + 拆表重复表头 + 可选父子块)"]
+        Chunk["chunker.rs (面包屑 / 拆表重复表头 / 可选父子块)"]
         Emit["Emitter (Markdown / JSON / JSONL)"]
         Tok["tokens.rs (tiktoken-rs / 估算回退)"]
     end
@@ -30,7 +30,7 @@ flowchart TD
     CLI -. "显式 --ocr-provider" .-> OCR
     Batch --> Sniff
     MCP --> Sniff
-    OCR -. "纯文本层回填 Document IR" .-> Pass
+    OCR -. "回填 Document IR" .-> Pass
     Sniff --> Guard --> Parse --> IR
     IR --> Hid
     Hid --> Pass --> Chunk --> Emit --> Tok
@@ -38,17 +38,17 @@ flowchart TD
 
 | 层级 | Crate / 入口 | 职责 | 边界 |
 | :--- | :--- | :--- | :--- |
-| 核心库 | `crates/markbrew-core` | 格式嗅探、17 种解析器、IR、隐藏内容隔离与审计、O(N) 净化脱敏、语义切块、渲染、Token 计量 | 零目录遍历、零线程池、零 CLI 参数 |
+| 核心库 | `crates/markbrew-core` | 格式嗅探、17 种解析器、IR、隐藏内容隔离与审计、O(N) 净化脱敏、语义切块与父子块、渲染、Token 计量 | 零目录遍历、零线程池、零 CLI 参数 |
 | 可执行层 | `crates/markbrew-cli`（包 `markbrew`） | `clap` 参数、退出码映射、`inspect`、`ignore + rayon` 批处理、可选 `stdio` MCP | `stdout` 仅输出纯净结果或 JSON-RPC 帧 |
-| 可选特性 | `tokens` / `pdf` / `mcp` / `ocr` | 默认开启前 3 项（`v0.9.0` CI Windows x64 Release 为 `22.62 MiB`）；`--no-default-features` 编译出 `4.44 MiB` 瘦身版；`ocr` 默认关闭 | 瘦身版遇 `.pdf` 返回 `3`，`--tokens`/`mcp` 返回 `2`；未编入 `ocr` 传 `--ocr-provider` 返回 `2` |
+| 可选特性 | `tokens` / `pdf` / `mcp` / `ocr` | 默认开启前 3 项（`v0.10.0` CI Windows x64 Release 为 `22.67 MiB`）；`--no-default-features` 编译出 `4.45 MiB` 瘦身版；`ocr` 默认关闭 | 瘦身版遇 `.pdf` 返回 `3`，`--tokens`/`mcp` 返回 `2`；未编入 `ocr` 传 `--ocr-provider` 返回 `2` |
 
 ## 2. 定位与长期边界
 
 一句话定位：**Pour in messy docs. Brew pure Markdown for LLMs.**
 
 - **核心场景**：RAG 管线离线预处理、AI Agent 通过 MCP 安全读取本地文档、中文创作者一键脱敏净化办公文档与网页。
-- **竞品切入点**：相比 `markitdown`（Python + `onnxruntime`、`278 MiB+`、秒级冷启动），`markbrew` 以单二进制毫秒级离线管线覆盖最核心的 17 种办公/网页/文本/配置/日志格式；相比 `xberg`（重型 OCR/FFI），保持零 C/C++/ONNX 依赖；相比 `pandoc`，原生面向 LLM Token 预算、脱敏、切块与 MCP。
-- **长期不做**：不做内置 OCR 模型（ONNX / Python / 本地模型推理；纯文本层默认构建遇扫描 PDF 仍返回退出码 `4` 引导前置 OCR，可选 `ocr` 特性仅提供显式配置的外部 OCR 路由且零隐式联网）、不做音视频转录、不做 ML 版面检测、不做桌面 GUI、不做远端爬虫、不做动态脚本插件引擎。
+- **差异化分工**：相比 `markitdown`（Python + `onnxruntime`、`278 MiB+`、秒级冷启动），`markbrew` 以单二进制毫秒级离线管线覆盖 17 种常用格式并内置隐藏隔离与 MCP；相比 `MinerU` / `Docling`（重型 ML / 视觉版面），保持零 C/C++/ONNX 运行时依赖并支持按需 `--ocr-provider mineru` 升级；相比 `Pandoc`（标记语言互转），原生面向 LLM Token 预算、脱敏、切块与 RAG 输出契约。
+- **长期不做**：不做内置 OCR 模型（ONNX / Python / 本地模型推理；默认构建遇扫描 PDF 仍返回退出码 `4`，可选 `ocr` 特性仅提供显式配置的外部 OCR 路由且零隐式联网）、音视频转录、ML 版面检测、桌面 GUI、远端爬虫与动态脚本插件引擎。
 
 ## 3. 核心数据流与决策流程
 
@@ -89,9 +89,9 @@ flowchart LR
 
 ### 3.3 统一 `Document IR` 与三组最小 Trait
 
-- **`Document`**：`meta: DocMeta`（`source_name`、`format`、`input_bytes`、`section_count`、`title`、`author`、`created_at`、`page_count`、`sha256`、`warnings`）+ `blocks: Vec<Block>` + `pending_hidden: Vec<HiddenFinding>`（解析器到 `pipeline` 的内部传递通道，`serde` 跳过空数组，汇总后清空）。
+- **`Document`**：`meta: DocMeta`（`source_name`、`format`、`input_bytes`、`section_count`、`title`、`author`、`created_at`、`page_count`、`sha256`、`ocr_pages`、`warnings`）+ `blocks: Vec<Block>` + `pending_hidden: Vec<HiddenFinding>`（解析器到 `pipeline` 的内部传递通道，`serde` 跳过空数组，汇总后清空）。
 - **`Block`（8 种）**：`Heading`、`Paragraph`、`List`、`CodeBlock`、`Table`、`Quote`、`SectionBreak`、`ThematicBreak`。
-- **`Chunk`**：`index`、`heading_path`、`section_label`、`content`、`token_count`。
+- **`Chunk` & `ChunkLevel`**：`index`、`heading_path`、`section_label`、`content`、`token_count`，以及全部为 `Option`（`skip_serializing_if = "Option::is_none"`）的可选字段：`char_start`、`char_end`、`chunk_level`（`"parent"` / `"child"`）、`parent_index`。
 - **可见性契约类型**：`HiddenPolicy`（`Keep` / 默认 `Isolate` / `Strict`）、`HiddenBasis`（`SpecRule` / `Heuristic`）、`HiddenAction`（`Kept` / `KeptSuspect` / `Isolated`）、`HiddenKind`（13 类通道）与 `HiddenSummary`（含 `omitted_isolated_*` / `omitted_suspect_*` 分项省略账目与可选 `body_filtering`）。
 
 ```rust
@@ -161,7 +161,7 @@ flowchart LR
     Cache -- 命中 --> Merge["回填纯文本/Markdown 到 Document IR"]
     Cache -- 未命中 --> Route{"显式 --ocr-provider"}
     Route --> OpenAI["openai-compat (/chat/completions, https/私网, 禁重定向)"]
-    Route --> MinerU["mineru v4 (POST -> 裸 PUT -> 轮询 -> ZIP 解包上限 16 MiB)"]
+    Route --> MinerU["mineru v4 (POST -> 裸 PUT -> 轮询 -> ZIP 解包 + 默认 GFM 轻归一化)"]
     Route --> Cmd["cmd (Command::new 无 shell 直调, stdout <= 1 MiB)"]
     OpenAI --> Merge
     MinerU --> Merge
@@ -171,8 +171,26 @@ flowchart LR
 ```
 
 - **默认离线与 MCP 物理隔离**：`default = ["tokens", "pdf", "mcp"]` 不含 `ocr`；即便源码显式启用 `--features ocr` 编译，`markbrew mcp` 仍不暴露、不调用任何外部 OCR 工具，避免 Agent 侧误烧付费 API 或越权外传图像。
-- **范围与协议边界**：核心层仅定义零网络 IO 的 `OcrProvider` trait、`OcrPageRequest`、`OcrDryRunReport` 与安全阈值常量（`crates/markbrew-core/src/ocr.rs`）；所有 HTTP / 子进程 / 本地缓存实现均隔离在 `crates/markbrew-cli/src/ocr/`，采用 `ureq` + `platform-verifier`（零 `webpki-roots`）。
+- **范围与协议边界**：核心层仅定义零网络 IO 的 `OcrProvider` trait、`OcrPageRequest`、`OcrDryRunReport` 与安全阈值常量（`crates/markbrew-core/src/ocr.rs`）；所有 HTTP / 子进程 / 本地缓存实现隔离在 `crates/markbrew-cli/src/ocr/`，采用 `ureq` + `platform-verifier`（零 `webpki-roots`）。
 - **使用指引**：智谱 `glm-4v-flash`、MinerU Cloud v4（JWT Token 注意事项）、本地 `cmd`（Tesseract）/ Ollama 的完整配置与实测对比见 [外部 OCR 配合使用指南](guides/ocr-setup.md)。
+
+### 3.6 语义切块、续表对齐与父子块嵌套流程
+
+```mermaid
+flowchart TD
+    Blocks["Document.blocks"] --> Mode{"启用 parent_max_tokens?"}
+    Mode -- 否 --> Single["pack_document_blocks (max_tokens)"]
+    Single --> EmitS["emit_raw_chunks (linear prev/next, chunk_level=None)"]
+
+    Mode -- 是 --> PPass["父级打包 (parent_max_tokens, overlap=0, capture_sources=true)"]
+    PPass --> EachP["逐个父块: emit Parent + 子级打包 SourceItem (max_tokens)"]
+    EachP --> CPass["emit Children (parent_index=P, overlap 限父块内)"]
+    CPass --> JSONL["JsonlEmitter (schema_version=1, 同层 prev/next, parent_chunk_id)"]
+```
+
+- **结构保真切分**：`Block::List` 与 `Block::Quote` 走 `split_oversized_lines` 按行保留 `\n` / `\n\n` 且对同块后续切分原子强制分块；`Block::Table` 复用 `render_table_parts` 默认按数据行拆表并重复表头（覆盖 `preserve_tables = true/false`），仅在「表头 + 单行」仍超预算时保留完整并记告警。
+- **诚实字符偏移与防失步**：`find_chunk_char_span` 在无 frontmatter 渲染正文上按单调游标对齐 `[char_start, char_end)`；续表与跨父块续表（`is_continuation = true`）通过 `span_parts` 仅用原始数据行定位避免重复表头失配；一旦失配立即返回 `(None, None)` 并把游标推至末尾，杜绝伪造偏移、误匹配前文重复片段与 `O(K × N)` 退化。
+- **overlap 与上下文头卫生**：`extract_overlap_suffix` 拦截代码围栏与任意非首行 Markdown 表格行，中文句间不插半角空格，多行列表／引用保留 `\n`，兜底窗口避开英文词中截断与孤立 Markdown 标记；`--chunk-context` 在偏移定位后按非空 `heading_path` 前置 `[上下文：H1 > H2]\n\n` 并重算 `token_count`。
 
 ## 4. Workspace 目录结构
 
@@ -180,54 +198,56 @@ flowchart LR
 markbrew/
 ├── Cargo.toml                  # Workspace 依赖、rust-version = "1.92"、license-file = "LICENSE"
 ├── deny.toml                   # cargo-deny 审计配置（含 MITNC-1.1 与 webpki-root-certs 精确例外）
+├── workflows/release.md        # 一键发版与验收工作流
 ├── scripts/
+│   ├── release.ps1             # 预检、打标、EOF 容错轮询、资产核验与本机升级
 │   ├── build_mcpb.py           # 生成跨平台 MCPB v0.4 归档包（.mcpb）
 │   └── gen_server_json.py      # 生成官方 MCP Registry 清单（server.json, schema 2025-12-11）
 ├── packaging/                  # Homebrew Formula 与 Scoop Manifest 模板（MITNC-1.1）
-├── .github/workflows/          # ci.yml & release.yml（发布 job 默认关闭）
+├── .github/workflows/          # ci.yml & release.yml（发布渠道由仓库变量控制）
 ├── tests/fixtures/
-│   ├── pdf/                    # 11 份零敏感合成中英文 PDF 夹具
-│   └── docs/                   # 16 份多格式合成夹具（docx/xlsx/pptx/epub/odt/html/csv/json/xml/eml/rtf/ipynb/yaml/toml/log/gbk）
+│   ├── pdf/                    # 11 份零敏感合成中英文 PDF 夹具（另含 generate_fixtures.py）
+│   └── docs/                   # 16 份多格式合成夹具（docx/xlsx/pptx/epub/odt/html/csv/json/xml/eml/rtf/ipynb/yaml/toml/log/gbk，另含 generate_fixtures.py）
 └── crates/
     ├── markbrew-core/src/
     │   ├── error.rs            # CoreError（含 HiddenContentDetected -> 退出码 5）
     │   ├── hidden.rs           # HiddenSummary 汇总、上限截断与账目闭合纯函数
     │   ├── inspect.rs          # 离线体检与 --security 扫描核心逻辑
     │   ├── limits.rs           # 输入 / ZIP 防炸弹 / 表格 / 隐藏报告 / 输出统一上限
-    │   ├── ocr.rs              # 零网络 IO OCR 抽象（OcrProvider / OcrPageRequest / 默认阈值常量）
-    │   ├── ir.rs               # FormatKind（17 种）、DocMeta、Block、Hidden*、Document、Chunk
+    │   ├── ocr.rs              # 零网络 IO OCR 抽象、契约类型与安全阈值常量
+    │   ├── ir.rs               # FormatKind（17 种）、DocMeta、Block、Hidden*、Chunk、ChunkLevel
     │   ├── traits.rs           # ParseContext / FormatParser / TransformPass / Emitter
     │   ├── text.rs             # is_cjk、词数、SHA-256、encoding_rs+chardetng 自动解码
     │   ├── sniffer.rs          # 魔数优先（PK/%PDF-/{\rtf/NUL）+ 后缀与文本特征嗅探
     │   ├── parser/
     │   │   ├── zip_guard.rs    # ZIP 魔数、防炸弹实测解压预检、加密与 OOXML 路径解析
     │   │   ├── md_blocks.rs    # 轻量单遍 Markdown/纯文本 -> Block IR
-    │   │   ├── docx.rs         # Word XML（NsReader、ParaFrame/txbx 栈、AlternateContent、隐藏隔离、OMML 接入）
-    │   │   ├── omml.rs         # 共享 OMML -> LaTeX 转换器（DOCX / PPTX 复用，128 层深度与节点护栏、未知算子降级告警）
+    │   │   ├── docx.rs         # Word XML（NsReader、ParaFrame/txbx、AlternateContent、脚注/尾注/批注、OMML）
+    │   │   ├── omml.rs         # 共享 OMML -> LaTeX 转换器（DOCX / PPTX 复用，128 层护栏）
     │   │   ├── xlsx.rs         # Excel（calamine 多工作表 -> SectionBreak + Table）
     │   │   ├── xlsx_visibility.rs # XLSX 隐藏工作表/行/列元数据解析
-    │   │   ├── pptx.rs         # PowerPoint（NsReader、ShapeFrame 栈、放映顺序、隐藏隔离、备注与 OMML/AlternateContent 接入）
-    │   │   ├── epub.rs         # EPUB（OPF spine 顺序、防穿越、透传 ParseContext 复用 HTML）
-    │   │   ├── odt.rs          # ODT（meta.xml + content.xml、裁剪尾空列、128 层深度护栏）
+    │   │   ├── pptx.rs         # PowerPoint（NsReader、ShapeFrame、隐藏隔离、备注、OMML/AlternateContent）
+    │   │   ├── epub.rs         # EPUB（OPF spine 顺序、防穿越、复用 HTML）
+    │   │   ├── odt.rs          # ODT（meta.xml + content.xml、裁剪尾空列、128 层护栏）
     │   │   ├── pdf.rs          # PDF（pdf_oxide，--pages、扫描件识别与 audit_only span 审计）
     │   │   ├── csv.rs          # CSV / TSV
-    │   │   ├── html.rs         # HTML（htmd/rcdom 可见性隔离与快路径、title/author 提取）
+    │   │   ├── html.rs         # HTML（htmd/rcdom 可见性隔离与快路径、title/author 提取、normalize_ocr_markdown 轻归一化辅助）
     │   │   ├── json.rs         # JSON（扁平对象数组转表、嵌套/大字典保真代码块）
-    │   │   ├── xml.rs          # XML（良构校验、去声明注释、深度/节点护栏、保真代码块）
+    │   │   ├── xml.rs          # XML（良构校验、去声明注释、深度/节点护栏）
     │   │   ├── eml.rs          # EML（RFC 5322/2047/2231、MIME 优先纯文本、附件清单）
     │   │   ├── rtf.rs          # RTF（单遍状态机、ansicpg 多字节、\uN 代理对、info 元数据）
-    │   │   ├── ipynb.rs        # IPYNB（复用 serde_json，平衡输出、跳过 base64 图片并计数）
-    │   │   ├── yaml.rs         # YAML / YML（零新依赖保真围栏、多文档与制表符缩进告警）
-    │   │   ├── toml.rs         # TOML（零新依赖保真围栏、表头计数与多行字符串防误报）
+    │   │   ├── ipynb.rs        # IPYNB（平衡输出、跳过 base64 图片并计数）
+    │   │   ├── yaml.rs         # YAML / YML（保真围栏、多文档与制表符缩进告警）
+    │   │   ├── toml.rs         # TOML（保真围栏、表头计数与多行字符串防误报）
     │   │   ├── log.rs          # LOG（单遍去 ANSI + 连续重复行折叠 + 围栏输出）
     │   │   └── txt.rs          # TXT / MD
     │   ├── transform/
     │   │   ├── strip_links.rs  # 剥离外链（同长度反引号配对跳过代码）
     │   │   ├── cn_format.rs    # 单遍 O(N) 中文排版净化（保护代码、LaTeX 公式与链接）
     │   │   └── redact.rs       # 6 类零正则 O(N) 离线脱敏（含代码块）
-    │   ├── chunker.rs          # 标题感知语义切块（代码块保护 + 超大表按行拆并重复表头 + 可选父子块）
+    │   ├── chunker.rs          # 语义切块（列表/引用按行 + 拆表重复表头 + 诚实偏移 + 可选父子块）
     │   ├── tokens.rs           # tiktoken-rs 精确 BPE / 瘦身版估算回退
-    │   ├── emitter/            # markdown.rs（含可选 YAML Frontmatter）/ json.rs / jsonl.rs
+    │   ├── emitter/            # markdown.rs（含 render_table_parts）/ json.rs / jsonl.rs
     │   └── pipeline.rs         # PipelineOptions、convert_bytes、convert_file 总编排
     └── markbrew-cli/           # Cargo 包名：markbrew
         ├── src/main.rs         # clap 参数、preset 叠加、单文件/stdin、退出码 0--5 映射
@@ -238,24 +258,20 @@ markbrew/
         └── tests/              # cli.rs / mcp.rs / ocr.rs 端到端集成测试
 ```
 
-## 5. 关键子系统与技术权衡
+## 5. 关键权衡与工程约定
 
-- **统一安全护栏**：ZIP 类格式（`DOCX`/`XLSX`/`PPTX`/`EPUB`/`ODT`）共享 `zip_guard`；`XML`/`ODT`/`RTF` 设 `128` 层嵌套护栏；`EML` 设 `MAX_MIME_DEPTH = 8`、`MAX_MIME_PARTS = 256` 与解码体积上限；`cn_format` 与 `redact` 全程单遍 O(N) 扫描，杜绝 ReDoS。
-- **语义切块与增量指纹**：`chunker.rs` 追踪 H1--H6 面包屑与 `SectionBreak`；列表／引用按行保留 `\n` 结构，超大表格默认跨块按行拆分并重复表头（单行加表头超预算时保留完整并告警），续表通过 `span_parts` 仅用原始数据行对齐偏移（失配诚实返回 `None` 并终止后续扫描防误匹配）；可选 `parent_max_tokens` 支持严格嵌套的两阶段父子块切分（子块 overlap 按父块隔离）；`JsonlEmitter` 保持 `schema_version = 1`，输出增量指纹与可选 `chunk_level` / `parent_chunk_id`（父子块模式切为同层前后链）。
-- **OOXML 状态机与命名空间重构**：`docx.rs` 与 `pptx.rs` 均采用 `NsReader` 兼容 Transitional 与 Strict OOXML URI 并统一设 `>= 128` 嵌套护栏；DOCX 用 `ParaFrame` + `txbx_stack` 修复文本框覆盖、`read_alternate_content_events` 对 `mc:AlternateContent` 按有效内容确定性选支；PPTX 用 `ShapeFrame` 栈修复 `p:grpSp` 嵌套覆盖，并对含 `oMath` / `oMathPara` 的 `mc:AlternateContent` 分支跳过 `Fallback` 防重；两者共享独立 `omml.rs` 将 `m:oMath` / `m:oMathPara` 渲染为 `$...$` / `$$...$$` LaTeX（表格内自动降级行内公式，未知算子降级保文本并跨文档去重告警）。
-- **MCP 沙箱、白名单与防降级锁**：`RootGuard` 对根目录与目标路径执行 `canonicalize`、剥离 Windows `\\?\` 前缀并按组件前缀校验，拦截 `..` 穿越与符号链接逃逸；默认拒绝工具调用方传入 `hidden_policy="keep"`（防提示注入绕过隔离），仅服务端启动加 `--allow-hidden-keep` 时放开。
-- **PDF 引擎与 `audit_only` 权衡**：经 10 份样本实测锁定 `pdf_oxide 0.3`（`default-features = false, features = ["legacy-crypto"]`），9/9 有效样本 `0` 乱码且 12 页仅 `23.37 ms`（快 `pdf-extract` 约 `13×`），详见 [PDF 引擎选型基准报告](../bench/PDF-BENCHMARK.md)。受限于 `pdf_oxide 0.3.82` 的 `convert_page_from_spans` 在双栏顺序、表格、链接与标题上严重回归，且 `drop_offpage_spans` 在返回前自动丢弃画布外文本，PDF 隐藏检测诚实采用 P2 `audit_only` 模式。
-- **依赖与体积治理**：Rust `edition = "2024"`、`rust-version = "1.92"`、`resolver = "3"`、Release `opt-level = 3 / lto = "thin" / strip = true / panic = "abort"`；`sha2` 已统一为 `0.11`（与 `pdf_oxide` 对齐，消除 5 个重复 crate）；`deny.toml` 仅为 `rustls-platform-verifier` 的传递依赖 `webpki-root-certs` 添加了精确的 `CDLA-Permissive-2.0` 例外（不放宽全局白名单）；`v0.9.0` CI Windows x64 Release 为默认版 `22.62 MiB` / 瘦身版 `4.44 MiB`。
+- **统一安全护栏**：ZIP 类格式共享 `zip_guard`；`XML`/`ODT`/`RTF`/`OMML` 设 `128` 层嵌套护栏；`EML` 设 `MAX_MIME_DEPTH = 8`、`MAX_MIME_PARTS = 256` 与解码体积上限；`cn_format` 与 `redact` 全程单遍 O(N) 扫描，杜绝 ReDoS。
+- **OOXML 状态机与命名空间**：`docx.rs` 与 `pptx.rs` 均采用 `NsReader` 兼容 Transitional 与 Strict OOXML URI；DOCX 以 `ParaFrame` + `txbx_stack`、`read_alternate_content_events` 支撑文本框与多分支，并解析脚注／尾注／批注复用 `HiddenPolicy`；PPTX 以 `ShapeFrame` 栈修复组合形状覆盖并跳过含公式分支的 `Fallback`；两者共享 `omml.rs` 输出 LaTeX（表格内自动降级行内公式，未知算子降级保文本并去重告警）。
+- **MCP 沙箱与防降级锁**：`RootGuard` 对根目录与目标路径执行 `canonicalize`、剥离 Windows `\\?\` 前缀并按组件前缀校验，拦截 `..` 穿越与符号链接逃逸；默认拒绝 `hidden_policy="keep"`，仅服务端显式传 `--allow-hidden-keep` 时放开。
+- **PDF 引擎与 `audit_only` 权衡**：锁定 `pdf_oxide 0.3`（`default-features = false, features = ["legacy-crypto"]`），详见 [PDF 引擎选型基准报告](../bench/PDF-BENCHMARK.md)。因 `pdf_oxide 0.3.82` 的 `convert_page_from_spans` 在多栏顺序与表格上存在回归且自动丢弃画布外文本，PDF 隐藏检测保持诚实的 P2 `audit_only` 模式。
+- **依赖与体积治理**：Rust `edition = "2024"`、`rust-version = "1.92"`、`resolver = "3"`、Release `opt-level = 3 / lto = "thin" / strip = true / panic = "abort"`；`deny.toml` 仅为 `webpki-root-certs` 精确放行 `CDLA-Permissive-2.0`；`v0.10.0` CI Windows x64 Release 为默认版 `22.67 MiB` / 瘦身版 `4.45 MiB`。
 - **协议**：`MITNC-1.1`（[LICENSE](../LICENSE)），`Cargo.toml` 统一使用 `license-file = "LICENSE"`。
 
 ## 6. 版本演进
 
-- **`v0.1.0`--`v0.1.1`（已发布）**：7 类核心格式、LLM 净化切块流水线、并发批处理、4 工具 `stdio` MCP、GBK/GB18030/Big5 自动解码、PDF `--pages`、YAML Frontmatter、JSONL 增量指纹、6 平台 Release 与 `install.sh`/`install.ps1`。
-- **`v0.2.0`（已发布）**：完成 HTML `author` 提取、`json` 截断一致性修复、6 种零重依赖长尾格式（`.json`/`.xml`/`.epub`/`.odt`/`.eml`/`.rtf`）、`sha2 0.11`、Actions `node24` 升级与流程图文档重构。
-- **`v0.2.1`（已发布）**：完成 PDF 独立/黏连页码围栏清理、RTF `\tab`/表格语义拆分、`markbrew inspect`、`--preset`、`completions`（含启用提示）、目录批处理 `--dry-run` 及 README 双版选型说明。
-- **`v0.3.0`（已发布）**：完成 Human-View 隐藏内容隔离与审计全链路（DOCX/PPTX 状态机与命名空间修复、XLSX/HTML/EPUB/DOCX/PPTX 可见性隔离、PDF `audit_only` 与 `--fail-on-hidden` 退出码 `5`、MCP 默认锁死 `keep` 与 `--allow-hidden-keep`、`inspect --security`）、协议升级至 `MITNC-1.1`、CLI 包名重命名为 `markbrew` 及 `.mcpb` / `server.json` 打包脚本。
-- **`v0.4.0`（已发布）**：新增零依赖 DOCX `OMML -> LaTeX` V1 转换与 `cn_format` 公式保护区（排除货币误判）；`release.yml` 合并 `x86_64-apple-darwin` 与 `aarch64-apple-darwin` 为单个 `macos-15-intel` job 并补齐固定版本 `mcp-publisher v1.8.47` 的 SHA-256 校验安装。
-- **`v0.5.0`（已发布）**：共享 `omml.rs` 接入 `pptx.rs` 实现 PPTX `OMML -> LaTeX` V2 与精简 `mc:AlternateContent` 公式防重；`release.yml` 放宽 `Build (macos-darwin)` 超时至 `60m`（实际仍冷编译 `35m 0s`）；首次启用并打通双渠道自动发布（`crates.io` 的 `markbrew-core`/`markbrew` 与 Official MCP Registry `io.github.usehaoV/markbrew`），`scripts/release.ps1` 增加 PS 5.1 JSON 判空、断线重连与双渠道在线核验。
-- **`v0.6.0`（已发布）**：新增 4 个零新依赖离线格式（`.ipynb` 平衡输出并跳过 base64 图片、`.yaml`/`.yml`、`.toml` 保真围栏、`.log` 去 ANSI 与折叠重复行），总格式数升至 17 种；实证定位 `Build (macos-darwin)` `35m 0s` 根因（tag ref 间缓存隔离致 `No cache found.` 且 `macos-15-intel` 串行慢编译），切回 Apple Silicon `macos-15` 并移除无效 `Swatinem/rust-cache@v2` 后耗时降至 `10m 36s`（提速约 3.3 倍）；发布后将 `scripts/release.ps1` 升级为 EOF 容错短请求 JSON 轮询并自动打印默认/瘦身版体积。
-- **`v0.7.0`（已发布）**：新增默认关闭的可选 `--features ocr` 外部 OCR 路由，内置 Top 3 适配器（`openai-compat`、`mineru` v4 四步异步协议、`cmd` 无 shell 子进程钩子）、`--ocr-dry-run` 零请求预估、本地 SHA-256 缓存、HTTPS / 禁重定向 / 防炸弹安全护栏，并保持 `markbrew mcp` 完全隔离；在 `deny.toml` 对 `webpki-root-certs` 精确放行 `CDLA-Permissive-2.0`、`tests/ocr.rs` 加入 crates.io `exclude`，完成智谱 `glm-4v-flash` 与 MinerU v4 `vlm` 真 API 冒烟并双渠道同步上线。
-- **`v0.10.0`（发版准备中）**：并入原 `v0.9.1` 切块缺陷修复与全面体检（`find_chunk_char_span` 失配返回 `None` 防误匹配、`Block::List`/`Block::Quote` 按行切分、`extract_overlap_suffix` 中文排版／多行结构／非首行表格拦截与词边界保护）；默认启用超大表格跨块按行拆分并重复表头（`preserve_tables = true/false`）；新增可选 `--chunk-parent-tokens` / `chunk_parent_tokens` 两阶段嵌套父子块切块，保持 `JSONL_SCHEMA_VERSION = 1` 向后兼容。
+- **`v0.1.0`--`v0.2.1`**：7 类核心格式 -> 13 种零重依赖格式、净化切块、并发批处理、4 工具 `stdio` MCP、GBK/Big5 自动解码、PDF `--pages`、Frontmatter、JSONL 指纹、`inspect` / `--preset` / `completions` / `--dry-run`。
+- **`v0.3.0`--`v0.5.0`**：Human-View 隐藏内容隔离与退出码 `5`、`MITNC-1.1`、DOCX/PPTX `OMML -> LaTeX`、`crates.io` 与 Official MCP Registry 双渠道上线。
+- **`v0.6.0`--`v0.7.0`**：零新依赖离线格式 `13 -> 17`（`.ipynb`/`.yaml`/`.toml`/`.log`）、macOS Release CI 提速约 3.3×；可选 `--features ocr` 外部路由（Top 3 适配器、缓存、`--ocr-dry-run`、MCP 隔离）。
+- **`v0.8.0`**：MinerU v4 输出默认轻归一化为 GFM（复用 `htmd`，保护代码块与跨格/嵌套/超大表）；DOCX 脚注／尾注／批注完整回收并沿用 `HiddenPolicy`。
+- **`v0.9.0`**：新增可选 `--chunk-context` 面包屑注入与 JSONL 导航元数据（`prev_chunk_id` / `next_chunk_id` / `char_start` / `char_end`，保持 `schema_version = 1`）。
+- **`v0.10.0`（已发布）**：修复 `find_chunk_char_span` 失配伪造偏移、`Block::List`/`Block::Quote` 切分粘连与 `extract_overlap_suffix` 中文空格／多行结构／非首行表格／词边界隐患；默认启用超大表跨块按行拆分并重复表头；新增可选 `--chunk-parent-tokens` / `chunk_parent_tokens` 两阶段嵌套父子块切块（同层导航链，`schema_version = 1` 兼容）。
