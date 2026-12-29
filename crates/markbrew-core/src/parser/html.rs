@@ -167,6 +167,466 @@ pub(crate) fn convert_html_to_blocks_with_ctx(
     Ok((markdown_to_blocks(&compact), findings))
 }
 
+const MAX_INLINE_HTML_TABLE_BYTES: usize = 256 * 1024;
+
+/// 轻归一化外部 OCR（如 MinerU v4 `full.md`）输出的 Markdown（零新依赖、全离线）：
+/// - 保护围栏代码块（`` ``` `` / `~~~`）不被改写；
+/// - 将非代码块行首的转义无序列表 `\- ` 恢复为标准 `- `；
+/// - 将非代码块中不含 `colspan` / `rowspan` / 嵌套 `<table>` 且未超限的
+///   HTML `<table>...</table>` 片段复用 `htmd` + `compact_html_markdown` 转为紧凑管道表；
+///   复杂表格、未闭合标签、超限片段或转换结果非管道表时原样保留。
+#[must_use]
+pub fn normalize_ocr_markdown(input: &str) -> String {
+    normalize_ocr_markdown_with_limit(input, MAX_INLINE_HTML_TABLE_BYTES)
+}
+
+fn normalize_ocr_markdown_with_limit(input: &str, max_table_bytes: usize) -> String {
+    if !input.contains("\\- ") && !contains_ascii_ignore_case(input, b"<table") {
+        return input.to_string();
+    }
+
+    let normalized_nl = input.replace("\r\n", "\n").replace('\r', "\n");
+    let src = normalized_nl.as_str();
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut pos = 0usize;
+    let mut open_fence: Option<(u8, usize)> = None;
+
+    while pos < len {
+        let line_end = src[pos..].find('\n').map_or(len, |rel| pos + rel);
+        let line = &src[pos..line_end];
+        let has_nl = line_end < len;
+
+        if let Some((fence_char, fence_len)) = open_fence {
+            out.push_str(line);
+            if has_nl {
+                out.push('\n');
+            }
+            if is_ocr_fence_close(line, fence_char, fence_len) {
+                open_fence = None;
+            }
+            pos = if has_nl { line_end + 1 } else { len };
+            continue;
+        }
+
+        if let Some(fence) = parse_ocr_fence_open(line) {
+            open_fence = Some(fence);
+            out.push_str(line);
+            if has_nl {
+                out.push('\n');
+            }
+            pos = if has_nl { line_end + 1 } else { len };
+            continue;
+        }
+
+        if let Some(table_rel_start) = find_table_open_tag(line) {
+            let table_start = pos + table_rel_start;
+            let prefix = &line[..table_rel_start];
+            let (table_end_opt, is_nested, exceeded_limit) =
+                scan_html_table_block(src, table_start, max_table_bytes);
+
+            let Some(table_end) = table_end_opt else {
+                // 未闭合或扫描超限：剩余文本原样保留，避免重复回溯扫描。
+                out.push_str(&src[pos..]);
+                break;
+            };
+
+            let table_html = &src[table_start..table_end];
+            let after_table_line_end = src[table_end..]
+                .find('\n')
+                .map_or(len, |rel| table_end + rel);
+            let after_has_nl = after_table_line_end < len;
+            let suffix = &src[table_end..after_table_line_end];
+
+            if !exceeded_limit
+                && !is_nested
+                && !table_has_span_attr(table_html)
+                && let Some(md_table) = convert_simple_html_table_to_markdown(table_html)
+            {
+                let prefix_trimmed = prefix.trim_end();
+                if !prefix_trimmed.is_empty() {
+                    out.push_str(prefix_trimmed);
+                    out.push_str("\n\n");
+                }
+                out.push_str(&md_table);
+                let suffix_trimmed = suffix.trim_start();
+                if !suffix_trimmed.is_empty() {
+                    out.push_str("\n\n");
+                    out.push_str(suffix_trimmed);
+                }
+            } else {
+                out.push_str(prefix);
+                out.push_str(table_html);
+                out.push_str(suffix);
+            }
+
+            if after_has_nl {
+                out.push('\n');
+                pos = after_table_line_end + 1;
+            } else {
+                pos = len;
+            }
+            continue;
+        }
+
+        out.push_str(&unescape_leading_list_marker(line));
+        if has_nl {
+            out.push('\n');
+        }
+        pos = if has_nl { line_end + 1 } else { len };
+    }
+
+    out
+}
+
+fn parse_ocr_fence_open(line: &str) -> Option<(u8, usize)> {
+    let trimmed = line.trim_start_matches(' ');
+    let leading = line.len() - trimmed.len();
+    if leading > 3 {
+        return None;
+    }
+    let first = *trimmed.as_bytes().first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let count = trimmed.bytes().take_while(|&b| b == first).count();
+    if count < 3 {
+        return None;
+    }
+    let info = &trimmed[count..];
+    if first == b'`' && info.contains('`') {
+        return None;
+    }
+    Some((first, count))
+}
+
+fn is_ocr_fence_close(line: &str, fence_char: u8, fence_len: usize) -> bool {
+    let trimmed = line.trim_start_matches(' ');
+    let leading = line.len() - trimmed.len();
+    if leading > 3 {
+        return false;
+    }
+    let count = trimmed.bytes().take_while(|&b| b == fence_char).count();
+    count >= fence_len && trimmed[count..].trim().is_empty()
+}
+
+fn unescape_leading_list_marker(line: &str) -> String {
+    let indent_len = line
+        .bytes()
+        .take_while(|b| *b == b' ' || *b == b'\t')
+        .count();
+    let rest = &line[indent_len..];
+    if let Some(after) = rest.strip_prefix("\\- ") {
+        format!("{}- {}", &line[..indent_len], after)
+    } else {
+        line.to_string()
+    }
+}
+
+fn find_table_open_tag(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i + 6 <= bytes.len() {
+        if bytes[i] == b'<'
+            && bytes[i + 1..i + 6].eq_ignore_ascii_case(b"table")
+            && (i + 6 == bytes.len()
+                || matches!(bytes[i + 6], b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r'))
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 扫描从 `table_start` 开始的 `<table>...</table>` 范围。
+/// 返回 `(matching_end_offset, has_nested_table, exceeded_limit)`。
+fn scan_html_table_block(
+    src: &str,
+    table_start: usize,
+    max_table_bytes: usize,
+) -> (Option<usize>, bool, bool) {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut i = table_start;
+    let mut depth = 0usize;
+    let mut has_nested = false;
+    let mut exceeded = false;
+
+    while i < len {
+        if i - table_start > max_table_bytes {
+            exceeded = true;
+        }
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+
+        if i + 6 <= len
+            && bytes[i + 1..i + 6].eq_ignore_ascii_case(b"table")
+            && (i + 6 == len || matches!(bytes[i + 6], b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r'))
+        {
+            if let Some(tag_end) = find_tag_close(bytes, i + 6) {
+                if depth > 0 {
+                    has_nested = true;
+                }
+                let self_closing = tag_end > i + 1
+                    && bytes[..tag_end]
+                        .iter()
+                        .rev()
+                        .find(|b| !b.is_ascii_whitespace())
+                        .is_some_and(|&b| b == b'/');
+                if !self_closing {
+                    depth += 1;
+                } else if depth == 0 {
+                    let end = tag_end + 1;
+                    if end - table_start > max_table_bytes {
+                        exceeded = true;
+                    }
+                    return (Some(end), has_nested, exceeded);
+                }
+                i = tag_end + 1;
+                continue;
+            }
+            return (None, has_nested, exceeded);
+        }
+
+        if i + 7 <= len
+            && bytes[i + 1..i + 7].eq_ignore_ascii_case(b"/table")
+            && (i + 7 == len || matches!(bytes[i + 7], b'>' | b' ' | b'\t' | b'\n' | b'\r'))
+            && let Some(tag_end) = find_tag_close(bytes, i + 7)
+        {
+            depth = depth.saturating_sub(1);
+            let end = tag_end + 1;
+            if depth == 0 {
+                if end - table_start > max_table_bytes {
+                    exceeded = true;
+                }
+                return (Some(end), has_nested, exceeded);
+            }
+            i = end;
+            continue;
+        }
+
+        i += 1;
+    }
+
+    (None, has_nested, exceeded)
+}
+
+fn find_tag_close(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn table_has_span_attr(table_html: &str) -> bool {
+    let bytes = table_html.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        let Some(tag_end) = find_tag_close(bytes, i + 1) else {
+            break;
+        };
+        if tag_contains_span_attr(&bytes[i + 1..tag_end]) {
+            return true;
+        }
+        i = tag_end + 1;
+    }
+    false
+}
+
+fn tag_contains_span_attr(tag_inner: &[u8]) -> bool {
+    let len = tag_inner.len();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < len {
+        let b = tag_inner[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            let mut j = i;
+            while j < len && tag_inner[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            for attr in [b"colspan".as_slice(), b"rowspan".as_slice()] {
+                if j + attr.len() <= len && tag_inner[j..j + attr.len()].eq_ignore_ascii_case(attr)
+                {
+                    let mut k = j + attr.len();
+                    while k < len && tag_inner[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    if k < len && tag_inner[k] == b'=' {
+                        return true;
+                    }
+                }
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn convert_simple_html_table_to_markdown(table_html: &str) -> Option<String> {
+    let prepared = if table_has_th_tag(table_html) {
+        None
+    } else {
+        promote_first_row_td_to_th(table_html)
+    };
+    let html = prepared.as_deref().unwrap_or(table_html);
+    let converter = build_html_converter();
+    let raw = converter.convert(html).ok()?;
+    let compact = compact_html_markdown(&raw);
+    let trimmed = compact.trim();
+    if is_valid_gfm_pipe_table(trimmed) {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn table_has_th_tag(table_html: &str) -> bool {
+    let bytes = table_html.as_bytes();
+    let mut i = 0usize;
+    while i + 3 <= bytes.len() {
+        if bytes[i] == b'<'
+            && bytes[i + 1..i + 3].eq_ignore_ascii_case(b"th")
+            && (i + 3 == bytes.len()
+                || matches!(bytes[i + 3], b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r'))
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// MinerU v4 常见无 `<th>` / `<thead>` 的 `<table><tr><td>...</td></tr>...</table>`：
+/// 在无合并单元格与无嵌套的前提下，将首行 `<td>` 提升为 `<th>` 以便 `htmd` 输出 GFM 管道表。
+fn promote_first_row_td_to_th(table_html: &str) -> Option<String> {
+    let bytes = table_html.as_bytes();
+    let mut tr_start = None;
+    let mut tr_end = None;
+    let mut i = 0usize;
+    while i + 3 <= bytes.len() {
+        if bytes[i] == b'<' {
+            if tr_start.is_none()
+                && bytes[i + 1..i + 3].eq_ignore_ascii_case(b"tr")
+                && (i + 3 == bytes.len()
+                    || matches!(bytes[i + 3], b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r'))
+                && let Some(close) = find_tag_close(bytes, i + 3)
+            {
+                tr_start = Some(i);
+                i = close + 1;
+                continue;
+            }
+            if tr_start.is_some()
+                && i + 4 <= bytes.len()
+                && bytes[i + 1..i + 4].eq_ignore_ascii_case(b"/tr")
+                && (i + 4 == bytes.len()
+                    || matches!(bytes[i + 4], b'>' | b' ' | b'\t' | b'\n' | b'\r'))
+                && let Some(close) = find_tag_close(bytes, i + 4)
+            {
+                tr_end = Some(close + 1);
+                break;
+            }
+        }
+        i += 1;
+    }
+    let (start, end) = (tr_start?, tr_end?);
+    let mut out = String::with_capacity(table_html.len());
+    out.push_str(&table_html[..start]);
+    let row_slice = &table_html[start..end];
+    let row_bytes = row_slice.as_bytes();
+    let mut j = 0usize;
+    let mut replaced = false;
+    while j < row_bytes.len() {
+        if row_bytes[j] == b'<'
+            && j + 3 <= row_bytes.len()
+            && row_bytes[j + 1..j + 3].eq_ignore_ascii_case(b"td")
+            && (j + 3 == row_bytes.len()
+                || matches!(row_bytes[j + 3], b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r'))
+        {
+            out.push_str("<th");
+            j += 3;
+            replaced = true;
+            continue;
+        }
+        if row_bytes[j] == b'<'
+            && j + 4 <= row_bytes.len()
+            && row_bytes[j + 1..j + 4].eq_ignore_ascii_case(b"/td")
+            && (j + 4 == row_bytes.len()
+                || matches!(row_bytes[j + 4], b'>' | b' ' | b'\t' | b'\n' | b'\r'))
+        {
+            out.push_str("</th");
+            j += 4;
+            replaced = true;
+            continue;
+        }
+        let ch = row_slice[j..].chars().next()?;
+        out.push(ch);
+        j += ch.len_utf8();
+    }
+    if !replaced {
+        return None;
+    }
+    out.push_str(&table_html[end..]);
+    Some(out)
+}
+
+fn is_valid_gfm_pipe_table(md: &str) -> bool {
+    let mut lines = md.lines().map(str::trim).filter(|l| !l.is_empty());
+    let Some(header) = lines.next() else {
+        return false;
+    };
+    let Some(sep) = lines.next() else {
+        return false;
+    };
+    if !(header.starts_with('|') && header.ends_with('|')) {
+        return false;
+    }
+    if !(sep.starts_with('|') && sep.ends_with('|')) {
+        return false;
+    }
+    let sep_inner = &sep[1..sep.len() - 1];
+    !sep_inner.is_empty()
+        && sep_inner.split('|').all(|cell| {
+            let c = cell.trim();
+            !c.is_empty()
+                && c.chars().any(|ch| ch == '-')
+                && c.chars().all(|ch| ch == '-' || ch == ':')
+        })
+}
+
 fn build_html_converter() -> HtmlToMarkdown {
     HtmlToMarkdown::builder()
         .skip_tags(HTML_SKIP_TAGS.to_vec())
@@ -627,5 +1087,74 @@ mod tests {
             .parse(html, "clean.html", &Limits::default())
             .expect("clean html parses");
         assert!(doc.pending_hidden.is_empty());
+    }
+
+    #[test]
+    fn normalizes_mineru_tables_and_escaped_lists_with_fallbacks() {
+        let raw = concat!(
+            "# 标题\n\n",
+            "\\- 第一项\n",
+            "  \\- 缩进子项\n",
+            "正文里的 \\- 不改写。\n\n",
+            "<table><thead><tr><th>语言</th><th>耗时</th></tr></thead>",
+            "<tbody><tr><td>Rust</td><td>1ms</td></tr></tbody></table>\n\n",
+            "<table><tr><td>无表头A</td><td>无表头B</td></tr><tr><td>1</td><td>2</td></tr></table>\n\n",
+            "```md\n",
+            "\\- 代码块内列表保持原样\n",
+            "<table><tr><th>保留</th></tr><tr><td>原HTML</td></tr></table>\n",
+            "```\n\n",
+            "<table><tr><td colspan=\"2\">合并单元格</td></tr><tr><td>a</td><td>b</td></tr></table>\n\n",
+            "<table><tr><td>外层<table><tr><td>嵌套</td></tr></table></td></tr></table>"
+        );
+
+        let out = normalize_ocr_markdown(raw);
+        assert!(out.contains("- 第一项"), "out:\n{out}");
+        assert!(out.contains("  - 缩进子项"), "out:\n{out}");
+        assert!(out.contains("正文里的 \\- 不改写。"), "out:\n{out}");
+        assert!(
+            out.contains("| 语言 | 耗时 |\n| --- | --- |\n| Rust | 1ms |"),
+            "out:\n{out}"
+        );
+        assert!(
+            out.contains("| 无表头A | 无表头B |\n| --- | --- |\n| 1 | 2 |"),
+            "headerless table should convert: \n{out}"
+        );
+        assert!(out.contains("\\- 代码块内列表保持原样"), "out:\n{out}");
+        assert!(
+            out.contains("<table><tr><th>保留</th></tr><tr><td>原HTML</td></tr></table>"),
+            "out:\n{out}"
+        );
+        assert!(
+            out.contains("<td colspan=\"2\">合并单元格</td>"),
+            "out:\n{out}"
+        );
+        assert!(
+            out.contains("外层<table><tr><td>嵌套</td></tr></table>"),
+            "out:\n{out}"
+        );
+
+        // 正文包含 colspan 字样不应误触发降级
+        let text_colspan = "<table><thead><tr><th>说明</th></tr></thead><tbody><tr><td>the colspan=2 text</td></tr></tbody></table>";
+        let text_colspan_out = normalize_ocr_markdown(text_colspan);
+        assert!(
+            text_colspan_out.contains("| 说明 |\n| --- |\n| the colspan=2 text |"),
+            "out:\n{text_colspan_out}"
+        );
+
+        // 超限与未闭合保底
+        let unclosed = "前文\n<table><tr><td>unclosed";
+        assert_eq!(normalize_ocr_markdown(unclosed), unclosed);
+
+        let oversized = "<table><thead><tr><th>A</th></tr></thead><tbody><tr><td>1234567890</td></tr></tbody></table>";
+        assert_eq!(normalize_ocr_markdown_with_limit(oversized, 16), oversized);
+
+        // 归一化结果进入 markdown_to_blocks 后生成一等 Table 与 List 块
+        let blocks = markdown_to_blocks(&out);
+        assert!(
+            blocks
+                .iter()
+                .any(|b| matches!(b, Block::List { ordered: false, .. }))
+        );
+        assert!(blocks.iter().any(|b| matches!(b, Block::Table { .. })));
     }
 }

@@ -2,7 +2,7 @@ use std::io::{Cursor, Read};
 use std::thread;
 use std::time::Duration;
 
-use markbrew_core::{CoreError, OcrPageRequest, OcrProvider};
+use markbrew_core::{CoreError, OcrPageRequest, OcrProvider, normalize_ocr_markdown};
 use serde_json::{Value, json};
 use ureq::Agent;
 use zip::ZipArchive;
@@ -433,7 +433,7 @@ fn extract_markdown_from_mineru_zip(
         format: "OCR",
         detail: format!("第 {page_number} 页 MinerU Markdown 不是有效 UTF-8：{err}"),
     })?;
-    Ok(text.trim().to_string())
+    Ok(normalize_ocr_markdown(text.trim()))
 }
 
 #[cfg(test)]
@@ -476,5 +476,38 @@ mod tests {
         }
         assert!(extract_markdown_from_mineru_zip(&empty_zip, 1).is_err());
         assert!(extract_markdown_from_mineru_zip(b"not a zip", 1).is_err());
+    }
+
+    #[test]
+    fn normalizes_full_md_html_table_and_escaped_list_in_zip() {
+        let mut buf = Vec::new();
+        {
+            let mut writer = zip::ZipWriter::new(Cursor::new(&mut buf));
+            writer
+                .start_file("nested/full.md", SimpleFileOptions::default())
+                .expect("start full");
+            writer
+                .write_all(
+                    concat!(
+                        "\\- 要点一\n\n",
+                        "<table><thead><tr><th>列A</th><th>列B</th></tr></thead>",
+                        "<tbody><tr><td>值1</td><td>值2</td></tr></tbody></table>\n\n",
+                        "<table><tr><td colspan=\"2\">保持原样</td></tr></table>"
+                    )
+                    .as_bytes(),
+                )
+                .expect("write full");
+            writer.finish().expect("finish zip");
+        }
+        let extracted = extract_markdown_from_mineru_zip(&buf, 1).expect("extract");
+        assert!(extracted.contains("- 要点一"), "got:\n{extracted}");
+        assert!(
+            extracted.contains("| 列A | 列B |\n| --- | --- |\n| 值1 | 值2 |"),
+            "got:\n{extracted}"
+        );
+        assert!(
+            extracted.contains("<td colspan=\"2\">保持原样</td>"),
+            "got:\n{extracted}"
+        );
     }
 }

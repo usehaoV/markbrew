@@ -6,6 +6,7 @@ use quick_xml::name::ResolveResult;
 use quick_xml::{NsReader, Reader as XmlReader, XmlVersion};
 use zip::ZipArchive;
 
+use crate::emitter::markdown::render_block;
 use crate::error::CoreError;
 use crate::ir::{
     Block, Document, FormatKind, HiddenAction, HiddenBasis, HiddenFinding, HiddenKind, HiddenPolicy,
@@ -60,7 +61,63 @@ impl FormatParser for DocxParser {
 
         let mut doc = Document::new(sanitize_source_name(name), FormatKind::Docx, bytes.len());
         populate_ooxml_core_meta(&mut archive, limits, &mut doc.meta);
-        parse_docx_document_xml(&doc_xml, &rels_map, &ordered_nums, limits, ctx, &mut doc)?;
+
+        let mut note_blocks: Vec<Block> = Vec::new();
+        let mut note_hidden: Vec<HiddenFinding> = Vec::new();
+        let mut note_warnings: Vec<String> = Vec::new();
+
+        let (footnote_labels, fn_blocks) = parse_optional_notes_part(
+            &mut archive,
+            "word/footnotes.xml",
+            "word/_rels/footnotes.xml.rels",
+            NotePartKind::Footnote,
+            &ordered_nums,
+            limits,
+            ctx,
+            &mut note_hidden,
+            &mut note_warnings,
+        )?;
+        note_blocks.extend(fn_blocks);
+
+        let (endnote_labels, en_blocks) = parse_optional_notes_part(
+            &mut archive,
+            "word/endnotes.xml",
+            "word/_rels/endnotes.xml.rels",
+            NotePartKind::Endnote,
+            &ordered_nums,
+            limits,
+            ctx,
+            &mut note_hidden,
+            &mut note_warnings,
+        )?;
+        note_blocks.extend(en_blocks);
+
+        let (_, comment_blocks) = parse_optional_notes_part(
+            &mut archive,
+            "word/comments.xml",
+            "word/_rels/comments.xml.rels",
+            NotePartKind::Comment,
+            &ordered_nums,
+            limits,
+            ctx,
+            &mut note_hidden,
+            &mut note_warnings,
+        )?;
+        note_blocks.extend(comment_blocks);
+
+        parse_docx_document_xml(
+            &doc_xml,
+            &rels_map,
+            &ordered_nums,
+            &footnote_labels,
+            &endnote_labels,
+            limits,
+            ctx,
+            &mut doc,
+        )?;
+        doc.blocks.extend(note_blocks);
+        doc.pending_hidden.extend(note_hidden);
+        doc.meta.warnings.extend(note_warnings);
         Ok(doc)
     }
 }
@@ -233,6 +290,7 @@ fn is_truthy_word_flag(val: Option<String>) -> bool {
 
 const MAX_XML_DEPTH: usize = 128;
 const MAX_ALT_CONTENT_EVENTS: usize = 50_000;
+const MAX_NOTES_PER_PART: usize = 512;
 
 const WORD_NS_TRANSITIONAL: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const WORD_NS_STRICT: &str = "http://purl.oclc.org/ooxml/wordprocessingml/main";
@@ -466,8 +524,16 @@ impl ParaFrame {
         }
     }
 
-    fn location_label(&self) -> String {
-        if self.in_txbx_at_open {
+    fn location_label(&self, prefix: Option<&str>) -> String {
+        if let Some(p) = prefix {
+            if self.in_txbx_at_open {
+                format!("{p} textbox p#{}", self.para_seq)
+            } else if self.in_tc_at_open && self.table_depth_at_open == 1 {
+                format!("{p} table cell p#{}", self.para_seq)
+            } else {
+                format!("{p} p#{}", self.para_seq)
+            }
+        } else if self.in_txbx_at_open {
             format!("textbox p#{}", self.para_seq)
         } else if self.in_tc_at_open && self.table_depth_at_open == 1 {
             format!("table cell p#{}", self.para_seq)
@@ -480,6 +546,9 @@ impl ParaFrame {
 struct DocxParseState<'a> {
     rels_map: &'a HashMap<String, String>,
     ordered_nums: &'a HashMap<String, bool>,
+    footnote_labels: &'a HashMap<String, String>,
+    endnote_labels: &'a HashMap<String, String>,
+    location_prefix: Option<&'a str>,
     limits: &'a Limits,
     ctx: &'a ParseContext,
     preview_cap: usize,
@@ -505,9 +574,13 @@ struct DocxParseState<'a> {
 }
 
 impl<'a> DocxParseState<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         rels_map: &'a HashMap<String, String>,
         ordered_nums: &'a HashMap<String, bool>,
+        footnote_labels: &'a HashMap<String, String>,
+        endnote_labels: &'a HashMap<String, String>,
+        location_prefix: Option<&'a str>,
         limits: &'a Limits,
         ctx: &'a ParseContext,
         doc: &'a mut Document,
@@ -515,6 +588,9 @@ impl<'a> DocxParseState<'a> {
         Self {
             rels_map,
             ordered_nums,
+            footnote_labels,
+            endnote_labels,
+            location_prefix,
             limits,
             ctx,
             preview_cap: limits.max_hidden_preview_chars.saturating_mul(2).max(256),
@@ -702,6 +778,8 @@ impl<'a> DocxParseState<'a> {
                 (DocxNs::Word, "ilvl") => self.apply_ilvl(event),
                 (DocxNs::Word, "numId") => self.apply_num_id(event),
                 (DocxNs::Word, "rFonts") => self.apply_r_fonts(event),
+                (DocxNs::Word, "footnoteReference") => self.apply_note_reference(event, false),
+                (DocxNs::Word, "endnoteReference") => self.apply_note_reference(event, true),
                 _ => {}
             },
             BufferedDocxEvent::Empty { ns, local, attrs } => match (ns, local.as_str()) {
@@ -745,6 +823,8 @@ impl<'a> DocxParseState<'a> {
                 (DocxNs::Word, "sz") => self.apply_sz(event),
                 (DocxNs::Word, "shd") => self.apply_shd(event),
                 (DocxNs::Word, "rFonts") => self.apply_r_fonts(event),
+                (DocxNs::Word, "footnoteReference") => self.apply_note_reference(event, false),
+                (DocxNs::Word, "endnoteReference") => self.apply_note_reference(event, true),
                 (DocxNs::Word, "tab") => {
                     if let Some(frame) = self.para_stack.last_mut()
                         && frame.in_r
@@ -927,7 +1007,7 @@ impl<'a> DocxParseState<'a> {
                 }
                 (DocxNs::Word, "p") => {
                     if let Some(frame) = self.para_stack.pop() {
-                        let base_loc = frame.location_label();
+                        let base_loc = frame.location_label(self.location_prefix);
                         frame.hidden_acc.flush_into(
                             &mut self.doc.pending_hidden,
                             &base_loc,
@@ -1102,6 +1182,23 @@ impl<'a> DocxParseState<'a> {
             } else if frame.in_p_r_pr {
                 frame.para_default_sz_half_pt = Some(sz);
             }
+        }
+    }
+
+    fn apply_note_reference(&mut self, event: &BufferedDocxEvent, is_endnote: bool) {
+        let Some(id) = event.attr("id") else {
+            return;
+        };
+        let label = if is_endnote {
+            self.endnote_labels.get(id)
+        } else {
+            self.footnote_labels.get(id)
+        };
+        if let Some(label) = label
+            && let Some(frame) = self.para_stack.last_mut()
+            && frame.in_r
+        {
+            frame.run_text.push_str(label);
         }
     }
 
@@ -1400,10 +1497,360 @@ fn read_alternate_content_events(
     Ok(choose_alternate_branch(first_choice, fallback))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NotePartKind {
+    Footnote,
+    Endnote,
+    Comment,
+}
+
+impl NotePartKind {
+    const fn entry_tag(self) -> &'static str {
+        match self {
+            Self::Footnote => "footnote",
+            Self::Endnote => "endnote",
+            Self::Comment => "comment",
+        }
+    }
+
+    const fn section_label(self) -> &'static str {
+        match self {
+            Self::Footnote => "脚注",
+            Self::Endnote => "尾注",
+            Self::Comment => "批注",
+        }
+    }
+
+    const fn location_base(self) -> &'static str {
+        match self {
+            Self::Footnote => "footnote",
+            Self::Endnote => "endnote",
+            Self::Comment => "comment",
+        }
+    }
+
+    const fn format_error_label(self) -> &'static str {
+        match self {
+            Self::Footnote => "脚注 XML",
+            Self::Endnote => "尾注 XML",
+            Self::Comment => "批注 XML",
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_optional_notes_part(
+    archive: &mut ZipArchive<Cursor<&[u8]>>,
+    xml_path: &str,
+    rels_path: &str,
+    kind: NotePartKind,
+    ordered_nums: &HashMap<String, bool>,
+    limits: &Limits,
+    ctx: &ParseContext,
+    out_hidden: &mut Vec<HiddenFinding>,
+    out_warnings: &mut Vec<String>,
+) -> Result<(HashMap<String, String>, Vec<Block>), CoreError> {
+    let Some(xml) = read_zip_entry_string(archive, xml_path, limits)? else {
+        return Ok((HashMap::new(), Vec::new()));
+    };
+    let rels_map = match read_zip_entry_string(archive, rels_path, limits)? {
+        Some(rels_xml) => parse_docx_rels(&rels_xml),
+        None => HashMap::new(),
+    };
+    parse_docx_notes_xml(
+        &xml,
+        &rels_map,
+        ordered_nums,
+        kind,
+        limits,
+        ctx,
+        out_hidden,
+        out_warnings,
+    )
+}
+
+fn is_skipped_note_type(note_type: Option<&str>) -> bool {
+    matches!(
+        note_type.map(str::trim),
+        Some("separator" | "continuationSeparator" | "continuationNotice")
+    )
+}
+
+fn format_comment_paragraph(
+    display_idx: usize,
+    author: Option<&str>,
+    date: Option<&str>,
+    body: &str,
+) -> String {
+    let author = author.map(str::trim).filter(|s| !s.is_empty());
+    let date = date.map(str::trim).filter(|s| !s.is_empty());
+    match (author, date) {
+        (Some(a), Some(d)) => format!("[批注 #{display_idx} | {a}, {d}]：{body}"),
+        (Some(a), None) => format!("[批注 #{display_idx} | {a}]：{body}"),
+        (None, Some(d)) => format!("[批注 #{display_idx} | {d}]：{body}"),
+        (None, None) => format!("[批注 #{display_idx}]：{body}"),
+    }
+}
+
+fn blocks_to_note_body(blocks: &[Block], kind: NotePartKind) -> String {
+    let parts: Vec<String> = blocks
+        .iter()
+        .filter_map(|b| render_block(b, true))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    match kind {
+        NotePartKind::Footnote | NotePartKind::Endnote => parts.join("\n  "),
+        NotePartKind::Comment => parts.join("\n"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_docx_notes_xml(
+    xml: &str,
+    rels_map: &HashMap<String, String>,
+    ordered_nums: &HashMap<String, bool>,
+    kind: NotePartKind,
+    limits: &Limits,
+    ctx: &ParseContext,
+    out_hidden: &mut Vec<HiddenFinding>,
+    out_warnings: &mut Vec<String>,
+) -> Result<(HashMap<String, String>, Vec<Block>), CoreError> {
+    let mut reader = NsReader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut buf = Vec::new();
+    let mut tag_stack: Vec<String> = Vec::new();
+
+    let empty_labels = HashMap::new();
+    let mut label_map: HashMap<String, String> = HashMap::new();
+    let mut section_items: Vec<Block> = Vec::new();
+    let mut display_idx = 0usize;
+    let mut truncated_warned = false;
+
+    struct ActiveNote {
+        id: String,
+        author: Option<String>,
+        date: Option<String>,
+        doc: Document,
+        loc_prefix: String,
+        depth: usize,
+        events: Vec<BufferedDocxEvent>,
+    }
+
+    let mut active: Option<ActiveNote> = None;
+
+    loop {
+        buf.clear();
+        let (resolved, ev) =
+            reader
+                .read_resolved_event_into(&mut buf)
+                .map_err(|err| CoreError::ParseError {
+                    format: "DOCX",
+                    detail: format!("{}解析失败：{err}", kind.format_error_label()),
+                })?;
+
+        match ev {
+            Event::Start(e) => {
+                if tag_stack.len() >= MAX_XML_DEPTH {
+                    return Err(CoreError::ParseError {
+                        format: "DOCX",
+                        detail: format!("XML 嵌套层级超过安全上限（{MAX_XML_DEPTH}）。"),
+                    });
+                }
+                let qname = e.name().as_ref().to_string();
+                let ns = classify_docx_ns(&resolved);
+                let local = e.local_name().as_ref().to_string();
+                tag_stack.push(qname);
+
+                if active.is_none() && ns == DocxNs::Word && local == kind.entry_tag() {
+                    let attrs = collect_attrs(&e);
+                    let note_type = attrs
+                        .iter()
+                        .find(|(k, _)| k == "type")
+                        .map(|(_, v)| v.as_str());
+                    if kind != NotePartKind::Comment && is_skipped_note_type(note_type) {
+                        continue;
+                    }
+                    if display_idx >= MAX_NOTES_PER_PART {
+                        if !truncated_warned {
+                            out_warnings.push(format!(
+                                "Word {}数量超过 {} 条安全上限，超出部分已截断。",
+                                kind.section_label(),
+                                MAX_NOTES_PER_PART
+                            ));
+                            truncated_warned = true;
+                        }
+                        continue;
+                    }
+                    let id = attrs
+                        .iter()
+                        .find(|(k, _)| k == "id")
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or_default();
+                    let author = attrs
+                        .iter()
+                        .find(|(k, _)| k == "author")
+                        .map(|(_, v)| v.clone());
+                    let date = attrs
+                        .iter()
+                        .find(|(k, _)| k == "date")
+                        .map(|(_, v)| v.clone());
+                    let loc_id = if id.is_empty() {
+                        (display_idx + 1).to_string()
+                    } else {
+                        id.clone()
+                    };
+                    active = Some(ActiveNote {
+                        id,
+                        author,
+                        date,
+                        doc: Document::new(String::new(), FormatKind::Docx, 0),
+                        loc_prefix: format!("{} #{loc_id}", kind.location_base()),
+                        depth: tag_stack.len(),
+                        events: Vec::new(),
+                    });
+                    continue;
+                }
+
+                if let Some(ref mut note) = active {
+                    if ns == DocxNs::Mc && local == "AlternateContent" {
+                        let mut total_events = 0usize;
+                        let selected = read_alternate_content_events(
+                            &mut reader,
+                            &mut buf,
+                            &mut tag_stack,
+                            &mut total_events,
+                        )?;
+                        note.events.extend(selected);
+                        continue;
+                    }
+                    note.events.push(BufferedDocxEvent::Start {
+                        ns,
+                        local,
+                        attrs: collect_attrs(&e),
+                    });
+                }
+            }
+            Event::Empty(e) => {
+                if let Some(ref mut note) = active {
+                    note.events.push(BufferedDocxEvent::Empty {
+                        ns: classify_docx_ns(&resolved),
+                        local: e.local_name().as_ref().to_string(),
+                        attrs: collect_attrs(&e),
+                    });
+                }
+            }
+            Event::Text(e) => {
+                if let Some(ref mut note) = active {
+                    let text = e.xml_content(XmlVersion::Implicit1_0).into_owned();
+                    note.events.push(BufferedDocxEvent::Text(text));
+                }
+            }
+            Event::GeneralRef(e) => {
+                if let Some(ref mut note) = active {
+                    let text = if let Ok(Some(ch)) = e.resolve_char_ref() {
+                        Some(ch.to_string())
+                    } else {
+                        let name = e.xml_content(XmlVersion::Implicit1_0);
+                        quick_xml::escape::resolve_xml_entity(&name).map(str::to_owned)
+                    };
+                    if let Some(t) = text {
+                        note.events.push(BufferedDocxEvent::Text(t));
+                    }
+                }
+            }
+            Event::End(e) => {
+                let name_buf = e.name();
+                let qname = name_buf.as_ref();
+                let depth_before_pop = tag_stack.len();
+                if tag_stack.last().is_some_and(|open| open.as_str() == qname) {
+                    tag_stack.pop();
+                }
+                let ns = classify_docx_ns(&resolved);
+                let local = e.local_name().as_ref().to_string();
+
+                let closing_note = active.as_ref().is_some_and(|note| {
+                    depth_before_pop == note.depth
+                        && ns == DocxNs::Word
+                        && local == kind.entry_tag()
+                });
+                if closing_note {
+                    if let Some(mut note) = active.take() {
+                        let mut state = DocxParseState::new(
+                            rels_map,
+                            ordered_nums,
+                            &empty_labels,
+                            &empty_labels,
+                            Some(&note.loc_prefix),
+                            limits,
+                            ctx,
+                            &mut note.doc,
+                        );
+                        for ev in &note.events {
+                            state.apply_event(ev);
+                        }
+                        out_hidden.extend(note.doc.pending_hidden);
+                        out_warnings.extend(note.doc.meta.warnings);
+
+                        let body = blocks_to_note_body(&note.doc.blocks, kind);
+                        if !body.is_empty() {
+                            display_idx += 1;
+                            let text = match kind {
+                                NotePartKind::Footnote => {
+                                    let label = format!("[^{display_idx}]");
+                                    if !note.id.is_empty() {
+                                        label_map.insert(note.id, label.clone());
+                                    }
+                                    format!("{label}: {body}")
+                                }
+                                NotePartKind::Endnote => {
+                                    let label = format!("[^e{display_idx}]");
+                                    if !note.id.is_empty() {
+                                        label_map.insert(note.id, label.clone());
+                                    }
+                                    format!("{label}: {body}")
+                                }
+                                NotePartKind::Comment => format_comment_paragraph(
+                                    display_idx,
+                                    note.author.as_deref(),
+                                    note.date.as_deref(),
+                                    &body,
+                                ),
+                            };
+                            section_items.push(Block::Paragraph(text));
+                        }
+                    }
+                    continue;
+                }
+
+                if let Some(ref mut note) = active {
+                    note.events.push(BufferedDocxEvent::End { ns, local });
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    if section_items.is_empty() {
+        return Ok((label_map, Vec::new()));
+    }
+
+    let mut out_blocks = Vec::with_capacity(section_items.len() + 1);
+    out_blocks.push(Block::SectionBreak {
+        label: Some(String::from(kind.section_label())),
+    });
+    out_blocks.extend(section_items);
+    Ok((label_map, out_blocks))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn parse_docx_document_xml(
     xml: &str,
     rels_map: &HashMap<String, String>,
     ordered_nums: &HashMap<String, bool>,
+    footnote_labels: &HashMap<String, String>,
+    endnote_labels: &HashMap<String, String>,
     limits: &Limits,
     ctx: &ParseContext,
     doc: &mut Document,
@@ -1412,7 +1859,16 @@ fn parse_docx_document_xml(
     reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
     let mut tag_stack: Vec<String> = Vec::new();
-    let mut state = DocxParseState::new(rels_map, ordered_nums, limits, ctx, doc);
+    let mut state = DocxParseState::new(
+        rels_map,
+        ordered_nums,
+        footnote_labels,
+        endnote_labels,
+        None,
+        limits,
+        ctx,
+        doc,
+    );
 
     loop {
         buf.clear();
@@ -2183,5 +2639,164 @@ mod tests {
                 .iter()
                 .all(|f| f.action == HiddenAction::Isolated)
         );
+    }
+
+    #[test]
+    fn parses_footnotes_endnotes_and_comments_respecting_hidden_policy_and_redact() {
+        let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:r><w:t>正文引用</w:t></w:r>
+      <w:r><w:footnoteReference w:id="2"/></w:r>
+      <w:r><w:t>以及尾注</w:t></w:r>
+      <w:r><w:endnoteReference w:id="1"/></w:r>
+      <w:r><w:t>还有空脚注</w:t></w:r>
+      <w:r><w:footnoteReference w:id="9"/></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+
+        let footnotes_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:t>SEP_IGNORE</w:t></w:r></w:p></w:footnote>
+  <w:footnote w:id="2">
+    <w:p>
+      <w:r><w:footnoteRef/></w:r>
+      <w:r><w:t>这是脚注内容</w:t></w:r>
+      <w:del><w:r><w:delText>FN_DEL</w:delText></w:r></w:del>
+      <w:r><w:rPr><w:vanish/></w:rPr><w:t>FN_HIDDEN</w:t></w:r>
+    </w:p>
+  </w:footnote>
+  <w:footnote w:id="9">
+    <w:p><w:r><w:rPr><w:vanish/></w:rPr><w:t>ONLY_HIDDEN_FN</w:t></w:r></w:p>
+  </w:footnote>
+</w:footnotes>"#;
+
+        let endnotes_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:endnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:endnote w:type="continuationSeparator" w:id="0"><w:p><w:r><w:t>CONT_IGNORE</w:t></w:r></w:p></w:endnote>
+  <w:endnote w:id="1">
+    <w:p><w:r><w:endnoteRef/></w:r><w:r><w:t>尾注说明</w:t></w:r></w:p>
+  </w:endnote>
+</w:endnotes>"#;
+
+        let comments_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:comment w:id="1" w:author="reviewer@example.com" w:date="2026-12-29T10:30:00Z">
+    <w:p>
+      <w:r><w:t>请联系 owner@example.com 核对</w:t></w:r>
+      <w:r><w:rPr><w:vanish/></w:rPr><w:t>CMT_HIDDEN</w:t></w:r>
+    </w:p>
+  </w:comment>
+  <w:comment w:id="2">
+    <w:p><w:r><w:t>无元数据批注</w:t></w:r></w:p>
+  </w:comment>
+</w:comments>"#;
+
+        let bytes = make_zip(&[
+            ("word/document.xml", doc_xml.as_bytes()),
+            ("word/footnotes.xml", footnotes_xml.as_bytes()),
+            ("word/endnotes.xml", endnotes_xml.as_bytes()),
+            ("word/comments.xml", comments_xml.as_bytes()),
+        ]);
+
+        let isolated = DocxParser
+            .parse_with_context(
+                &bytes,
+                "notes.docx",
+                &Limits::default(),
+                &ParseContext::default(),
+            )
+            .expect("docx with notes parses");
+        let rendered = format!("{:?}", isolated.blocks);
+        assert!(
+            rendered.contains("正文引用[^1]以及尾注[^e1]还有空脚注"),
+            "got: {rendered}"
+        );
+        assert!(
+            !rendered.contains("[^2]"),
+            "dangling hidden footnote anchor leaked: {rendered}"
+        );
+        assert!(rendered.contains("[^1]: 这是脚注内容"), "got: {rendered}");
+        assert!(rendered.contains("[^e1]: 尾注说明"), "got: {rendered}");
+        assert!(
+            rendered.contains("[批注 #1 | reviewer@example.com, 2026-12-29T10:30:00Z]：请联系 owner@example.com 核对"),
+            "got: {rendered}"
+        );
+        assert!(
+            rendered.contains("[批注 #2]：无元数据批注"),
+            "got: {rendered}"
+        );
+        for blocked in [
+            "SEP_IGNORE",
+            "CONT_IGNORE",
+            "FN_DEL",
+            "FN_HIDDEN",
+            "ONLY_HIDDEN_FN",
+            "CMT_HIDDEN",
+        ] {
+            assert!(!rendered.contains(blocked), "leaked {blocked}: {rendered}");
+        }
+        assert_eq!(isolated.pending_hidden.len(), 3);
+        assert!(
+            isolated
+                .pending_hidden
+                .iter()
+                .any(|f| f.location.starts_with("footnote #2"))
+        );
+        assert!(
+            isolated
+                .pending_hidden
+                .iter()
+                .any(|f| f.location.starts_with("footnote #9"))
+        );
+        assert!(
+            isolated
+                .pending_hidden
+                .iter()
+                .any(|f| f.location.starts_with("comment #1"))
+        );
+
+        // 走完整管道开启脱敏，确认批注作者邮箱与正文邮箱一并脱敏
+        let opts = crate::pipeline::PipelineOptions {
+            redact: true,
+            ..crate::pipeline::PipelineOptions::default()
+        };
+        let out = crate::pipeline::convert_bytes("notes.docx", &bytes, &opts)
+            .expect("pipeline with notes succeeds");
+        assert!(
+            !out.markdown.contains("reviewer@example.com"),
+            "md:\n{}",
+            out.markdown
+        );
+        assert!(
+            !out.markdown.contains("owner@example.com"),
+            "md:\n{}",
+            out.markdown
+        );
+        assert!(
+            out.markdown.contains("[REDACTED:EMAIL]"),
+            "md:\n{}",
+            out.markdown
+        );
+
+        // Keep 模式下隐藏脚注恢复输出并挂上锚点，但 w:del 仍保持剔除
+        let keep_ctx = ParseContext {
+            hidden_policy: HiddenPolicy::Keep,
+            ..ParseContext::default()
+        };
+        let kept = DocxParser
+            .parse_with_context(&bytes, "notes.docx", &Limits::default(), &keep_ctx)
+            .expect("docx keep notes parses");
+        let kept_rendered = format!("{:?}", kept.blocks);
+        assert!(
+            kept_rendered.contains("正文引用[^1]以及尾注[^e1]还有空脚注[^2]"),
+            "got: {kept_rendered}"
+        );
+        assert!(kept_rendered.contains("FN_HIDDEN"));
+        assert!(kept_rendered.contains("ONLY_HIDDEN_FN"));
+        assert!(kept_rendered.contains("CMT_HIDDEN"));
+        assert!(!kept_rendered.contains("FN_DEL"));
     }
 }

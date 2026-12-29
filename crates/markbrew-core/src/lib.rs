@@ -34,6 +34,7 @@ pub use ocr::{
     DEFAULT_OCR_CONCURRENCY, DEFAULT_OCR_MAX_PAGES, DEFAULT_OCR_MIN_CHARS, OcrDryRunPage,
     OcrDryRunReport, OcrPageImage, OcrPageRequest, OcrProvider, PdfOcrOptions,
 };
+pub use parser::html::normalize_ocr_markdown;
 pub use parser::pdf::{PageRange, parse_page_ranges, plan_pdf_ocr_dry_run};
 pub use pipeline::{
     PipelineOptions, PipelineOutput, convert_bytes, convert_bytes_with_ocr, convert_file,
