@@ -265,9 +265,9 @@ struct ListFilesResponse {
 /// `convert_file` 工具参数（扁平基础类型，确保所有 MCP 客户端 100% 兼容）。
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(crate) struct ConvertFileArgs {
-    /// 目标文档路径（绝对路径，或相对于首个 `--allow-root` 白名单目录的路径）。支持 docx / xlsx / pptx / epub / odt / pdf / csv / html / json / xml / eml / rtf / txt / md。
+    /// 目标文档路径（绝对路径，或相对于首个 `--allow-root` 白名单目录的路径）。支持 docx / xlsx / pptx / epub / odt / pdf / csv / html / json / xml / eml / rtf / ipynb / yaml / toml / log / txt / md。
     pub path: String,
-    /// 可选：显式指定输入格式（docx / xlsx / pptx / epub / odt / pdf / csv / html / json / xml / eml / rtf / txt）。
+    /// 可选：显式指定输入格式（docx / xlsx / pptx / epub / odt / pdf / csv / html / json / xml / eml / rtf / ipynb / yaml / toml / log / txt）。
     pub from: Option<String>,
     /// 可选：仅提取指定 PDF 页码范围（1 起始，如 `"1-3,5"`）。
     pub pages: Option<String>,
@@ -446,7 +446,7 @@ impl MarkbrewMcpServer {
             Some(raw) => {
                 let parsed = FormatKind::parse_label(raw).ok_or_else(|| {
                     format!(
-                        "不支持的 `from` 格式「{raw}」，可选 docx / xlsx / pptx / epub / odt / pdf / csv / html / json / xml / eml / rtf / txt。"
+                        "不支持的 `from` 格式「{raw}」，可选 docx / xlsx / pptx / epub / odt / pdf / csv / html / json / xml / eml / rtf / ipynb / yaml / toml / log / txt。"
                     )
                 })?;
                 if params.text_only
@@ -458,11 +458,15 @@ impl MarkbrewMcpServer {
                             | FormatKind::Xml
                             | FormatKind::Eml
                             | FormatKind::Rtf
+                            | FormatKind::Ipynb
+                            | FormatKind::Yaml
+                            | FormatKind::Toml
+                            | FormatKind::Log
                             | FormatKind::Txt
                     )
                 {
                     return Err(format!(
-                        "`convert_text` 仅支持文本类格式（html / csv / json / xml / eml / rtf / txt），不支持 `{raw}`；二进制文档请使用 `convert_file`。"
+                        "`convert_text` 仅支持文本类格式（html / csv / json / xml / eml / rtf / ipynb / yaml / toml / log / txt），不支持 `{raw}`；二进制文档请使用 `convert_file`。"
                     ));
                 }
                 Some(parsed)
@@ -735,7 +739,7 @@ impl MarkbrewMcpServer {
         Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
     }
 
-    /// 读取并离线转换白名单目录内的本地文档（支持 docx / xlsx / pptx / epub / odt / pdf / csv / html / json / xml / eml / rtf / txt / md）为纯净 Markdown、JSON 或 JSONL。
+    /// 读取并离线转换白名单目录内的本地文档（支持 docx / xlsx / pptx / epub / odt / pdf / csv / html / json / xml / eml / rtf / ipynb / yaml / toml / log / txt / md）为纯净 Markdown、JSON 或 JSONL。
     #[tool(
         name = "convert_file",
         annotations(title = "Convert Local Document", read_only_hint = true)
@@ -860,7 +864,7 @@ impl MarkbrewMcpServer {
                 Some(fmt) => Some(fmt),
                 None => {
                     return Ok(Self::tool_error(format!(
-                        "不支持的 `from` 格式「{raw}」，可选 docx / xlsx / pptx / epub / odt / pdf / csv / html / json / xml / eml / rtf / txt。"
+                        "不支持的 `from` 格式「{raw}」，可选 docx / xlsx / pptx / epub / odt / pdf / csv / html / json / xml / eml / rtf / ipynb / yaml / toml / log / txt。"
                     )));
                 }
             },

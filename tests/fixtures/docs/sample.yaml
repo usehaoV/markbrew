@@ -1,0 +1,12 @@
+# markbrew YAML 样本
+service:
+  name: markbrew   
+  version: "0.6.0"
+  offline: true
+formats:
+  - ipynb
+  - yaml
+  - toml
+  - log
+contact: demo@example.com
+

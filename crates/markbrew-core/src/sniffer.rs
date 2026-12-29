@@ -42,6 +42,10 @@ pub fn detect_format(
             "xml" => FormatKind::Xml,
             "eml" => FormatKind::Eml,
             "rtf" => FormatKind::Rtf,
+            "ipynb" => FormatKind::Ipynb,
+            "yaml" | "yml" => FormatKind::Yaml,
+            "toml" => FormatKind::Toml,
+            "log" => FormatKind::Log,
             "txt" | "md" | "markdown" => FormatKind::Txt,
             "doc" | "xls" | "ppt" => {
                 return Err(CoreError::UnsupportedFormat {
@@ -55,7 +59,7 @@ pub fn detect_format(
                 return Err(CoreError::UnsupportedFormat {
                     format: format!(".{other}"),
                     hint: String::from(
-                        "当前仅支持 .docx / .xlsx / .pptx / .epub / .odt / .pdf / .csv / .tsv / .html / .json / .xml / .eml / .rtf / .txt / .md。",
+                        "当前仅支持 .docx / .xlsx / .pptx / .epub / .odt / .pdf / .csv / .tsv / .html / .json / .xml / .eml / .rtf / .ipynb / .yaml / .yml / .toml / .log / .txt / .md。",
                     ),
                 });
             }
@@ -82,8 +86,8 @@ pub fn detect_format(
     }
 
     let sample_bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    if looks_like_json_bytes(sample_bytes) {
-        return Ok(FormatKind::Json);
+    if let Some(kind) = sniff_json_or_ipynb_bytes(sample_bytes) {
+        return Ok(kind);
     }
     let sample = String::from_utf8_lossy(&sample_bytes[..sample_bytes.len().min(8192)]);
     Ok(detect_text_format(&sample))
@@ -143,6 +147,10 @@ fn validate_magic_for_kind(kind: FormatKind, bytes: &[u8]) -> Result<(), CoreErr
         | FormatKind::Json
         | FormatKind::Xml
         | FormatKind::Eml
+        | FormatKind::Ipynb
+        | FormatKind::Yaml
+        | FormatKind::Toml
+        | FormatKind::Log
         | FormatKind::Txt => {
             if bytes.contains(&0) {
                 return Err(CoreError::BinaryContentInText);
@@ -202,6 +210,9 @@ pub fn detect_text_format(content: &str) -> FormatKind {
     if trimmed.is_empty() {
         return FormatKind::Txt;
     }
+    if looks_like_ipynb(trimmed) {
+        return FormatKind::Ipynb;
+    }
     if looks_like_json(trimmed) {
         return FormatKind::Json;
     }
@@ -229,17 +240,35 @@ pub fn looks_like_json(s: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
 }
 
-fn looks_like_json_bytes(bytes: &[u8]) -> bool {
-    let Some(&first) = bytes.iter().find(|b| !b.is_ascii_whitespace()) else {
+#[must_use]
+pub fn looks_like_ipynb(s: &str) -> bool {
+    let trimmed = s.trim();
+    if !trimmed.starts_with('{') {
         return false;
-    };
+    }
+    serde_json::from_str::<serde_json::Value>(trimmed).is_ok_and(|v| is_ipynb_json_value(&v))
+}
+
+fn is_ipynb_json_value(val: &serde_json::Value) -> bool {
+    val.as_object().is_some_and(|obj| {
+        obj.contains_key("nbformat") && obj.get("cells").is_some_and(serde_json::Value::is_array)
+    })
+}
+
+fn sniff_json_or_ipynb_bytes(bytes: &[u8]) -> Option<FormatKind> {
+    let &first = bytes.iter().find(|b| !b.is_ascii_whitespace())?;
     if first != b'{' && first != b'[' {
-        return false;
+        return None;
     }
     if bytes.len() > 2 * 1024 * 1024 {
-        return false;
+        return None;
     }
-    serde_json::from_slice::<serde_json::Value>(bytes).is_ok()
+    let val = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
+    if is_ipynb_json_value(&val) {
+        Some(FormatKind::Ipynb)
+    } else {
+        Some(FormatKind::Json)
+    }
 }
 
 #[must_use]
@@ -427,5 +456,31 @@ mod tests {
             detect_format("fake.rtf", b"not rtf", None),
             Err(CoreError::InvalidMagic { .. })
         ));
+        assert_eq!(
+            detect_format("-", br#"{"nbformat": 4, "cells": []}"#, None).expect("ipynb stdin"),
+            FormatKind::Ipynb
+        );
+        // 显式 .json 扩展名不抢普通 JSON 语义
+        assert_eq!(
+            detect_format("data.json", br#"{"nbformat": 4, "cells": []}"#, None)
+                .expect("explicit json ext"),
+            FormatKind::Json
+        );
+        assert_eq!(
+            detect_format("config.yaml", b"a: 1\n", None).expect("yaml ext"),
+            FormatKind::Yaml
+        );
+        assert_eq!(
+            detect_format("config.yml", b"a: 1\n", None).expect("yml ext"),
+            FormatKind::Yaml
+        );
+        assert_eq!(
+            detect_format("Cargo.toml", b"[package]\nname = \"x\"\n", None).expect("toml ext"),
+            FormatKind::Toml
+        );
+        assert_eq!(
+            detect_format("app.log", b"INFO ok\n", None).expect("log ext"),
+            FormatKind::Log
+        );
     }
 }

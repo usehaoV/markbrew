@@ -3,17 +3,21 @@ pub mod docx;
 pub mod eml;
 pub mod epub;
 pub mod html;
+pub mod ipynb;
 pub mod json;
+pub mod log;
 pub mod md_blocks;
 pub mod odt;
 mod omml;
 pub mod pdf;
 pub mod pptx;
 pub mod rtf;
+pub mod toml;
 pub mod txt;
 pub mod xlsx;
 mod xlsx_visibility;
 pub mod xml;
+pub mod yaml;
 pub mod zip_guard;
 
 use crate::error::CoreError;
@@ -45,6 +49,10 @@ pub fn parse_by_format_with_context(
         FormatKind::Xml => xml::XmlParser.parse_with_context(bytes, source_name, limits, ctx),
         FormatKind::Eml => eml::EmlParser.parse_with_context(bytes, source_name, limits, ctx),
         FormatKind::Rtf => rtf::RtfParser.parse_with_context(bytes, source_name, limits, ctx),
+        FormatKind::Ipynb => ipynb::IpynbParser.parse_with_context(bytes, source_name, limits, ctx),
+        FormatKind::Yaml => yaml::YamlParser.parse_with_context(bytes, source_name, limits, ctx),
+        FormatKind::Toml => toml::TomlParser.parse_with_context(bytes, source_name, limits, ctx),
+        FormatKind::Log => log::LogParser.parse_with_context(bytes, source_name, limits, ctx),
         FormatKind::Txt => txt::TxtParser.parse_with_context(bytes, source_name, limits, ctx),
     }
 }

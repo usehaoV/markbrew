@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-29
+
+### Added
+
+- **4 new zero-new-dependency offline formats (13 -> 17)**:
+  - **`.ipynb` (Jupyter Notebook, balanced mode)**: Reuses `serde_json` to keep Markdown cells (via `md_blocks` so they flow through `TransformPass`), code cells with kernel/cell language and `In [n]:` labels, ANSI-stripped `stream`/`text/plain` outputs (capped at 80 lines / 4,000 chars), and truncated `error` tracebacks (10 frames / 2,000 chars). Skips `image/*`, `audio/*`, `video/*`, and `application/pdf` base64 payloads with non-hidden warnings and summary counts. Also supports extensionless stdin sniffing when a JSON object contains `nbformat` and a `cells` array (explicit `.json` files stay `JSON`).
+  - **`.yaml` / `.yml` (zero-dependency faithful mode)**: Normalizes line endings, trims trailing whitespace and edge blank lines (50,000-line cap), emits fenced `yaml` code blocks, and warns on leading tab indentation or multi-document streams.
+  - **`.toml` (zero-dependency faithful mode)**: Normalizes line endings and trims trailing whitespace (50,000-line cap), emits fenced `toml` code blocks, counts table headers (`[...]` / `[[...]]`) while ignoring brackets inside multiline strings, and warns on unclosed headers.
+  - **`.log` (lightweight noise reduction)**: Single-pass UTF-8-safe ANSI escape stripper (CSI, OSC, and common 2-byte ESC sequences), collapses consecutive identical non-empty lines with `[... repeated N more times]` (100,000-line cap), emits fenced `log` code blocks, and summarizes removals in `warnings`.
+- **Fixtures & E2E tests**: Added synthetic desensitized fixtures `sample.ipynb`, `sample.yaml`, `sample.toml`, and `sample.log` under `tests/fixtures/docs/` with unit, sniffer, and CLI regression coverage.
+
+### Changed
+
+- **Release CI (`release.yml`)**: Switched `Build (macos-darwin)` from slow `macos-15-intel` (`35m 0s` on `v0.5.0`) to Apple Silicon `macos-15` (`aarch64-apple-darwin` native + `x86_64-apple-darwin` cross-compile) and removed `Swatinem/rust-cache@v2` from tag-triggered release jobs (GitHub Actions isolates cache scopes per ref, so `v0.5.0` logged `No cache found.` while wasting ~`90s` uploading a `544 MB` archive future tags could never reuse).
+
 ## [0.5.0] - 2026-12-29
 
 ### Added

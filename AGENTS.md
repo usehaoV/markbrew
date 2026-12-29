@@ -4,7 +4,7 @@
 
 `markbrew` -- 零 Python、零 ONNX 依赖的纯 Rust 单二进制文档转 Markdown CLI 与 MCP Server。把 Office、PDF、HTML 与文本原料离线「萃取」成面向 LLM 与中文场景的纯净 Markdown。
 
-- 多格式纯离线解析（13 种）：`.docx` / `.xlsx` / `.pptx` / `.epub` / `.odt` / 纯文本层 `.pdf` / `.csv`（含 `.tsv`）/ `.html` / `.json` / `.xml` / `.eml` / `.rtf` / `.txt`（含 `.md`）
+- 多格式纯离线解析（17 种）：`.docx` / `.xlsx` / `.pptx` / `.epub` / `.odt` / 纯文本层 `.pdf` / `.csv`（含 `.tsv`）/ `.html` / `.json` / `.xml` / `.eml` / `.rtf` / `.ipynb` / `.yaml`（含 `.yml`）/ `.toml` / `.log` / `.txt`（含 `.md`）
 - 核心数据流：`Input -> Sniffer & Guards -> FormatParser -> Document IR -> TransformPass -> Chunker -> Emitter -> Output`（完整 Mermaid 流程图见 `docs/architecture.md`）
 - 可组合 LLM 净化与可见性管道：默认隔离隐藏内容（Human-View，`--fail-on-hidden` 退出码 `5`）、剥离外链、中文排版净化、隐私与密钥脱敏、BPE Token 统计与按标题切块
 - 原生 Agent 集成：内置 `stdio` 模式 MCP Server（`markbrew mcp`），暴露 4 个只读工具，零配置接入编码助手

@@ -1,6 +1,6 @@
 # markbrew MCP 接入指南
 
-> 适用范围：`v0.5.0`（默认构建内置 `mcp` 特性，`stdio` 协议，纯离线运行，支持 13 种离线格式、隐藏内容默认隔离与 DOCX / PPTX OMML 公式转 LaTeX）。
+> 适用范围：`v0.6.0`（默认构建内置 `mcp` 特性，`stdio` 协议，纯离线运行，支持 17 种离线格式、隐藏内容默认隔离与 DOCX / PPTX OMML 公式转 LaTeX）。
 
 ## 1. Agent 推荐调用流程
 

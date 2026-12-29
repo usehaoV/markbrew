@@ -1,0 +1,6 @@
+[32mINFO[0m 2026-12-29T12:00:00Z markbrew started
+[33mWARN[0m 2026-12-29T12:00:01Z retry connection
+WARN 2026-12-29T12:00:01Z retry connection
+WARN 2026-12-29T12:00:01Z retry connection
+[31mERROR[0m 2026-12-29T12:00:02Z user demo@example.com timeout
+]8;;https://example.comINFO done]8;;

@@ -18,6 +18,10 @@ pub enum FormatKind {
     Xml,
     Eml,
     Rtf,
+    Ipynb,
+    Yaml,
+    Toml,
+    Log,
     Txt,
 }
 
@@ -37,6 +41,10 @@ impl FormatKind {
             Self::Xml => "XML",
             Self::Eml => "EML",
             Self::Rtf => "RTF",
+            Self::Ipynb => "IPYNB",
+            Self::Yaml => "YAML",
+            Self::Toml => "TOML",
+            Self::Log => "LOG",
             Self::Txt => "TXT",
         }
     }
@@ -57,6 +65,10 @@ impl FormatKind {
             "xml" => Some(Self::Xml),
             "eml" => Some(Self::Eml),
             "rtf" => Some(Self::Rtf),
+            "ipynb" => Some(Self::Ipynb),
+            "yaml" | "yml" => Some(Self::Yaml),
+            "toml" => Some(Self::Toml),
+            "log" => Some(Self::Log),
             "txt" | "text" | "md" | "markdown" => Some(Self::Txt),
             _ => None,
         }

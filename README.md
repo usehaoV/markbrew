@@ -6,14 +6,14 @@ Pour in messy docs. Brew pure Markdown for LLMs.
 
 `markbrew` 是零 Python、零 ONNX 依赖的纯 Rust 单二进制文档转 Markdown CLI 与 `stdio` MCP Server。把办公文档、PDF、网页、邮件与结构化文本离线萃取出干净、脱敏、省 Token 的 Markdown、JSON 或 JSONL。
 
-> 当前版本：`v0.5.0` -- 支持 **13 种纯离线格式**（`.docx` / `.xlsx` / `.pptx` / `.epub` / `.odt` / `.pdf` / `.csv` / `.html` / `.json` / `.xml` / `.eml` / `.rtf` / `.txt`），默认启用 Human-View 隐藏内容隔离与 DOCX / PPTX OMML 公式转 LaTeX。
+> 当前版本：`v0.6.0` -- 支持 **17 种纯离线格式**（`.docx` / `.xlsx` / `.pptx` / `.epub` / `.odt` / `.pdf` / `.csv` / `.html` / `.json` / `.xml` / `.eml` / `.rtf` / `.ipynb` / `.yaml` / `.toml` / `.log` / `.txt`），默认启用 Human-View 隐藏内容隔离与 DOCX / PPTX OMML 公式转 LaTeX。
 
 ## 一眼看懂工作流
 
 ```mermaid
 flowchart LR
     In["Input (File / stdin / Dir / MCP)"] --> Guard["Sniffer & Security Guards"]
-    Guard --> Parse["FormatParser (13 formats)"]
+    Guard --> Parse["FormatParser (17 formats)"]
     Parse --> IR["Document IR (meta + blocks)"]
     IR --> Pass["TransformPass (strip-links / clean-cn / redact)"]
     Pass --> Chunk["Chunker (optional heading-aware)"]
@@ -24,14 +24,14 @@ flowchart LR
 - **Agent 速读入口**：先看本图，再查下方「支持格式」与「最短路径」；架构、模块边界与安全决策流见 [docs/architecture.md](docs/architecture.md)。
 - **输入输出铁律**：`stdout` 只输出纯净转换结果（MCP 模式只输出 JSON-RPC 帧），诊断告警与 Token 统计全部写入 `stderr`。
 
-## 支持格式（13 种，全离线）
+## 支持格式（17 种，全离线）
 
 | 分类 | 格式（含别名） | 关键特性 |
 | :--- | :--- | :--- |
 | 办公与电子书 | `.docx` / `.xlsx` / `.pptx` / `.epub` / `.odt` | ZIP 魔数与防炸弹预检、DOCX / PPTX OMML 公式转 LaTeX（`$...$`/`$$...$$`）、PPTX 放映顺序与备注、EPUB 按 OPF `spine` 排序、ODT 表格尾空列裁剪 |
 | PDF | 纯文本层 `.pdf`（可选 `pdf` feature） | 按页 `--pages` 提取、多栏与表格、扫描件精准返回退出码 `4` 提示前置 OCR |
 | 表格与网页 | `.csv`（`.tsv`）/ `.html`（`.htm`） | 自动识别分隔符、HTML 去脚本样式并提取 `title` / `author` |
-| 结构化与长尾 | `.json` / `.xml` / `.eml` / `.rtf` / `.txt`（`.md`） | JSON 扁平数组转表、XML 去注释保真代码块、EML 折叠头与附件清单、RTF GBK/`\uN` 解码、GBK/GB18030/Big5 自动转码 |
+| 结构化与长尾 | `.json` / `.xml` / `.eml` / `.rtf` / `.ipynb` / `.yaml`（`.yml`）/ `.toml` / `.log` / `.txt`（`.md`） | JSON 扁平数组转表、XML 去注释保真代码块、EML 折叠头与附件清单、RTF GBK/`\uN` 解码、IPYNB 平衡输出并跳过 base64 图片、YAML/TOML 保真围栏、LOG 去 ANSI 与折叠重复行、GBK/GB18030/Big5 自动转码 |
 
 ## 版本选型：默认版 vs 瘦身版
 
@@ -41,7 +41,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | 包含 Cargo features | `tokens` + `pdf` + `mcp` | 全部关闭 |
 | Windows x64 体积（`v0.5.0` 实测） | `22.46 MiB` | `4.35 MiB` |
-| 支持格式 | 13 种（含纯文本层 `.pdf`） | 12 种（不含 `.pdf`，遇 PDF 返回退出码 `3`） |
+| 支持格式 | 17 种（含纯文本层 `.pdf`） | 16 种（不含 `.pdf`，遇 PDF 返回退出码 `3`） |
 | 净化管道（去链 / 中文排版 / 脱敏 / Frontmatter） | 全支持 | 全支持 |
 | `--preset` / `inspect` / `completions` | 全支持 | 全支持（PDF `inspect` 返回 `0` 并标 `feature_enabled: false`） |
 | `--chunk-tokens` 语义切块 | 支持（精确 BPE 计数） | 支持（确定性估算：中文 1 字约 1 tok，其余 4 字符约 1 tok） |

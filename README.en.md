@@ -6,14 +6,14 @@ Pour in messy docs. Brew pure Markdown for LLMs.
 
 `markbrew` is a pure-Rust, single-binary document-to-Markdown CLI and `stdio` MCP Server with **zero Python** and **zero ONNX** dependencies. It converts office documents, PDFs, web pages, emails, and structured text offline into clean, redacted, token-efficient Markdown, JSON, or JSONL.
 
-> Status: `v0.5.0` -- **13 offline formats** supported (`.docx`, `.xlsx`, `.pptx`, `.epub`, `.odt`, `.pdf`, `.csv`, `.html`, `.json`, `.xml`, `.eml`, `.rtf`, `.txt`), with Human-View hidden-content isolation and DOCX / PPTX OMML-to-LaTeX math enabled by default.
+> Status: `v0.6.0` -- **17 offline formats** supported (`.docx`, `.xlsx`, `.pptx`, `.epub`, `.odt`, `.pdf`, `.csv`, `.html`, `.json`, `.xml`, `.eml`, `.rtf`, `.ipynb`, `.yaml`, `.toml`, `.log`, `.txt`), with Human-View hidden-content isolation and DOCX / PPTX OMML-to-LaTeX math enabled by default.
 
 ## Pipeline at a Glance
 
 ```mermaid
 flowchart LR
     In["Input (File / stdin / Dir / MCP)"] --> Guard["Sniffer & Security Guards"]
-    Guard --> Parse["FormatParser (13 formats)"]
+    Guard --> Parse["FormatParser (17 formats)"]
     Parse --> IR["Document IR (meta + blocks)"]
     IR --> Pass["TransformPass (strip-links / clean-cn / redact)"]
     Pass --> Chunk["Chunker (optional heading-aware)"]
@@ -24,14 +24,14 @@ flowchart LR
 - **For Agents & new contributors**: Start with the diagram above, then the format table and quickstart below. Full architecture and decision flowcharts live in [docs/architecture.md](docs/architecture.md) (Chinese).
 - **Stream contract**: `stdout` carries pure output only (JSON-RPC frames in MCP mode). All warnings and token reports go to `stderr`.
 
-## Supported Formats (13 Offline Formats)
+## Supported Formats (17 Offline Formats)
 
 | Category | Formats (aliases) | Key Highlights |
 | :--- | :--- | :--- |
 | Office & E-books | `.docx` / `.xlsx` / `.pptx` / `.epub` / `.odt` | ZIP magic & bomb preflight, DOCX / PPTX OMML-to-LaTeX math (`$...$`/`$$...$$`), PPTX slide order + notes, EPUB OPF `spine` order, ODT empty trailing column trim |
 | PDF | Text-layer `.pdf` (optional `pdf` feature) | `--pages` range extraction, multi-column & tables, scanned-PDF detection returning exit code `4` |
 | Tables & Web | `.csv` (`.tsv`) / `.html` (`.htm`) | Delimiter detection, script/style stripping, `title` / `author` metadata extraction |
-| Structured & Text | `.json` / `.xml` / `.eml` / `.rtf` / `.txt` (`.md`) | Flat JSON arrays to tables, comment-stripped XML code blocks, EML folding/MIME/attachments, RTF GBK/`\uN`, GBK/GB18030/Big5 auto-decode |
+| Structured & Text | `.json` / `.xml` / `.eml` / `.rtf` / `.ipynb` / `.yaml` (`.yml`) / `.toml` / `.log` / `.txt` (`.md`) | Flat JSON arrays to tables, comment-stripped XML code blocks, EML folding/MIME/attachments, RTF GBK/`\uN`, IPYNB balanced outputs skipping base64 images, faithful YAML/TOML fences, ANSI-stripped deduplicated logs, GBK/GB18030/Big5 auto-decode |
 
 ## Which Edition: Default vs Slim
 
@@ -41,7 +41,7 @@ If unsure, **pick the default build**. Choose the slim build only when binary si
 | :--- | :--- | :--- |
 | Cargo features enabled | `tokens` + `pdf` + `mcp` | None |
 | Windows x64 binary (`v0.5.0`) | `22.46 MiB` | `4.35 MiB` |
-| Formats | 13 (incl. text-layer `.pdf`) | 12 (no `.pdf`; PDF exits with code `3`) |
+| Formats | 17 (incl. text-layer `.pdf`) | 16 (no `.pdf`; PDF exits with code `3`) |
 | Transform passes (strip-links / clean-cn / redact / frontmatter) | All included | All included |
 | `--preset` / `inspect` / `completions` | All included | All included (`inspect` on PDF exits `0` with `feature_enabled: false`) |
 | `--chunk-tokens` semantic chunking | Exact BPE counts | Deterministic estimate (1 CJK char ≈ 1 tok, 4 non-CJK chars ≈ 1 tok) |

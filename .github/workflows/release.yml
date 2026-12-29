@@ -19,36 +19,33 @@ jobs:
             os: ubuntu-latest
             targets: x86_64-unknown-linux-gnu
             rustup_targets: x86_64-unknown-linux-gnu
-            cache_key: release-x86_64-unknown-linux-gnu
             ext: tar.gz
             bin: markbrew
           - label: x86_64-unknown-linux-musl
             os: ubuntu-latest
             targets: x86_64-unknown-linux-musl
             rustup_targets: x86_64-unknown-linux-musl
-            cache_key: release-x86_64-unknown-linux-musl
             ext: tar.gz
             bin: markbrew
           - label: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
             targets: aarch64-unknown-linux-gnu
             rustup_targets: aarch64-unknown-linux-gnu
-            cache_key: release-aarch64-unknown-linux-gnu
             ext: tar.gz
             bin: markbrew
-          # Build both macOS targets in one macos-15-intel job to share host proc-macro cache and avoid runner queue contention.
+          # Build both macOS targets on Apple Silicon (macos-15) to share host proc-macro cache
+          # while avoiding slow macos-15-intel CPUs (v0.5.0 cold dual-build took 35m0s on Intel).
+          # Only 1 ARM64 runner slot is requested to reduce queue contention.
           - label: macos-darwin
-            os: macos-15-intel
-            targets: x86_64-apple-darwin aarch64-apple-darwin
-            rustup_targets: x86_64-apple-darwin,aarch64-apple-darwin
-            cache_key: release-macos-dual
+            os: macos-15
+            targets: aarch64-apple-darwin x86_64-apple-darwin
+            rustup_targets: aarch64-apple-darwin,x86_64-apple-darwin
             ext: tar.gz
             bin: markbrew
           - label: x86_64-pc-windows-msvc
             os: windows-latest
             targets: x86_64-pc-windows-msvc
             rustup_targets: x86_64-pc-windows-msvc
-            cache_key: release-x86_64-pc-windows-msvc
             ext: zip
             bin: markbrew.exe
     runs-on: ${{ matrix.os }}
@@ -63,9 +60,9 @@ jobs:
         with:
           targets: ${{ matrix.rustup_targets }}
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.cache_key }}
+      # GitHub Actions caches are scoped per ref, so caches saved on previous tags (e.g. v0.4.0)
+      # are never visible to new release tags (e.g. v0.5.0); skipping rust-cache avoids wasting
+      # ~90s uploading a 544 MB archive that future tags cannot reuse.
 
       - name: Build and package binaries (Unix)
         if: runner.os != 'Windows'

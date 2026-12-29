@@ -798,6 +798,96 @@ fn cli_converts_office_and_text_fixtures() {
     assert!(rtf_stdout.contains("[REDACTED:EMAIL]"));
     assert!(!rtf_stdout.contains("SimSun"));
     assert!(!rtf_stdout.contains("IgnoreGen"));
+
+    // 13. IPYNB：保留 Markdown / 代码 / 精简输出、跳过 base64 图片提示并剥离 traceback ANSI
+    let ipynb_out = Command::new(bin_path())
+        .args([
+            dir.join("sample.ipynb").to_str().expect("utf8 path"),
+            "--frontmatter",
+            "--redact",
+        ])
+        .output()
+        .expect("run markbrew on sample.ipynb");
+    assert!(
+        ipynb_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ipynb_out.stderr)
+    );
+    let ipynb_stdout = String::from_utf8_lossy(&ipynb_out.stdout);
+    assert!(ipynb_stdout.contains("format: IPYNB"));
+    assert!(ipynb_stdout.contains("title: \"Markbrew Demo Notebook\""));
+    assert!(ipynb_stdout.contains("# Markbrew Notebook 样本"));
+    assert!(ipynb_stdout.contains("In [1]:"));
+    assert!(ipynb_stdout.contains("```python"));
+    assert!(ipynb_stdout.contains("<Figure size 640x480 with 1 Axes>"));
+    assert!(!ipynb_stdout.contains("iVBORw0KGgo"));
+    assert!(ipynb_stdout.contains("已跳过 1 个图片"));
+    assert!(ipynb_stdout.contains("ValueError: bad input"));
+    assert!(!ipynb_stdout.contains('\x1b'));
+    assert!(ipynb_stdout.contains("[REDACTED:EMAIL]"));
+
+    // 14. YAML：保真规范化并保留 yaml 围栏
+    let yaml_out = Command::new(bin_path())
+        .args([
+            dir.join("sample.yaml").to_str().expect("utf8 path"),
+            "--frontmatter",
+            "--redact",
+        ])
+        .output()
+        .expect("run markbrew on sample.yaml");
+    assert!(
+        yaml_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&yaml_out.stderr)
+    );
+    let yaml_stdout = String::from_utf8_lossy(&yaml_out.stdout);
+    assert!(yaml_stdout.contains("format: YAML"));
+    assert!(yaml_stdout.contains("```yaml"));
+    assert!(yaml_stdout.contains("name: markbrew\n"));
+    assert!(yaml_stdout.contains("[REDACTED:EMAIL]"));
+
+    // 15. TOML：保真规范化、多行字符串内方括号不误报
+    let toml_out = Command::new(bin_path())
+        .args([
+            dir.join("sample.toml").to_str().expect("utf8 path"),
+            "--frontmatter",
+            "--redact",
+        ])
+        .output()
+        .expect("run markbrew on sample.toml");
+    assert!(
+        toml_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&toml_out.stderr)
+    );
+    let toml_stdout = String::from_utf8_lossy(&toml_out.stdout);
+    assert!(toml_stdout.contains("format: TOML"));
+    assert!(toml_stdout.contains("```toml"));
+    assert!(toml_stdout.contains("[package]\nname = \"markbrew\""));
+    assert!(toml_stdout.contains("[REDACTED:EMAIL]"));
+    assert!(!String::from_utf8_lossy(&toml_out.stderr).contains("未闭合"));
+
+    // 16. LOG：去 ANSI、折叠连续重复行、保留脱敏能力
+    let log_out = Command::new(bin_path())
+        .args([
+            dir.join("sample.log").to_str().expect("utf8 path"),
+            "--frontmatter",
+            "--redact",
+        ])
+        .output()
+        .expect("run markbrew on sample.log");
+    assert!(
+        log_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&log_out.stderr)
+    );
+    let log_stdout = String::from_utf8_lossy(&log_out.stdout);
+    assert!(log_stdout.contains("format: LOG"));
+    assert!(log_stdout.contains("```log"));
+    assert!(!log_stdout.contains('\x1b'));
+    assert!(log_stdout.contains("[... repeated 2 more times]"));
+    assert!(log_stdout.contains("INFO done"));
+    assert!(log_stdout.contains("[REDACTED:EMAIL]"));
 }
 
 #[test]

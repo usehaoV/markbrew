@@ -1,0 +1,15 @@
+# markbrew TOML 样本
+[package]   
+name = "markbrew"
+version = "0.6.0"
+
+[[bin]]
+name = "markbrew"
+path = "src/main.rs"
+
+[notes]
+description = """
+多行文本中的 [not a table 不应触发告警。
+联系邮箱: demo@example.com
+"""
+
