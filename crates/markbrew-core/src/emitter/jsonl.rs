@@ -10,6 +10,10 @@ use crate::traits::Emitter;
 /// JSONL 输出 Schema 版本号，供 RAG 管道做兼容性校验。
 pub const JSONL_SCHEMA_VERSION: u32 = 1;
 
+fn slice_is_empty<T>(slice: &&[T]) -> bool {
+    slice.is_empty()
+}
+
 /// JSON Lines (JSONL) 渲染器：
 /// - 传入切块时，每条切块输出为独立一行紧凑 JSON（面向向量库／RAG 批处理流）；
 /// - 未切块时，整篇文档输出为单行紧凑 JSON。
@@ -39,6 +43,10 @@ struct JsonlChunkRecord<'a> {
     doc_sha256: Option<&'a str>,
     source: &'a str,
     format: FormatKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    author: Option<&'a str>,
     chunk_index: usize,
     chunk_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -52,6 +60,14 @@ struct JsonlChunkRecord<'a> {
     heading_path: &'a [String],
     #[serde(skip_serializing_if = "Option::is_none")]
     section_label: Option<&'a str>,
+    #[serde(skip_serializing_if = "slice_is_empty")]
+    section_labels: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    page_start: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    page_end: Option<usize>,
+    #[serde(skip_serializing_if = "slice_is_empty")]
+    block_types: &'a [String],
     content: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     token_count: Option<usize>,
@@ -144,6 +160,8 @@ impl Emitter for JsonlEmitter {
                     doc_sha256: doc.meta.sha256.as_deref(),
                     source: &doc.meta.source_name,
                     format: doc.meta.format,
+                    title: doc.meta.title.as_deref(),
+                    author: doc.meta.author.as_deref(),
                     chunk_index: chunk.index,
                     chunk_count: total,
                     chunk_level: chunk.chunk_level,
@@ -152,6 +170,10 @@ impl Emitter for JsonlEmitter {
                     char_end: chunk.char_end,
                     heading_path: &chunk.heading_path,
                     section_label: chunk.section_label.as_deref(),
+                    section_labels: &chunk.section_labels,
+                    page_start: chunk.page_start,
+                    page_end: chunk.page_end,
+                    block_types: &chunk.block_types,
                     content: &chunk.content,
                     token_count: chunk.token_count,
                 };
@@ -222,6 +244,10 @@ mod tests {
                 char_end: Some(3),
                 chunk_level: None,
                 parent_index: None,
+                section_labels: vec![String::from("Page 1")],
+                page_start: Some(1),
+                page_end: Some(1),
+                block_types: vec![String::from("heading"), String::from("text")],
             },
             Chunk {
                 index: 1,
@@ -233,6 +259,10 @@ mod tests {
                 char_end: Some(8),
                 chunk_level: None,
                 parent_index: None,
+                section_labels: vec![String::from("Page 2")],
+                page_start: Some(2),
+                page_end: Some(2),
+                block_types: vec![String::from("table")],
             },
         ];
         let multi = JsonlEmitter::default()
@@ -260,6 +290,11 @@ mod tests {
         assert_eq!(second["char_start"], 5);
         assert_eq!(second["char_end"], 8);
         assert_eq!(second["section_label"], "Page 2");
+        assert_eq!(first["section_labels"], serde_json::json!(["Page 1"]));
+        assert_eq!(first["page_start"], 1);
+        assert_eq!(first["page_end"], 1);
+        assert_eq!(first["block_types"], serde_json::json!(["heading", "text"]));
+        assert_eq!(second["block_types"], serde_json::json!(["table"]));
 
         // 单 chunk 不输出 prev_chunk_id / next_chunk_id，缺失偏移时省略 char_start / char_end
         let single_chunk = vec![Chunk {
@@ -272,6 +307,10 @@ mod tests {
             char_end: None,
             chunk_level: None,
             parent_index: None,
+            section_labels: Vec::new(),
+            page_start: None,
+            page_end: None,
+            block_types: Vec::new(),
         }];
         let single_chunk_jsonl = JsonlEmitter::default()
             .emit(&doc, Some(&single_chunk), &report)
@@ -285,6 +324,12 @@ mod tests {
         assert!(only.get("char_end").is_none());
         assert!(only.get("chunk_level").is_none());
         assert!(only.get("parent_chunk_id").is_none());
+        assert!(only.get("section_labels").is_none());
+        assert!(only.get("page_start").is_none());
+        assert!(only.get("page_end").is_none());
+        assert!(only.get("block_types").is_none());
+        assert!(only.get("title").is_none());
+        assert!(only.get("author").is_none());
     }
 
     #[test]
@@ -302,6 +347,10 @@ mod tests {
                 char_end: Some(4),
                 chunk_level: Some(ChunkLevel::Parent),
                 parent_index: None,
+                section_labels: Vec::new(),
+                page_start: None,
+                page_end: None,
+                block_types: Vec::new(),
             },
             Chunk {
                 index: 1,
@@ -313,6 +362,10 @@ mod tests {
                 char_end: Some(2),
                 chunk_level: Some(ChunkLevel::Child),
                 parent_index: Some(0),
+                section_labels: Vec::new(),
+                page_start: None,
+                page_end: None,
+                block_types: Vec::new(),
             },
             Chunk {
                 index: 2,
@@ -324,6 +377,10 @@ mod tests {
                 char_end: Some(10),
                 chunk_level: Some(ChunkLevel::Parent),
                 parent_index: None,
+                section_labels: Vec::new(),
+                page_start: None,
+                page_end: None,
+                block_types: Vec::new(),
             },
             Chunk {
                 index: 3,
@@ -335,6 +392,10 @@ mod tests {
                 char_end: Some(8),
                 chunk_level: Some(ChunkLevel::Child),
                 parent_index: Some(2),
+                section_labels: Vec::new(),
+                page_start: None,
+                page_end: None,
+                block_types: Vec::new(),
             },
         ];
 

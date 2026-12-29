@@ -101,6 +101,10 @@ mod tests {
             char_end: Some(10),
             chunk_level: None,
             parent_index: None,
+            section_labels: Vec::new(),
+            page_start: None,
+            page_end: None,
+            block_types: Vec::new(),
         }];
         let with_chunks = JsonEmitter::default()
             .emit(&doc, Some(&chunks), &report)

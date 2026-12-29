@@ -371,6 +371,18 @@ pub struct Chunk {
     /// 可选：子块所属父块的 `index`（未启用父子块切块或父块自身时为 `None`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_index: Option<usize>,
+    /// 可选：当前切块覆盖的全部去重章节标签（按出现顺序；空则不序列化）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub section_labels: Vec<String>,
+    /// 可选：从 `Page N` / `Slide N` 章节标签解析的起始页／幻灯片号（1 起始）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_start: Option<usize>,
+    /// 可选：从 `Page N` / `Slide N` 章节标签解析的结束页／幻灯片号（1 起始）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_end: Option<usize>,
+    /// 可选：当前切块包含的去重块类型（heading/text/table/code/list/quote；空则不序列化）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub block_types: Vec<String>,
 }
 
 /// 中文排版净化统计。

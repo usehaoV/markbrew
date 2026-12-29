@@ -62,7 +62,91 @@ struct RenderedAtom {
     span_text: Option<String>,
     protected: bool,
     kind_label: &'static str,
+    block_type: &'static str,
     source: Option<SourceItem>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct BlockTypeFlags {
+    heading: bool,
+    text: bool,
+    table: bool,
+    code: bool,
+    list: bool,
+    quote: bool,
+}
+
+impl BlockTypeFlags {
+    fn record(&mut self, block_type: &str) {
+        match block_type {
+            "heading" => self.heading = true,
+            "text" => self.text = true,
+            "table" => self.table = true,
+            "code" => self.code = true,
+            "list" => self.list = true,
+            "quote" => self.quote = true,
+            _ => {}
+        }
+    }
+
+    fn to_vec(self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.heading {
+            out.push(String::from("heading"));
+        }
+        if self.text {
+            out.push(String::from("text"));
+        }
+        if self.table {
+            out.push(String::from("table"));
+        }
+        if self.code {
+            out.push(String::from("code"));
+        }
+        if self.list {
+            out.push(String::from("list"));
+        }
+        if self.quote {
+            out.push(String::from("quote"));
+        }
+        out
+    }
+}
+
+fn parse_section_page_number(label: &str) -> Option<usize> {
+    let trimmed = label.trim();
+    if let Some(rest) = trimmed.strip_prefix("Page ") {
+        let n = rest.trim().parse::<usize>().ok()?;
+        return (n > 0).then_some(n);
+    }
+    if let Some(rest) = trimmed.strip_prefix("Slide ") {
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        if digits.is_empty() {
+            return None;
+        }
+        let remainder = &rest[digits.len()..];
+        if !remainder.is_empty()
+            && !remainder.starts_with(':')
+            && !remainder.starts_with(char::is_whitespace)
+        {
+            return None;
+        }
+        let n = digits.parse::<usize>().ok()?;
+        return (n > 0).then_some(n);
+    }
+    None
+}
+
+fn compute_page_range(labels: &[String]) -> (Option<usize>, Option<usize>) {
+    let mut min_p: Option<usize> = None;
+    let mut max_p: Option<usize> = None;
+    for label in labels {
+        if let Some(n) = parse_section_page_number(label) {
+            min_p = Some(min_p.map_or(n, |cur| cur.min(n)));
+            max_p = Some(max_p.map_or(n, |cur| cur.max(n)));
+        }
+    }
+    (min_p, max_p)
 }
 
 struct TableAtom {
@@ -76,6 +160,8 @@ struct TableAtom {
 struct RawChunk {
     heading_path: Vec<String>,
     section_label: Option<String>,
+    section_labels: Vec<String>,
+    block_types: Vec<String>,
     parts: Vec<String>,
     span_parts: Vec<String>,
     has_synthetic_header: bool,
@@ -85,6 +171,7 @@ struct RawChunk {
 
 struct ChunkAccumulator {
     pending_heading_blocks: Vec<String>,
+    pending_has_heading: bool,
     parts: Vec<String>,
     span_parts: Vec<String>,
     has_synthetic_header: bool,
@@ -92,6 +179,8 @@ struct ChunkAccumulator {
     has_body: bool,
     heading_path: Vec<String>,
     section_label: Option<String>,
+    section_labels: Vec<String>,
+    block_types: BlockTypeFlags,
     last_safe_text: Option<String>,
     sources: Vec<SourceItem>,
     raw_chunks: Vec<RawChunk>,
@@ -107,6 +196,7 @@ impl ChunkAccumulator {
     ) -> Self {
         Self {
             pending_heading_blocks: Vec::new(),
+            pending_has_heading: false,
             parts: Vec::new(),
             span_parts: Vec::new(),
             has_synthetic_header: false,
@@ -114,6 +204,8 @@ impl ChunkAccumulator {
             has_body: false,
             heading_path,
             section_label,
+            section_labels: Vec::new(),
+            block_types: BlockTypeFlags::default(),
             last_safe_text: None,
             sources: Vec::new(),
             raw_chunks: Vec::new(),
@@ -122,17 +214,34 @@ impl ChunkAccumulator {
         }
     }
 
+    fn record_section_label(&mut self, label: &Option<String>) {
+        if let Some(raw) = label {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !self.section_labels.iter().any(|l| l == trimmed) {
+                self.section_labels.push(trimmed.to_string());
+            }
+        }
+    }
+
     fn flush(&mut self) {
         if !self.parts.is_empty() {
+            if self.section_labels.is_empty() {
+                let fallback = self.section_label.clone();
+                self.record_section_label(&fallback);
+            }
             self.raw_chunks.push(RawChunk {
                 heading_path: self.heading_path.clone(),
                 section_label: self.section_label.clone(),
+                section_labels: std::mem::take(&mut self.section_labels),
+                block_types: self.block_types.to_vec(),
                 parts: std::mem::take(&mut self.parts),
                 span_parts: std::mem::take(&mut self.span_parts),
                 has_synthetic_header: std::mem::take(&mut self.has_synthetic_header),
                 overlap_tail: self.last_safe_text.take(),
                 sources: std::mem::take(&mut self.sources),
             });
+            self.block_types = BlockTypeFlags::default();
+            self.pending_has_heading = false;
             self.tokens = 0;
             self.has_body = false;
         }
@@ -142,6 +251,7 @@ impl ChunkAccumulator {
         if !atom.protected {
             self.last_safe_text = Some(atom.text.clone());
         }
+        self.block_types.record(atom.block_type);
         if let Some(span_text) = atom.span_text {
             self.span_parts.push(span_text);
             self.has_synthetic_header = true;
@@ -161,6 +271,11 @@ impl ChunkAccumulator {
             if self.parts.is_empty() {
                 self.heading_path = heading_path.to_vec();
                 self.section_label = section_label.clone();
+            }
+            self.record_section_label(section_label);
+            if self.pending_has_heading {
+                self.block_types.heading = true;
+                self.pending_has_heading = false;
             }
             self.span_parts
                 .extend(self.pending_heading_blocks.iter().cloned());
@@ -207,6 +322,7 @@ impl ChunkAccumulator {
                     self.heading_path = heading_path.to_vec();
                     self.section_label = section_label.clone();
                 }
+                self.record_section_label(section_label);
                 self.push_atom_parts(atom);
                 self.tokens = self.tokens.saturating_add(atom_tokens);
                 self.has_body = true;
@@ -223,6 +339,7 @@ impl ChunkAccumulator {
                 self.section_label = section_label.clone();
             }
 
+            self.record_section_label(section_label);
             self.push_atom_parts(atom);
             self.tokens = self.tokens.saturating_add(atom_tokens);
             self.has_body = true;
@@ -429,6 +546,7 @@ fn pack_document_blocks(
 
                 if let Some(rendered) = render_block(block, preserve_tables) {
                     acc.pending_heading_blocks.push(rendered);
+                    acc.pending_has_heading = true;
                 }
             }
             Block::Table { headers, rows } => {
@@ -479,6 +597,7 @@ fn pack_document_blocks(
                         span_text: None,
                         protected: true,
                         kind_label: "代码块",
+                        block_type: "code",
                         source,
                     }],
                     false,
@@ -512,6 +631,7 @@ fn pack_document_blocks(
                             span_text: None,
                             protected: false,
                             kind_label: "文本段",
+                            block_type: if is_list { "list" } else { "quote" },
                             source,
                         }
                     })
@@ -540,6 +660,7 @@ fn pack_document_blocks(
                             span_text: None,
                             protected: false,
                             kind_label: "文本段",
+                            block_type: "text",
                             source,
                         }
                     })
@@ -573,6 +694,7 @@ fn pack_source_items(
         match item {
             SourceItem::Heading { rendered } => {
                 acc.pending_heading_blocks.push(rendered.clone());
+                acc.pending_has_heading = true;
             }
             SourceItem::Table {
                 headers,
@@ -607,6 +729,7 @@ fn pack_source_items(
                         span_text: None,
                         protected: true,
                         kind_label: "代码块",
+                        block_type: "code",
                         source: None,
                     }],
                     false,
@@ -617,6 +740,11 @@ fn pack_source_items(
                 );
             }
             SourceItem::List { rendered } | SourceItem::Quote { rendered } => {
+                let block_type = if matches!(item, SourceItem::List { .. }) {
+                    "list"
+                } else {
+                    "quote"
+                };
                 let atoms = split_oversized_lines(rendered, max_tokens, encoding)
                     .into_iter()
                     .map(|piece| RenderedAtom {
@@ -624,6 +752,7 @@ fn pack_source_items(
                         span_text: None,
                         protected: false,
                         kind_label: "文本段",
+                        block_type,
                         source: None,
                     })
                     .collect();
@@ -644,6 +773,7 @@ fn pack_source_items(
                         span_text: None,
                         protected: false,
                         kind_label: "文本段",
+                        block_type: "text",
                         source: None,
                     })
                     .collect();
@@ -718,6 +848,7 @@ fn emit_raw_chunks(
             None
         };
 
+        let (page_start, page_end) = compute_page_range(&raw.section_labels);
         let index = *next_index;
         *next_index += 1;
         result.push(Chunk {
@@ -730,6 +861,10 @@ fn emit_raw_chunks(
             char_end,
             chunk_level,
             parent_index,
+            section_labels: raw.section_labels,
+            page_start,
+            page_end,
+            block_types: raw.block_types,
         });
     }
 
@@ -848,6 +983,7 @@ fn split_oversized_table(
                 span_text,
                 protected: true,
                 kind_label: "表格",
+                block_type: "table",
                 source: None,
             },
             row_start: 0,
@@ -889,6 +1025,7 @@ fn split_oversized_table(
                     span_text,
                     protected: true,
                     kind_label: "表格",
+                    block_type: "table",
                     source: None,
                 },
                 row_start: current_start,
@@ -911,6 +1048,7 @@ fn split_oversized_table(
                     span_text,
                     protected: true,
                     kind_label: "表格",
+                    block_type: "table",
                     source: None,
                 },
                 row_start: row_idx,
@@ -930,6 +1068,7 @@ fn split_oversized_table(
                 span_text,
                 protected: true,
                 kind_label: "表格",
+                block_type: "table",
                 source: None,
             },
             row_start: current_start,
@@ -2133,5 +2272,93 @@ mod tests {
             assert!(child.content.starts_with("[上下文："));
             prev_c_end = ce;
         }
+    }
+
+    #[test]
+    fn populates_chunk_provenance_page_range_block_types_and_doc_meta_in_jsonl() {
+        use crate::emitter::jsonl::{JSONL_SCHEMA_VERSION, JsonlEmitter};
+        use crate::ir::PipelineReport;
+
+        assert_eq!(parse_section_page_number("Page 1"), Some(1));
+        assert_eq!(parse_section_page_number("Page 12"), Some(12));
+        assert_eq!(parse_section_page_number("Slide 3: Roadmap"), Some(3));
+        assert_eq!(parse_section_page_number("Slide 4"), Some(4));
+        assert_eq!(parse_section_page_number("Page 0"), None);
+        assert_eq!(parse_section_page_number("SlideDeck 2"), None);
+        assert_eq!(parse_section_page_number("Sales 2026"), None);
+        assert_eq!(parse_section_page_number("脚注"), None);
+
+        let mut doc = Document::new(String::from("report.pdf"), FormatKind::Pdf, 2048);
+        doc.meta.title = Some(String::from("年度白皮书"));
+        doc.meta.author = Some(String::from("架构组"));
+        doc.blocks = vec![
+            Block::SectionBreak {
+                label: Some(String::from("Page 1")),
+            },
+            Block::Paragraph(String::from("无标题纯段落内容")),
+            Block::SectionBreak {
+                label: Some(String::from("Page 2")),
+            },
+            Block::Heading {
+                level: 2,
+                text: String::from("数据概览"),
+            },
+            Block::Table {
+                headers: vec![String::from("指标"), String::from("值")],
+                rows: vec![vec![String::from("QPS"), String::from("1000")]],
+            },
+            Block::List {
+                ordered: false,
+                items: vec![String::from("要点一")],
+            },
+            Block::Quote(String::from("关键引用")),
+            Block::CodeBlock {
+                lang: Some(String::from("rust")),
+                code: String::from("fn main() {}"),
+            },
+        ];
+
+        let chunks = chunk_document(
+            &mut doc,
+            &ChunkOptions {
+                max_tokens: 512,
+                ..ChunkOptions::default()
+            },
+        )
+        .expect("chunking succeeds");
+        assert_eq!(chunks.len(), 2);
+
+        assert_eq!(chunks[0].section_labels, vec!["Page 1"]);
+        assert_eq!(chunks[0].page_start, Some(1));
+        assert_eq!(chunks[0].page_end, Some(1));
+        assert_eq!(chunks[0].block_types, vec!["text"]);
+
+        assert_eq!(chunks[1].section_labels, vec!["Page 2"]);
+        assert_eq!(chunks[1].page_start, Some(2));
+        assert_eq!(chunks[1].page_end, Some(2));
+        assert_eq!(
+            chunks[1].block_types,
+            vec!["heading", "table", "code", "list", "quote"]
+        );
+
+        let jsonl = JsonlEmitter::default()
+            .emit(&doc, Some(&chunks), &PipelineReport::default())
+            .expect("jsonl emit succeeds");
+        let parsed: Vec<serde_json::Value> = jsonl
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("valid json"))
+            .collect();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0]["schema_version"], JSONL_SCHEMA_VERSION);
+        assert_eq!(parsed[0]["title"], "年度白皮书");
+        assert_eq!(parsed[0]["author"], "架构组");
+        assert_eq!(parsed[0]["section_labels"], serde_json::json!(["Page 1"]));
+        assert_eq!(parsed[0]["page_start"], 1);
+        assert_eq!(parsed[0]["page_end"], 1);
+        assert_eq!(parsed[0]["block_types"], serde_json::json!(["text"]));
+        assert_eq!(
+            parsed[1]["block_types"],
+            serde_json::json!(["heading", "table", "code", "list", "quote"])
+        );
     }
 }
