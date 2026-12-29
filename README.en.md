@@ -6,7 +6,7 @@ Pour in messy docs. Brew pure Markdown for LLMs.
 
 `markbrew` is a pure-Rust, single-binary document-to-Markdown CLI and `stdio` MCP Server with **zero Python** and **zero ONNX** dependencies. It converts office documents, PDFs, web pages, emails, and structured text offline into clean, redacted, token-efficient Markdown, JSON, or JSONL.
 
-> Status: `v0.4.0` -- **13 offline formats** supported (`.docx`, `.xlsx`, `.pptx`, `.epub`, `.odt`, `.pdf`, `.csv`, `.html`, `.json`, `.xml`, `.eml`, `.rtf`, `.txt`), with Human-View hidden-content isolation and DOCX OMML-to-LaTeX math enabled by default.
+> Status: `v0.5.0` -- **13 offline formats** supported (`.docx`, `.xlsx`, `.pptx`, `.epub`, `.odt`, `.pdf`, `.csv`, `.html`, `.json`, `.xml`, `.eml`, `.rtf`, `.txt`), with Human-View hidden-content isolation and DOCX / PPTX OMML-to-LaTeX math enabled by default.
 
 ## Pipeline at a Glance
 
@@ -28,7 +28,7 @@ flowchart LR
 
 | Category | Formats (aliases) | Key Highlights |
 | :--- | :--- | :--- |
-| Office & E-books | `.docx` / `.xlsx` / `.pptx` / `.epub` / `.odt` | ZIP magic & bomb preflight, DOCX OMML-to-LaTeX math (`$...$`/`$$...$$`), PPTX slide order + notes, EPUB OPF `spine` order, ODT empty trailing column trim |
+| Office & E-books | `.docx` / `.xlsx` / `.pptx` / `.epub` / `.odt` | ZIP magic & bomb preflight, DOCX / PPTX OMML-to-LaTeX math (`$...$`/`$$...$$`), PPTX slide order + notes, EPUB OPF `spine` order, ODT empty trailing column trim |
 | PDF | Text-layer `.pdf` (optional `pdf` feature) | `--pages` range extraction, multi-column & tables, scanned-PDF detection returning exit code `4` |
 | Tables & Web | `.csv` (`.tsv`) / `.html` (`.htm`) | Delimiter detection, script/style stripping, `title` / `author` metadata extraction |
 | Structured & Text | `.json` / `.xml` / `.eml` / `.rtf` / `.txt` (`.md`) | Flat JSON arrays to tables, comment-stripped XML code blocks, EML folding/MIME/attachments, RTF GBK/`\uN`, GBK/GB18030/Big5 auto-decode |
@@ -70,6 +70,15 @@ $env:MARKBREW_VARIANT = 'slim'; irm https://raw.githubusercontent.com/usehaoV/ma
 ```
 
 > Windows hot-swap upgrade: If a running MCP client locks `markbrew.exe`, `install.ps1` automatically renames the old binary to `markbrew.old.<timestamp>.bak` and replaces it in place without interrupting the active session. Unlocked `.bak` files are cleaned up silently on the next install after clients restart.
+
+Beyond prebuilt release archives, two ecosystem channels are provided starting with `v0.5.0`:
+
+```sh
+# crates.io (requires Rust >= 1.92; add --no-default-features for the slim build)
+cargo install markbrew
+```
+
+- **Official MCP Registry**: Listed as `io.github.usehaoV/markbrew` (`stdio` transport, linking platform `.mcpb` bundles with SHA-256 checksums).
 
 ### 2. Three Core Commands
 

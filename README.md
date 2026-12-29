@@ -6,7 +6,7 @@ Pour in messy docs. Brew pure Markdown for LLMs.
 
 `markbrew` 是零 Python、零 ONNX 依赖的纯 Rust 单二进制文档转 Markdown CLI 与 `stdio` MCP Server。把办公文档、PDF、网页、邮件与结构化文本离线萃取出干净、脱敏、省 Token 的 Markdown、JSON 或 JSONL。
 
-> 当前版本：`v0.4.0` -- 支持 **13 种纯离线格式**（`.docx` / `.xlsx` / `.pptx` / `.epub` / `.odt` / `.pdf` / `.csv` / `.html` / `.json` / `.xml` / `.eml` / `.rtf` / `.txt`），默认启用 Human-View 隐藏内容隔离与 DOCX OMML 公式转 LaTeX。
+> 当前版本：`v0.5.0` -- 支持 **13 种纯离线格式**（`.docx` / `.xlsx` / `.pptx` / `.epub` / `.odt` / `.pdf` / `.csv` / `.html` / `.json` / `.xml` / `.eml` / `.rtf` / `.txt`），默认启用 Human-View 隐藏内容隔离与 DOCX / PPTX OMML 公式转 LaTeX。
 
 ## 一眼看懂工作流
 
@@ -28,7 +28,7 @@ flowchart LR
 
 | 分类 | 格式（含别名） | 关键特性 |
 | :--- | :--- | :--- |
-| 办公与电子书 | `.docx` / `.xlsx` / `.pptx` / `.epub` / `.odt` | ZIP 魔数与防炸弹预检、DOCX OMML 公式转 LaTeX（`$...$`/`$$...$$`）、PPTX 放映顺序与备注、EPUB 按 OPF `spine` 排序、ODT 表格尾空列裁剪 |
+| 办公与电子书 | `.docx` / `.xlsx` / `.pptx` / `.epub` / `.odt` | ZIP 魔数与防炸弹预检、DOCX / PPTX OMML 公式转 LaTeX（`$...$`/`$$...$$`）、PPTX 放映顺序与备注、EPUB 按 OPF `spine` 排序、ODT 表格尾空列裁剪 |
 | PDF | 纯文本层 `.pdf`（可选 `pdf` feature） | 按页 `--pages` 提取、多栏与表格、扫描件精准返回退出码 `4` 提示前置 OCR |
 | 表格与网页 | `.csv`（`.tsv`）/ `.html`（`.htm`） | 自动识别分隔符、HTML 去脚本样式并提取 `title` / `author` |
 | 结构化与长尾 | `.json` / `.xml` / `.eml` / `.rtf` / `.txt`（`.md`） | JSON 扁平数组转表、XML 去注释保真代码块、EML 折叠头与附件清单、RTF GBK/`\uN` 解码、GBK/GB18030/Big5 自动转码 |
@@ -70,6 +70,15 @@ $env:MARKBREW_VARIANT = 'slim'; irm https://raw.githubusercontent.com/usehaoV/ma
 ```
 
 > Windows 原地升级提示：若运行中的 MCP 客户端正在占用 `markbrew.exe`，`install.ps1` 会自动把旧文件改名为 `markbrew.old.<时间戳>.bak` 并换入新版（不中断当前会话）；重启客户端后，下次运行 `install.ps1` 会静默清理已解锁的 `.bak`。
+
+除预编译二进制外，从 `v0.5.0` 起也提供两个生态渠道入口：
+
+```sh
+# crates.io（需 Rust 工具链 >= 1.92；瘦身版可加 --no-default-features）
+cargo install markbrew
+```
+
+- **Official MCP Registry**：命名空间为 `io.github.usehaoV/markbrew`（`stdio` 传输，关联各平台 `.mcpb` 发行包与 SHA-256 校验）。
 
 ### 2. 三条高频命令
 

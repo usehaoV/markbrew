@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 
 use quick_xml::events::Event;
@@ -11,6 +11,7 @@ use crate::ir::{
     Block, Document, FormatKind, HiddenAction, HiddenBasis, HiddenFinding, HiddenKind, HiddenPolicy,
 };
 use crate::limits::Limits;
+use crate::parser::omml::{OmmlEvent, render_omml_events};
 use crate::parser::zip_guard::{
     populate_ooxml_core_meta, preflight_zip_archive, read_zip_entry_string,
 };
@@ -73,6 +74,7 @@ impl FormatParser for PptxParser {
         let mut isolated_hidden_slides = 0usize;
         let mut excluded_notes_slides = 0usize;
         let mut excluded_notes_chars = 0usize;
+        let mut omath_warned_tags = HashSet::new();
 
         for (idx, slide_path) in slide_paths.iter().enumerate() {
             let slide_num = idx + 1;
@@ -127,6 +129,7 @@ impl FormatParser for PptxParser {
                 slide_size,
                 limits,
                 ctx,
+                &mut omath_warned_tags,
                 &mut doc.meta.warnings,
                 &mut doc.pending_hidden,
             )?;
@@ -476,11 +479,16 @@ const PML_NS_TRANSITIONAL: &str = "http://schemas.openxmlformats.org/presentatio
 const PML_NS_STRICT: &str = "http://purl.oclc.org/ooxml/presentationml/main";
 const DML_NS_TRANSITIONAL: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
 const DML_NS_STRICT: &str = "http://purl.oclc.org/ooxml/drawingml/main";
+const MATH_NS_TRANSITIONAL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/math";
+const MATH_NS_STRICT: &str = "http://purl.oclc.org/ooxml/officeDocument/math";
+const MC_NS: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PptxNs {
     Pml,
     Dml,
+    Math,
+    Mc,
     Other,
 }
 
@@ -489,10 +497,29 @@ fn classify_pptx_ns(resolved: &ResolveResult<'_>) -> PptxNs {
         ResolveResult::Bound(ns) => match ns.as_ref() {
             PML_NS_TRANSITIONAL | PML_NS_STRICT => PptxNs::Pml,
             DML_NS_TRANSITIONAL | DML_NS_STRICT => PptxNs::Dml,
+            MATH_NS_TRANSITIONAL | MATH_NS_STRICT => PptxNs::Math,
+            MC_NS => PptxNs::Mc,
             _ => PptxNs::Other,
         },
         ResolveResult::Unbound | ResolveResult::Unknown(_) => PptxNs::Other,
     }
+}
+
+#[derive(Default)]
+struct AltContentState {
+    choice_saw_omath: bool,
+    in_choice: bool,
+    in_fallback: bool,
+}
+
+fn collect_omml_attrs(e: &quick_xml::events::BytesStart<'_>) -> Vec<(String, String)> {
+    let mut attrs = Vec::new();
+    for attr in e.attributes().flatten() {
+        if let Ok(val) = attr.normalized_value(XmlVersion::Implicit1_0) {
+            attrs.push((attr.key.local_name().as_ref().to_string(), val.into_owned()));
+        }
+    }
+    attrs
 }
 
 struct ShapeFrame {
@@ -519,6 +546,7 @@ fn parse_slide_xml(
     slide_size: Option<(i64, i64)>,
     limits: &Limits,
     ctx: &ParseContext,
+    omath_warned_tags: &mut HashSet<String>,
     warnings: &mut Vec<String>,
     pending_hidden: &mut Vec<HiddenFinding>,
 ) -> Result<ParsedSlide, CoreError> {
@@ -562,6 +590,13 @@ fn parse_slide_xml(
     let mut run_hyperlink: Option<String> = None;
     let mut run_text = String::new();
 
+    // OMML 公式与精简 mc:AlternateContent 分支过滤状态
+    let mut omath_depth = 0usize;
+    let mut omath_is_para = false;
+    let mut omath_events: Vec<OmmlEvent> = Vec::new();
+    let mut alt_stack: Vec<AltContentState> = Vec::new();
+    let mut skip_fallback_depth = 0usize;
+
     loop {
         buf.clear();
         let (resolved, ev) =
@@ -582,7 +617,61 @@ fn parse_slide_xml(
                     });
                 }
                 tag_stack.push(e.name().as_ref().to_string());
-                match (ns, e.local_name().as_ref()) {
+                if skip_fallback_depth > 0 {
+                    skip_fallback_depth += 1;
+                    continue;
+                }
+                let local_name = e.local_name();
+                let local = local_name.as_ref();
+                if omath_depth > 0 {
+                    if ns == PptxNs::Math && matches!(local, "oMath" | "oMathPara") {
+                        omath_depth += 1;
+                    }
+                    omath_events.push(OmmlEvent::Start {
+                        is_math_ns: ns == PptxNs::Math,
+                        local: local.to_string(),
+                        attrs: collect_omml_attrs(&e),
+                    });
+                    continue;
+                }
+                match (ns, local) {
+                    (PptxNs::Mc, "AlternateContent") => {
+                        alt_stack.push(AltContentState::default());
+                    }
+                    (PptxNs::Mc, "Choice") => {
+                        if let Some(state) = alt_stack.last_mut()
+                            && !state.in_choice
+                            && !state.in_fallback
+                        {
+                            state.in_choice = true;
+                        }
+                    }
+                    (PptxNs::Mc, "Fallback") => {
+                        if let Some(state) = alt_stack.last_mut()
+                            && !state.in_choice
+                            && !state.in_fallback
+                        {
+                            state.in_fallback = true;
+                            if state.choice_saw_omath {
+                                skip_fallback_depth = 1;
+                            }
+                        }
+                    }
+                    (PptxNs::Math, "oMath" | "oMathPara") => {
+                        for state in &mut alt_stack {
+                            if state.in_choice {
+                                state.choice_saw_omath = true;
+                            }
+                        }
+                        omath_is_para = local == "oMathPara";
+                        omath_events.clear();
+                        omath_depth = 1;
+                        omath_events.push(OmmlEvent::Start {
+                            is_math_ns: true,
+                            local: local.to_string(),
+                            attrs: collect_omml_attrs(&e),
+                        });
+                    }
                     (PptxNs::Pml, "grpSp") if !in_tbl => {
                         let inherited = group_hidden_stack.last().copied().unwrap_or(false);
                         group_hidden_stack.push(inherited);
@@ -746,113 +835,146 @@ fn parse_slide_xml(
                     _ => {}
                 }
             }
-            Event::Empty(e) => match (ns, e.local_name().as_ref()) {
-                (PptxNs::Dml, "off") => {
-                    if let Some(frame) = shape_stack.last_mut()
-                        && frame.in_xfrm
-                        && let (Some(x), Some(y)) = (
-                            find_xml_attr(&e, "x").and_then(|v| v.parse::<i64>().ok()),
-                            find_xml_attr(&e, "y").and_then(|v| v.parse::<i64>().ok()),
-                        )
-                    {
-                        frame.xfrm_off = Some((x, y));
-                    }
+            Event::Empty(e) => {
+                if skip_fallback_depth > 0 {
+                    continue;
                 }
-                (PptxNs::Dml, "ext") => {
-                    if let Some(frame) = shape_stack.last_mut()
-                        && frame.in_xfrm
-                        && let (Some(cx), Some(cy)) = (
-                            find_xml_attr(&e, "cx").and_then(|v| v.parse::<i64>().ok()),
-                            find_xml_attr(&e, "cy").and_then(|v| v.parse::<i64>().ok()),
-                        )
-                    {
-                        frame.xfrm_ext = Some((cx, cy));
-                    }
+                let local_name = e.local_name();
+                let local = local_name.as_ref();
+                if omath_depth > 0 {
+                    omath_events.push(OmmlEvent::Empty {
+                        is_math_ns: ns == PptxNs::Math,
+                        local: local.to_string(),
+                        attrs: collect_omml_attrs(&e),
+                    });
+                    continue;
                 }
-                (PptxNs::Pml, "cNvPr") => {
-                    if is_attr_hidden_true(&e) {
+                match (ns, local) {
+                    (PptxNs::Dml, "off") => {
                         if let Some(frame) = shape_stack.last_mut()
-                            && frame.in_nv_sp_pr
+                            && frame.in_xfrm
+                            && let (Some(x), Some(y)) = (
+                                find_xml_attr(&e, "x").and_then(|v| v.parse::<i64>().ok()),
+                                find_xml_attr(&e, "y").and_then(|v| v.parse::<i64>().ok()),
+                            )
                         {
-                            frame.spec_hidden_shape = true;
-                        } else if in_nv_grp_sp_pr && let Some(flag) = group_hidden_stack.last_mut()
-                        {
-                            *flag = true;
+                            frame.xfrm_off = Some((x, y));
                         }
                     }
-                }
-                (PptxNs::Pml, "ph") => {
-                    if let Some(frame) = shape_stack.last_mut() {
-                        frame.ph_kind = classify_placeholder(find_xml_attr(&e, "type").as_deref());
+                    (PptxNs::Dml, "ext") => {
+                        if let Some(frame) = shape_stack.last_mut()
+                            && frame.in_xfrm
+                            && let (Some(cx), Some(cy)) = (
+                                find_xml_attr(&e, "cx").and_then(|v| v.parse::<i64>().ok()),
+                                find_xml_attr(&e, "cy").and_then(|v| v.parse::<i64>().ok()),
+                            )
+                        {
+                            frame.xfrm_ext = Some((cx, cy));
+                        }
                     }
-                }
-                (PptxNs::Dml, "pPr") if cur_para.is_some() => {
-                    if let Some(lvl_str) = find_xml_attr(&e, "lvl")
-                        && let Ok(lvl) = lvl_str.parse::<usize>()
-                        && let Some(p) = cur_para.as_mut()
-                    {
-                        p.list_level = lvl.min(4);
+                    (PptxNs::Pml, "cNvPr") => {
+                        if is_attr_hidden_true(&e) {
+                            if let Some(frame) = shape_stack.last_mut()
+                                && frame.in_nv_sp_pr
+                            {
+                                frame.spec_hidden_shape = true;
+                            } else if in_nv_grp_sp_pr
+                                && let Some(flag) = group_hidden_stack.last_mut()
+                            {
+                                *flag = true;
+                            }
+                        }
                     }
-                }
-                (PptxNs::Dml, "buNone") if in_p_pr => {
-                    if let Some(p) = cur_para.as_mut() {
-                        p.bullet_none = true;
+                    (PptxNs::Pml, "ph") => {
+                        if let Some(frame) = shape_stack.last_mut() {
+                            frame.ph_kind =
+                                classify_placeholder(find_xml_attr(&e, "type").as_deref());
+                        }
                     }
-                }
-                (PptxNs::Dml, "buAutoNum") if in_p_pr => {
-                    if let Some(p) = cur_para.as_mut() {
-                        p.explicit_bullet = Some(true);
+                    (PptxNs::Dml, "pPr") if cur_para.is_some() => {
+                        if let Some(lvl_str) = find_xml_attr(&e, "lvl")
+                            && let Ok(lvl) = lvl_str.parse::<usize>()
+                            && let Some(p) = cur_para.as_mut()
+                        {
+                            p.list_level = lvl.min(4);
+                        }
                     }
-                }
-                (PptxNs::Dml, "buChar") if in_p_pr => {
-                    if let Some(p) = cur_para.as_mut() {
-                        p.explicit_bullet = Some(false);
+                    (PptxNs::Dml, "buNone") if in_p_pr => {
+                        if let Some(p) = cur_para.as_mut() {
+                            p.bullet_none = true;
+                        }
                     }
-                }
-                (PptxNs::Dml, "rPr") if in_r => {
-                    apply_run_pr_attrs(&e, &mut run_bold, &mut run_italic, &mut run_tiny_font);
-                }
-                (PptxNs::Dml, "latin" | "cs") if in_r_pr => {
-                    if let Some(face) = find_xml_attr(&e, "typeface")
-                        && is_monospace_font(&face)
-                    {
-                        run_mono = true;
+                    (PptxNs::Dml, "buAutoNum") if in_p_pr => {
+                        if let Some(p) = cur_para.as_mut() {
+                            p.explicit_bullet = Some(true);
+                        }
                     }
-                }
-                (PptxNs::Dml, "hlinkClick") if in_r_pr => {
-                    if let Some(rel_id) = find_rel_id_attr(&e)
-                        && let Some(url) = hyperlink_map.get(&rel_id)
-                    {
-                        run_hyperlink = Some(url.clone());
+                    (PptxNs::Dml, "buChar") if in_p_pr => {
+                        if let Some(p) = cur_para.as_mut() {
+                            p.explicit_bullet = Some(false);
+                        }
                     }
-                }
-                (PptxNs::Dml, "br") if cur_para.is_some() => {
-                    if in_r {
-                        run_text.push('\n');
-                    } else if let Some(p) = cur_para.as_mut() {
-                        p.text.push('\n');
+                    (PptxNs::Dml, "rPr") if in_r => {
+                        apply_run_pr_attrs(&e, &mut run_bold, &mut run_italic, &mut run_tiny_font);
                     }
-                }
-                (PptxNs::Dml, "tab") if cur_para.is_some() => {
-                    if in_r {
-                        run_text.push('\t');
-                    } else if let Some(p) = cur_para.as_mut() {
-                        p.text.push('\t');
+                    (PptxNs::Dml, "latin" | "cs") if in_r_pr => {
+                        if let Some(face) = find_xml_attr(&e, "typeface")
+                            && is_monospace_font(&face)
+                        {
+                            run_mono = true;
+                        }
                     }
+                    (PptxNs::Dml, "hlinkClick") if in_r_pr => {
+                        if let Some(rel_id) = find_rel_id_attr(&e)
+                            && let Some(url) = hyperlink_map.get(&rel_id)
+                        {
+                            run_hyperlink = Some(url.clone());
+                        }
+                    }
+                    (PptxNs::Dml, "br") if cur_para.is_some() => {
+                        if in_r {
+                            run_text.push('\n');
+                        } else if let Some(p) = cur_para.as_mut() {
+                            p.text.push('\n');
+                        }
+                    }
+                    (PptxNs::Dml, "tab") if cur_para.is_some() => {
+                        if in_r {
+                            run_text.push('\t');
+                        } else if let Some(p) = cur_para.as_mut() {
+                            p.text.push('\t');
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
-            },
-            Event::Text(e) if in_t => {
-                let decoded = e.xml_content(XmlVersion::Implicit1_0);
-                run_text.push_str(&decoded);
             }
-            Event::GeneralRef(e) if in_t => {
-                if let Ok(Some(ch)) = e.resolve_char_ref() {
-                    run_text.push(ch);
+            Event::Text(e) => {
+                if skip_fallback_depth > 0 {
+                    continue;
+                }
+                if omath_depth > 0 {
+                    let decoded = e.xml_content(XmlVersion::Implicit1_0);
+                    omath_events.push(OmmlEvent::Text(decoded.into_owned()));
+                } else if in_t {
+                    let decoded = e.xml_content(XmlVersion::Implicit1_0);
+                    run_text.push_str(&decoded);
+                }
+            }
+            Event::GeneralRef(e) => {
+                if skip_fallback_depth > 0 {
+                    continue;
+                }
+                let resolved_ref = if let Ok(Some(ch)) = e.resolve_char_ref() {
+                    Some(ch.to_string())
                 } else {
                     let name = e.xml_content(XmlVersion::Implicit1_0);
-                    if let Some(resolved) = quick_xml::escape::resolve_xml_entity(&name) {
-                        run_text.push_str(resolved);
+                    quick_xml::escape::resolve_xml_entity(&name).map(str::to_owned)
+                };
+                if let Some(text) = resolved_ref {
+                    if omath_depth > 0 {
+                        omath_events.push(OmmlEvent::Text(text));
+                    } else if in_t {
+                        run_text.push_str(&text);
                     }
                 }
             }
@@ -862,7 +984,51 @@ fn parse_slide_xml(
                 if tag_stack.last().is_some_and(|open| open.as_str() == qname) {
                     tag_stack.pop();
                 }
-                match (ns, e.local_name().as_ref()) {
+                if skip_fallback_depth > 0 {
+                    skip_fallback_depth -= 1;
+                    if skip_fallback_depth == 0
+                        && let Some(state) = alt_stack.last_mut()
+                    {
+                        state.in_fallback = false;
+                    }
+                    continue;
+                }
+                let local_name = e.local_name();
+                let local = local_name.as_ref();
+                if omath_depth > 0 {
+                    omath_events.push(OmmlEvent::End {
+                        is_math_ns: ns == PptxNs::Math,
+                        local: local.to_string(),
+                    });
+                    if ns == PptxNs::Math && matches!(local, "oMath" | "oMathPara") {
+                        omath_depth -= 1;
+                        if omath_depth == 0 {
+                            let events = std::mem::take(&mut omath_events);
+                            let display = omath_is_para && !in_tc;
+                            if let Some(formula) =
+                                render_omml_events(&events, display, omath_warned_tags, warnings)
+                                && let Some(p) = cur_para.as_mut()
+                            {
+                                p.text.push_str(&formula);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                match (ns, local) {
+                    (PptxNs::Mc, "Choice") => {
+                        if let Some(state) = alt_stack.last_mut() {
+                            state.in_choice = false;
+                        }
+                    }
+                    (PptxNs::Mc, "Fallback") => {
+                        if let Some(state) = alt_stack.last_mut() {
+                            state.in_fallback = false;
+                        }
+                    }
+                    (PptxNs::Mc, "AlternateContent") => {
+                        alt_stack.pop();
+                    }
                     (PptxNs::Dml, "t") => in_t = false,
                     (PptxNs::Dml, "rPr") => in_r_pr = false,
                     (PptxNs::Dml, "r") if in_r => {
@@ -1892,5 +2058,222 @@ mod tests {
         assert!(strict_rendered.contains("SPEAKER_NOTE"));
         assert!(!strict_rendered.contains("OFF_SLIDE_TXT"));
         assert!(!strict_rendered.contains("TINY_SLIDE_TXT"));
+    }
+
+    #[test]
+    fn pptx_omml_converts_inline_display_table_and_dedupes_unknown_warnings() {
+        let pres_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <p:sldIdLst>
+    <p:sldId id="256" r:id="rId1"/>
+    <p:sldId id="257" r:id="rId2"/>
+  </p:sldIdLst>
+  <p:sldSz cx="9144000" cy="6858000"/>
+</p:presentation>"#;
+        let pres_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/>
+</Relationships>"#;
+        let slide1 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+       xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+       xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main"
+       xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+  <p:cSld><p:spTree>
+    <p:sp><p:txBody>
+      <a:p>
+        <a:r><a:t>设</a:t></a:r>
+        <a14:m><m:oMath>
+          <m:sSup><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup>
+          <m:r><m:t>+1</m:t></m:r>
+        </m:oMath></a14:m>
+        <a:r><a:t>为正。</a:t></a:r>
+      </a:p>
+      <a:p>
+        <a14:m><m:oMathPara><m:oMath>
+          <m:f><m:num><m:r><m:t>a</m:t></m:r></m:num><m:den><m:r><m:t>b</m:t></m:r></m:den></m:f>
+        </m:oMath></m:oMathPara></a14:m>
+      </a:p>
+      <a:p>
+        <a14:m><m:oMath><m:weirdOp><m:r><m:t>alpha&amp;beta</m:t></m:r></m:weirdOp></m:oMath></a14:m>
+      </a:p>
+    </p:txBody></p:sp>
+    <p:graphicFrame><a:graphic><a:graphicData>
+      <a:tbl>
+        <a:tr><a:tc><a:txBody><a:p><a:r><a:t>公式</a:t></a:r></a:p></a:txBody></a:tc></a:tr>
+        <a:tr><a:tc><a:txBody><a:p>
+          <a14:m><m:oMathPara><m:oMath>
+            <m:sSub><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sub><m:r><m:t>1</m:t></m:r></m:sub></m:sSub>
+          </m:oMath></m:oMathPara></a14:m>
+        </a:p></a:txBody></a:tc></a:tr>
+      </a:tbl>
+    </a:graphicData></a:graphic></p:graphicFrame>
+  </p:spTree></p:cSld>
+</p:sld>"#;
+        let slide2 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+       xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+       xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main"
+       xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+  <p:cSld><p:spTree>
+    <p:sp><p:txBody>
+      <a:p>
+        <a14:m><m:oMath><m:weirdOp><m:r><m:t>second</m:t></m:r></m:weirdOp></m:oMath></a14:m>
+      </a:p>
+    </p:txBody></p:sp>
+  </p:spTree></p:cSld>
+</p:sld>"#;
+        let bytes = make_zip(&[
+            ("ppt/presentation.xml", pres_xml.as_bytes()),
+            ("ppt/_rels/presentation.xml.rels", pres_rels.as_bytes()),
+            ("ppt/slides/slide1.xml", slide1.as_bytes()),
+            ("ppt/slides/slide2.xml", slide2.as_bytes()),
+        ]);
+
+        let doc = PptxParser
+            .parse(&bytes, "math.pptx", &Limits::default())
+            .expect("pptx math parses");
+        assert!(
+            doc.blocks
+                .contains(&Block::Paragraph(String::from("设$x^2+1$为正。")))
+        );
+        assert!(
+            doc.blocks
+                .contains(&Block::Paragraph(String::from(r"$$\frac{a}{b}$$")))
+        );
+        assert!(
+            doc.blocks
+                .contains(&Block::Paragraph(String::from("$alpha&beta$")))
+        );
+        assert!(
+            doc.blocks
+                .contains(&Block::Paragraph(String::from("$second$")))
+        );
+        assert!(doc.blocks.contains(&Block::Table {
+            headers: vec![String::from("公式")],
+            rows: vec![vec![String::from("$x_1$")]],
+        }));
+        let weird_warnings: Vec<_> = doc
+            .meta
+            .warnings
+            .iter()
+            .filter(|w| w.contains("weirdOp"))
+            .collect();
+        assert_eq!(weird_warnings.len(), 1, "warnings: {:?}", doc.meta.warnings);
+
+        let (formatted, _) = crate::transform::cn_format::format_chinese_text(
+            "设$x^2+1$为正。",
+            crate::transform::cn_format::CnFormatOptions::default(),
+        );
+        assert!(formatted.contains("$x^2+1$"), "formatted: {formatted}");
+    }
+
+    #[test]
+    fn pptx_mc_alternate_content_skips_fallback_when_choice_has_omath() {
+        let pres_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst>
+  <p:sldSz cx="9144000" cy="6858000"/>
+</p:presentation>"#;
+        let pres_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+</Relationships>"#;
+        let slide1 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+       xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+       xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main"
+       xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+       xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+  <p:cSld><p:spTree>
+    <p:sp><p:txBody>
+      <mc:AlternateContent>
+        <mc:Choice Requires="a14">
+          <a:p><a14:m><m:oMathPara><m:oMath><m:r><m:t>E=mc^2</m:t></m:r></m:oMath></m:oMathPara></a14:m></a:p>
+        </mc:Choice>
+        <mc:Fallback>
+          <a:p><a:r><a:t>FALLBACK_DUP_TEXT</a:t></a:r></a:p>
+        </mc:Fallback>
+      </mc:AlternateContent>
+      <mc:AlternateContent>
+        <mc:Choice Requires="x">
+          <a:p><a:r><a:t>NON_MATH_CHOICE</a:t></a:r></a:p>
+        </mc:Choice>
+        <mc:Fallback>
+          <a:p><a:r><a:t>NON_MATH_FALLBACK</a:t></a:r></a:p>
+        </mc:Fallback>
+      </mc:AlternateContent>
+    </p:txBody></p:sp>
+  </p:spTree></p:cSld>
+</p:sld>"#;
+        let bytes = make_zip(&[
+            ("ppt/presentation.xml", pres_xml.as_bytes()),
+            ("ppt/_rels/presentation.xml.rels", pres_rels.as_bytes()),
+            ("ppt/slides/slide1.xml", slide1.as_bytes()),
+        ]);
+
+        let doc = PptxParser
+            .parse(&bytes, "alt.pptx", &Limits::default())
+            .expect("pptx alt parses");
+        let rendered = format!("{:?}", doc.blocks);
+        assert!(rendered.contains("$$E=mc^2$$"), "blocks: {rendered}");
+        assert!(
+            !rendered.contains("FALLBACK_DUP_TEXT"),
+            "fallback should be skipped: {rendered}"
+        );
+        assert!(rendered.contains("NON_MATH_CHOICE"), "blocks: {rendered}");
+        assert!(
+            rendered.contains("NON_MATH_FALLBACK"),
+            "non-math fallback preserved: {rendered}"
+        );
+    }
+
+    #[test]
+    fn pptx_omml_in_hidden_shape_is_isolated() {
+        let pres_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst>
+  <p:sldSz cx="9144000" cy="6858000"/>
+</p:presentation>"#;
+        let pres_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+</Relationships>"#;
+        let slide1 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+       xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+       xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main"
+       xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+  <p:cSld><p:spTree>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="2" name="secret" hidden="1"/></p:nvSpPr>
+      <p:txBody><a:p><a14:m><m:oMath><m:r><m:t>SECRET_MATH</m:t></m:r></m:oMath></a14:m></a:p></p:txBody>
+    </p:sp>
+    <p:sp><p:txBody><a:p><a:r><a:t>VISIBLE</a:t></a:r></a:p></p:txBody></p:sp>
+  </p:spTree></p:cSld>
+</p:sld>"#;
+        let bytes = make_zip(&[
+            ("ppt/presentation.xml", pres_xml.as_bytes()),
+            ("ppt/_rels/presentation.xml.rels", pres_rels.as_bytes()),
+            ("ppt/slides/slide1.xml", slide1.as_bytes()),
+        ]);
+
+        let doc = PptxParser
+            .parse_with_context(
+                &bytes,
+                "hidmath.pptx",
+                &Limits::default(),
+                &ParseContext::default(),
+            )
+            .expect("pptx hidden math parses");
+        let rendered = format!("{:?}", doc.blocks);
+        assert!(rendered.contains("VISIBLE"));
+        assert!(!rendered.contains("SECRET_MATH"));
+        assert_eq!(doc.pending_hidden.len(), 1);
+        assert_eq!(doc.pending_hidden[0].action, HiddenAction::Isolated);
     }
 }

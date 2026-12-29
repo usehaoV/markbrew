@@ -1,6 +1,6 @@
 # markbrew 架构设计文档
 
-> 状态：现行版（`v0.4.0`）。
+> 状态：现行版（`v0.5.0`）。
 > 面向人类开发者与 AI Agent：**先看第 1 节流程图与分层表，30 秒摸清全局**；细节见后续章节。
 
 ## 1. 一页看懂（Agent 速读）
@@ -173,10 +173,10 @@ markbrew/
     │   │   ├── zip_guard.rs    # ZIP 魔数、防炸弹实测解压预检、加密与 OOXML 路径解析
     │   │   ├── md_blocks.rs    # 轻量单遍 Markdown/纯文本 -> Block IR
     │   │   ├── docx.rs         # Word XML（NsReader、ParaFrame/txbx 栈、AlternateContent、隐藏隔离、OMML 接入）
-    │   │   ├── omml.rs         # DOCX OMML -> LaTeX 转换器（128 层深度与节点护栏、未知算子降级告警）
+    │   │   ├── omml.rs         # 共享 OMML -> LaTeX 转换器（DOCX / PPTX 复用，128 层深度与节点护栏、未知算子降级告警）
     │   │   ├── xlsx.rs         # Excel（calamine 多工作表 -> SectionBreak + Table）
     │   │   ├── xlsx_visibility.rs # XLSX 隐藏工作表/行/列元数据解析
-    │   │   ├── pptx.rs         # PowerPoint（NsReader、ShapeFrame 栈、放映顺序、隐藏隔离与备注）
+    │   │   ├── pptx.rs         # PowerPoint（NsReader、ShapeFrame 栈、放映顺序、隐藏隔离、备注与 OMML/AlternateContent 接入）
     │   │   ├── epub.rs         # EPUB（OPF spine 顺序、防穿越、透传 ParseContext 复用 HTML）
     │   │   ├── odt.rs          # ODT（meta.xml + content.xml、裁剪尾空列、128 层深度护栏）
     │   │   ├── pdf.rs          # PDF（pdf_oxide，--pages、扫描件识别与 audit_only span 审计）
@@ -207,7 +207,7 @@ markbrew/
 
 - **统一安全护栏**：ZIP 类格式（`DOCX`/`XLSX`/`PPTX`/`EPUB`/`ODT`）共享 `zip_guard`；`XML`/`ODT`/`RTF` 设 `128` 层嵌套护栏；`EML` 设 `MAX_MIME_DEPTH = 8`、`MAX_MIME_PARTS = 256` 与解码体积上限；`cn_format` 与 `redact` 全程单遍 O(N) 扫描，杜绝 ReDoS。
 - **语义切块与增量指纹**：`chunker.rs` 追踪 H1--H6 面包屑与 `SectionBreak`，单段或代码块/表格超长时按软上限整块保留并追加告警；`JsonlEmitter` 输出 `schema_version` / `chunk_id` / `sha256` / `doc_sha256` 增量契约。
-- **OOXML 状态机与命名空间重构**：`docx.rs` 与 `pptx.rs` 均采用 `NsReader` 兼容 Transitional 与 Strict OOXML URI 并统一设 `>= 128` 嵌套护栏；DOCX 用 `ParaFrame` + `txbx_stack` 修复文本框覆盖、`read_alternate_content_events` 对 `mc:AlternateContent` 按有效内容确定性选支，并通过独立 `omml.rs` 将 `m:oMath` / `m:oMathPara` 渲染为 `$...$` / `$$...$$` LaTeX（表格内自动降级行内公式，未知算子降级保文本并去重告警）；PPTX 用 `ShapeFrame` 栈修复 `p:grpSp` 嵌套覆盖。
+- **OOXML 状态机与命名空间重构**：`docx.rs` 与 `pptx.rs` 均采用 `NsReader` 兼容 Transitional 与 Strict OOXML URI 并统一设 `>= 128` 嵌套护栏；DOCX 用 `ParaFrame` + `txbx_stack` 修复文本框覆盖、`read_alternate_content_events` 对 `mc:AlternateContent` 按有效内容确定性选支；PPTX 用 `ShapeFrame` 栈修复 `p:grpSp` 嵌套覆盖，并对含 `oMath` / `oMathPara` 的 `mc:AlternateContent` 分支跳过 `Fallback` 防重；两者共享独立 `omml.rs` 将 `m:oMath` / `m:oMathPara` 渲染为 `$...$` / `$$...$$` LaTeX（表格内自动降级行内公式，未知算子降级保文本并跨文档去重告警）。
 - **MCP 沙箱、白名单与防降级锁**：`RootGuard` 对根目录与目标路径执行 `canonicalize`、剥离 Windows `\\?\` 前缀并按组件前缀校验，拦截 `..` 穿越与符号链接逃逸；默认拒绝工具调用方传入 `hidden_policy="keep"`（防提示注入绕过隔离），仅服务端启动加 `--allow-hidden-keep` 时放开。
 - **PDF 引擎与 `audit_only` 权衡**：经 10 份样本实测锁定 `pdf_oxide 0.3`（`default-features = false, features = ["legacy-crypto"]`），9/9 有效样本 `0` 乱码且 12 页仅 `23.37 ms`（快 `pdf-extract` 约 `13×`），详见 [PDF 引擎选型基准报告](../bench/PDF-BENCHMARK.md)。受限于 `pdf_oxide 0.3.82` 的 `convert_page_from_spans` 在双栏顺序、表格、链接与标题上严重回归，且 `drop_offpage_spans` 在返回前自动丢弃画布外文本，PDF 隐藏检测诚实采用 P2 `audit_only` 模式。
 - **依赖与体积治理**：Rust `edition = "2024"`、`rust-version = "1.92"`、`resolver = "3"`、Release `opt-level = 3 / lto = "thin" / strip = true / panic = "abort"`；`sha2` 已统一为 `0.11`（与 `pdf_oxide` 对齐，消除 5 个重复 crate）；`v0.3.0` Windows x64 Release 为默认版 `22.39 MiB` / 瘦身版 `4.29 MiB`。
@@ -219,4 +219,5 @@ markbrew/
 - **`v0.2.0`（已发布）**：完成 HTML `author` 提取、`json` 截断一致性修复、6 种零重依赖长尾格式（`.json`/`.xml`/`.epub`/`.odt`/`.eml`/`.rtf`）、`sha2 0.11`、Actions `node24` 升级与流程图文档重构。
 - **`v0.2.1`（已发布）**：完成 PDF 独立/黏连页码围栏清理、RTF `\tab`/表格语义拆分、`markbrew inspect`、`--preset`、`completions`（含启用提示）、目录批处理 `--dry-run` 及 README 双版选型说明。
 - **`v0.3.0`（已发布）**：完成 Human-View 隐藏内容隔离与审计全链路（DOCX/PPTX 状态机与命名空间修复、XLSX/HTML/EPUB/DOCX/PPTX 可见性隔离、PDF `audit_only` 与 `--fail-on-hidden` 退出码 `5`、MCP 默认锁死 `keep` 与 `--allow-hidden-keep`、`inspect --security`）、协议升级至 `MITNC-1.1`、CLI 包名重命名为 `markbrew` 及 `.mcpb` / `server.json` 打包脚本。
-- **`v0.4.0`（本地收口待发版）**：新增零依赖 DOCX `OMML -> LaTeX` V1 转换与 `cn_format` 公式保护区（排除货币误判）；`release.yml` 合并 `x86_64-apple-darwin` 与 `aarch64-apple-darwin` 为单个 `macos-15-intel` job 并补齐固定版本 `mcp-publisher v1.8.47` 的 SHA-256 校验安装。
+- **`v0.4.0`（已发布）**：新增零依赖 DOCX `OMML -> LaTeX` V1 转换与 `cn_format` 公式保护区（排除货币误判）；`release.yml` 合并 `x86_64-apple-darwin` 与 `aarch64-apple-darwin` 为单个 `macos-15-intel` job 并补齐固定版本 `mcp-publisher v1.8.47` 的 SHA-256 校验安装。
+- **`v0.5.0`（本地收口待发版）**：共享 `omml.rs` 接入 `pptx.rs` 实现 PPTX `OMML -> LaTeX` V2 与精简 `mc:AlternateContent` 公式防重；`release.yml` 放宽 `Build (macos-darwin)` 超时至 `60m`；双渠道（`crates.io` + Official MCP Registry）完成前置核验并补充 README 安装入口，待发版前配置凭证与变量开闸。

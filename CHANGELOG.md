@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-29
+
+### Added
+
+- **PPTX OMML -> LaTeX V2 (zero new dependencies, enabled by default)**: Wired the shared `omml.rs` renderer into `PptxParser` to convert `<m:oMath>` and `<m:oMathPara>` equations (including `<a14:m>` wrappers) into LaTeX (`$...$` inline, single-line `$$...$$` for standalone display equations, and automatic `$...$` fallback inside table cells), with presentation-wide deduplicated warnings for unknown operators and full Human-View hidden-shape isolation.
+- **PPTX `mc:AlternateContent` math branch filter**: Added minimal branch tracking so `<mc:Fallback>` is skipped when `<mc:Choice>` contains `<m:oMath>` / `<m:oMathPara>`, preventing duplicate plain-text fallback output while keeping non-math alternate content unchanged.
+
+### Changed
+
+- **Release CI (`release.yml`)**: Raised `Build (macos-darwin)` `timeout-minutes` from `45` to `60` as a safety margin for cold/dual-target macOS builds while measuring warm-cache timing.
+- **Distribution prep (`README.md`, `README.en.md`)**: Documented `cargo install markbrew` (`crates.io`) and Official MCP Registry (`io.github.usehaoV/markbrew`) install entry points for `v0.5.0+` releases.
+
 ## [0.4.0] - 2026-12-29
 
 ### Added
