@@ -27,6 +27,7 @@ sequenceDiagram
 - **铁律**：`stdout` 仅输出 MCP JSON-RPC 协议帧，告警与诊断写入 `stderr`。
 - **无白名单模式**：未配置 `--allow-root` 或 `MARKBREW_ALLOW_ROOTS` 时仍可启动，`convert_text` 与 `analyze_markdown(text=...)` 可用，但 `convert_file` / `list_files` 会拒绝全部本地访问。
 - **隐藏内容防注入锁**：`hidden_policy` 默认 `isolate`；默认禁止工具调用方降级到 `keep`，仅当宿主启动命令显式传入 `markbrew mcp --allow-hidden-keep` 时才放开。
+- **外部 OCR 隔离**：即使二进制使用 `--features ocr` 编译，`markbrew mcp` 仍不暴露、不触发任何外部 OCR 调用（防止 Agent 侧误烧付费 API 或越权外传本地图像）；扫描 PDF 需在 CLI 侧显式使用 `--ocr-provider` 或先外部 OCR 后再传入 MCP。
 - **`chunk_tokens` 为软上限**：单个代码块、表格或超长单段超过预算时保持完整不硬拆，并附告警。
 
 ## 2. 内置只读工具（4 个）
@@ -111,4 +112,4 @@ args = ["mcp", "--allow-root", "<allowed-docs-dir>"]
 - **工具检查**：MCP 面板能看到 `list_files`、`convert_file`、`convert_text`、`analyze_markdown` 4 个只读工具。
 - **净化与脱敏**：对白名单内 `.docx`/`.pdf` 调用 `analyze_markdown` 与 `convert_file(clean_cn=true, redact=true)`，确认返回无敏感原文泄露。
 - **越权与防降级拦截**：传入白名单外绝对路径或 `../` 相对路径，确认返回 `isError: true` 与「路径越权」；未传 `--allow-hidden-keep` 时调用 `convert_file(hidden_policy="keep")` 应被拒绝。
-- **常见报错**：缺 `--allow-root` 时检查 `args` / `env`；提示未启用 `mcp` 时用默认特性重编；JSON-RPC 解析错误时勿套壳向 `stdout` 打印日志；PDF 报需 OCR 时先外部 OCR 再转。
+- **常见报错**：缺 `--allow-root` 时检查 `args` / `env`；提示未启用 `mcp` 时用默认特性重编；JSON-RPC 解析错误时勿套壳向 `stdout` 打印日志；PDF 报需 OCR 时，请在 CLI 侧使用 `--features ocr` + `--ocr-provider`（`openai-compat` / `mineru` / `cmd`）或先外部 OCR 再交由 MCP 读取。

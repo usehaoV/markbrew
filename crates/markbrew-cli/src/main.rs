@@ -292,7 +292,7 @@ pub(crate) struct Cli {
     #[arg(long, default_value_t = 64, value_name = "MIB")]
     max_input_mb: usize,
 
-    /// 显式启用外部 OCR 路由的适配器名称（需启用 `ocr` feature，当前支持 `openai-compat` 或 `cmd`）
+    /// 显式启用外部 OCR 路由的适配器名称（需启用 `ocr` feature，可选 `openai-compat` / `mineru` / `cmd`）
     #[arg(long, value_name = "PROVIDER")]
     ocr_provider: Option<String>,
 
@@ -312,9 +312,9 @@ pub(crate) struct Cli {
     #[arg(long, value_name = "MODEL")]
     ocr_model: Option<String>,
 
-    /// 读取 OCR API Key 的环境变量名（默认 `OPENAI_API_KEY`；本地无鉴权服务可留空）
-    #[arg(long, default_value = "OPENAI_API_KEY", value_name = "ENV")]
-    ocr_api_key_env: String,
+    /// 读取 OCR API Key 的环境变量名（未指定时：`openai-compat` 默认 `OPENAI_API_KEY`，`mineru` 默认 `MINERU_API_KEY`）
+    #[arg(long, value_name = "ENV")]
+    ocr_api_key_env: Option<String>,
 
     /// 覆写内置 OCR 提示词
     #[arg(long, value_name = "PROMPT")]
@@ -640,7 +640,7 @@ fn run_with_ocr(cli: &Cli, provider_raw: &str, opts: &PipelineOptions) -> Result
             kind,
             base_url,
             model,
-            api_key_env: &cli.ocr_api_key_env,
+            api_key_env: cli.ocr_api_key_env.as_deref().unwrap_or(""),
             prompt_override: cli.ocr_prompt.as_deref(),
             cmd_program: cli.ocr_cmd.as_deref().unwrap_or(""),
             cmd_args: &cli.ocr_cmd_arg,

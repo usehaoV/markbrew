@@ -681,3 +681,244 @@ fn ocr_cmd_runs_without_shell_supports_placeholders_cache_and_fail_fast() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+fn build_mineru_result_zip(md_content: &str) -> Vec<u8> {
+    use std::io::{Cursor, Write};
+    use zip::write::SimpleFileOptions;
+
+    let mut buf = Vec::new();
+    {
+        let mut writer = zip::ZipWriter::new(Cursor::new(&mut buf));
+        writer
+            .start_file("full.md", SimpleFileOptions::default())
+            .expect("start full.md");
+        writer.write_all(md_content.as_bytes()).expect("write md");
+        writer.finish().expect("finish zip");
+    }
+    buf
+}
+
+fn read_http_request_raw(stream: &mut impl Read) -> (String, String, Option<String>, Vec<u8>) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut header_end = None;
+    let mut content_len = 0usize;
+
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let headers_str = String::from_utf8_lossy(&buf[..pos]);
+                    for line in headers_str.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse::<usize>().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && buf.len() >= end + content_len
+                {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    let end = header_end.unwrap_or(buf.len());
+    let headers_str = String::from_utf8_lossy(&buf[..end]);
+    let mut first_line = headers_str.lines();
+    let req_line = first_line.next().unwrap_or("");
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let path = parts.next().unwrap_or("").to_string();
+    let mut auth = None;
+    for line in first_line {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("authorization")
+        {
+            auth = Some(v.trim().to_string());
+        }
+    }
+    let body = buf[end..].to_vec();
+    (method, path, auth, body)
+}
+
+#[test]
+fn ocr_mineru_v4_async_upload_poll_zip_extract_and_cache() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock mineru");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let addr = listener.local_addr().expect("addr");
+    let base_url = format!("http://{addr}/api/v4");
+    let upload_url = format!("http://{addr}/oss/upload.png?sig=abc");
+    let zip_url = format!("http://{addr}/cdn/result.zip");
+    let zip_bytes = build_mineru_result_zip("# MinerU 公式页\n\n质能方程：$E=mc^2$");
+
+    type HttpTrace = Arc<Mutex<Vec<(String, String, Option<String>)>>>;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let trace: HttpTrace = Arc::new(Mutex::new(Vec::new()));
+    let trace_bg = Arc::clone(&trace);
+    let put_bytes_seen: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let put_bg = Arc::clone(&put_bytes_seen);
+    let poll_count = Arc::new(AtomicUsize::new(0));
+    let poll_bg = Arc::clone(&poll_count);
+
+    let handle = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).ok();
+                    stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+                    let (method, path, auth, body) = read_http_request_raw(&mut stream);
+                    trace_bg
+                        .lock()
+                        .expect("trace lock")
+                        .push((method.clone(), path.clone(), auth));
+
+                    let (status, content_type, resp_body): (&str, &str, Vec<u8>) = if method
+                        == "POST"
+                        && path == "/api/v4/file-urls/batch"
+                    {
+                        (
+                                "200 OK",
+                                "application/json",
+                                format!(
+                                    r#"{{"code":0,"msg":"ok","data":{{"batch_id":"b-42","file_urls":["{upload_url}"]}}}}"#
+                                )
+                                .into_bytes(),
+                            )
+                    } else if method == "PUT" && path.starts_with("/oss/upload.png") {
+                        *put_bg.lock().expect("put lock") = body;
+                        ("200 OK", "text/plain", Vec::new())
+                    } else if method == "GET" && path == "/api/v4/extract-results/batch/b-42" {
+                        let n = poll_bg.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            (
+                                    "200 OK",
+                                    "application/json",
+                                    br#"{"code":0,"msg":"ok","data":{"extract_result":[{"state":"running"}]}}"#
+                                        .to_vec(),
+                                )
+                        } else {
+                            (
+                                    "200 OK",
+                                    "application/json",
+                                    format!(
+                                        r#"{{"code":0,"msg":"ok","data":{{"extract_result":[{{"state":"done","full_zip_url":"{zip_url}"}}]}}}}"#
+                                    )
+                                    .into_bytes(),
+                                )
+                        }
+                    } else if method == "GET" && path == "/cdn/result.zip" {
+                        ("200 OK", "application/zip", zip_bytes.clone())
+                    } else {
+                        ("404 Not Found", "text/plain", b"not found".to_vec())
+                    };
+
+                    let header = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&resp_body);
+                    let _ = stream.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let tmp = std::env::temp_dir().join(format!("markbrew_ocr_mineru_it_{}", std::process::id()));
+    let cache_dir = tmp.join("cache");
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    let out1 = Command::new(bin_path())
+        .env("MINERU_API_KEY", "sk-mineru-test")
+        .args([
+            fixture_path("09_scanned_image_only.pdf")
+                .to_str()
+                .expect("utf8 path"),
+            "--ocr-provider",
+            "mineru",
+            "--ocr-base-url",
+            &base_url,
+            "--ocr-model",
+            "vlm",
+            "--ocr-cache-dir",
+            cache_dir.to_str().expect("utf8 cache"),
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run mineru ocr 1");
+
+    assert!(
+        out1.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out1.stdout).expect("valid json");
+    assert_eq!(json["meta"]["ocr_pages"], serde_json::json!([1]));
+    let md = json["markdown"].as_str().unwrap_or("");
+    assert!(md.contains("MinerU 公式页"), "md: {md}");
+    assert!(md.contains("$E=mc^2$"), "md: {md}");
+
+    // 校验 4 步协议与 Authorization 隔离（预签名 PUT 与结果 ZIP 下载严禁携带 API Key）
+    let seen = trace.lock().expect("trace lock").clone();
+    assert_eq!(seen.len(), 5, "trace: {seen:?}");
+    assert_eq!(seen[0].0, "POST");
+    assert_eq!(seen[0].2.as_deref(), Some("Bearer sk-mineru-test"));
+    assert_eq!(seen[1].0, "PUT");
+    assert_eq!(seen[1].2, None, "presigned PUT must not carry auth header");
+    assert_eq!(seen[2].0, "GET");
+    assert_eq!(seen[2].2.as_deref(), Some("Bearer sk-mineru-test"));
+    assert_eq!(seen[3].0, "GET");
+    assert_eq!(seen[4].0, "GET");
+    assert_eq!(seen[4].1, "/cdn/result.zip");
+    assert_eq!(
+        seen[4].2, None,
+        "zip CDN download must not carry auth header"
+    );
+    assert!(
+        put_bytes_seen
+            .lock()
+            .expect("put lock")
+            .starts_with(b"\x89PNG\r\n\x1a\n")
+    );
+
+    // 二次调用命中本地缓存，不再产生任何新请求
+    let out2 = Command::new(bin_path())
+        .args([
+            fixture_path("09_scanned_image_only.pdf")
+                .to_str()
+                .expect("utf8 path"),
+            "--ocr-provider",
+            "mineru",
+            "--ocr-base-url",
+            &base_url,
+            "--ocr-model",
+            "vlm",
+            "--ocr-cache-dir",
+            cache_dir.to_str().expect("utf8 cache"),
+        ])
+        .output()
+        .expect("run mineru ocr 2");
+    assert!(out2.status.success());
+    assert_eq!(trace.lock().expect("trace lock").len(), 5);
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+    let _ = std::fs::remove_dir_all(&tmp);
+}

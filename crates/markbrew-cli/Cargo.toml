@@ -21,7 +21,7 @@ default = ["tokens", "pdf", "mcp"]
 tokens = ["markbrew-core/tokens"]
 pdf = ["markbrew-core/pdf"]
 mcp = ["dep:rmcp", "dep:schemars", "dep:serde", "dep:tokio"]
-ocr = ["dep:base64", "dep:rustls", "dep:ureq", "pdf"]
+ocr = ["dep:base64", "dep:rustls", "dep:ureq", "dep:zip", "pdf"]
 
 [dependencies]
 anyhow.workspace = true
@@ -38,6 +38,7 @@ serde = { workspace = true, optional = true }
 serde_json.workspace = true
 tokio = { workspace = true, optional = true }
 ureq = { workspace = true, optional = true }
+zip = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json.workspace = true

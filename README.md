@@ -23,6 +23,7 @@ flowchart LR
 
 - **Agent 速读入口**：先看本图，再查下方「支持格式」与「最短路径」；架构、模块边界与安全决策流见 [docs/architecture.md](docs/architecture.md)。
 - **输入输出铁律**：`stdout` 只输出纯净转换结果（MCP 模式只输出 JSON-RPC 帧），诊断告警与 Token 统计全部写入 `stderr`。
+- **可选外部 OCR 路由（默认关闭）**：默认构建保持 100% 离线、零内置 OCR 模型；源码编译时显式加 `--features ocr` 可启用按页路由外部 OCR（`openai-compat` / `mineru` / `cmd`），仅作用于 CLI 单文件与 `stdin`，`markbrew mcp` 默认不暴露也不调用外部 OCR。
 
 ## 支持格式（17 种，全离线）
 
@@ -109,6 +110,28 @@ markbrew mcp --allow-root ./docs
 
 > MCP 接入（Antigravity / Gemini CLI / Cursor / Codex / OpenCode / Zed）与推荐调用流程图见 [docs/guides/mcp-setup.md](docs/guides/mcp-setup.md)。
 
+### 4. 可选外部 OCR 路由（源码 `--features ocr`，默认关闭）
+
+默认发行版保持纯离线、不启用 `ocr` 特性；需要处理扫描 PDF 时可按需源码启用（`cargo build --release --features ocr -p markbrew`）。
+
+- **Top 3 适配器**：`openai-compat`（任意兼容 `/chat/completions` 的 VLM 端点，默认读取 `OPENAI_API_KEY`）、`mineru`（MinerU v4 异步批量接口，默认 `https://mineru.net/api/v4`、`vlm`、`MINERU_API_KEY`）、`cmd`（直调本机可执行文件，不经 shell，支持 `{input}` / `{page}` / `{mime}` 占位符与 `MARKBREW_OCR_*` 环境变量）。
+- **低成本与安全默认值**：仅对「去空白字符数 `< --ocr-min-chars`（默认 `30`）且含图像对象」的页面发起识别；默认 `--ocr-max-pages 20`、并发 `2`、`--ocr-dry-run` 零请求预估页数与图片体积；按 `sha256(pdf) + page + provider + model` 缓存在系统缓存目录（可用 `--ocr-cache-dir` 覆写或 `--no-ocr-cache` 关闭）；禁用重定向、拒绝公网明文 `http://`（仅允许 `https://` 与本机／内网地址）、单页失败立即中止。
+- **范围边界**：当前仅支持 CLI 单文件与 `stdin` 模式，不支持目录批处理；正文保持纯净无注释，OCR 页码写入 `meta.ocr_pages` 与 `warnings`；`markbrew mcp` 不暴露且不调用外部 OCR。
+
+```powershell
+# 1) 零请求预估扫描页与图片体积
+markbrew scan.pdf --ocr-dry-run
+
+# 2) OpenAI-compatible 视觉模型（如本地 Ollama 或兼容云端网关）
+markbrew scan.pdf --ocr-provider openai-compat --ocr-base-url http://localhost:11434/v1 --ocr-model qwen2.5vl:7b
+
+# 3) MinerU v4 API（默认读 MINERU_API_KEY 环境变量）
+markbrew scan.pdf --ocr-provider mineru -o scan.md
+
+# 4) 本地外部 CLI 钩子（直调，不经 shell，示例为 tesseract）
+markbrew scan.pdf --ocr-provider cmd --ocr-cmd tesseract --ocr-cmd-arg "{input}" --ocr-cmd-arg stdout --ocr-cmd-arg -l --ocr-cmd-arg chi_sim+eng
+```
+
 ## 源码构建与双轨验证
 
 前提：Rust 工具链（`edition = "2024"`，`rustc >= 1.92`）。
@@ -118,6 +141,7 @@ cargo test --workspace                        # 默认全功能轨（含 tokens 
 cargo test --workspace --no-default-features  # 精简瘦身轨（零重体积依赖）
 cargo build --release                         # 默认版（v0.6.0 Windows x64 实测 22.52 MiB）
 cargo build --release --no-default-features -p markbrew  # 瘦身版（4.39 MiB）
+cargo build --release --features ocr -p markbrew         # 默认功能 + 可选外部 OCR 路由
 ```
 
 ## 实测基准摘要（vs Python `markitdown 0.1.10`）
@@ -140,9 +164,9 @@ Windows 10 x64（8 核）、14 份零敏感样本（8 PDF + DOCX/XLSX/PPTX/HTML/
 | :--- | :--- | :--- |
 | `0` | 成功（含非致命告警） | 正常转换、非 UTF-8 自动转码、超长代码块整块保留切块告警 |
 | `1` | 运行时 / 文件级错误 | IO 失败、魔数伪造、ZIP 炸弹或体积超限、批处理存在失败文件 |
-| `2` | 用法错误 / 文档损坏 | 批处理缺 `--output-dir` 或 `--format jsonl`、损坏 PDF、瘦身版调 `--tokens` / `mcp` |
+| `2` | 用法错误 / 文档损坏 | 批处理缺 `--output-dir` 或 `--format jsonl`、损坏 PDF、瘦身版调 `--tokens` / `mcp`、未编入 `ocr` 特性却传 `--ocr-provider` / `--ocr-dry-run` |
 | `3` | 不支持 / 受保护 | 老旧 `.doc`/`.xls`/`.ppt`、瘦身版遇 `.pdf`、加密文档 |
-| `4` | 需前置 OCR | PDF 有效但 0 可提取字符（纯扫描图像件） |
+| `4` | 需前置 OCR | PDF 有效但 0 可提取字符（纯扫描图像件，且未启用 `--ocr-provider` 外部路由） |
 | `5` | 隐藏内容拦截 | 启用 `--fail-on-hidden` 且检测到隐藏或高风险不可见内容（批处理非 `--fail-fast` 下全为隐藏拦截时亦返回 `5`） |
 
 ## 相关文档

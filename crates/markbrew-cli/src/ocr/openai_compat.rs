@@ -70,21 +70,7 @@ impl OpenAiCompatProvider {
             .filter(|p| !p.is_empty())
             .unwrap_or_else(|| String::from(DEFAULT_OCR_PROMPT));
 
-        let tls_config = TlsConfig::builder()
-            .provider(TlsProvider::Rustls)
-            .root_certs(RootCerts::PlatformVerifier)
-            .unversioned_rustls_crypto_provider(Arc::new(
-                rustls::crypto::aws_lc_rs::default_provider(),
-            ))
-            .build();
-        let agent = Agent::config_builder()
-            .timeout_global(Some(config.timeout))
-            // 禁止重定向，防止 Authorization 头随重定向泄露到第三方源
-            .max_redirects(0)
-            .max_redirects_will_error(true)
-            .tls_config(tls_config)
-            .build()
-            .new_agent();
+        let agent = build_hardened_agent(config.timeout);
 
         Ok(Self {
             endpoint_url,
@@ -215,17 +201,34 @@ fn strip_outer_markdown_fence(raw: &str) -> &str {
     inner.trim()
 }
 
-/// 校验并补全 `/chat/completions` 地址；仅允许 `https://`，以及 `localhost` / 私有内网的 `http://`。
-pub(crate) fn normalize_and_validate_endpoint(raw_base: &str) -> Result<String, CoreError> {
-    let trimmed = raw_base.trim().trim_end_matches('/');
+/// 构造统一加固的 `ureq::Agent`（`rustls` + 系统证书验证 + 禁用重定向 + 全局超时）。
+pub(crate) fn build_hardened_agent(timeout: Duration) -> Agent {
+    let tls_config = TlsConfig::builder()
+        .provider(TlsProvider::Rustls)
+        .root_certs(RootCerts::PlatformVerifier)
+        .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .build();
+    Agent::config_builder()
+        .timeout_global(Some(timeout))
+        // 禁止重定向，防止 Authorization 头随重定向泄露到第三方源
+        .max_redirects(0)
+        .max_redirects_will_error(true)
+        .tls_config(tls_config)
+        .build()
+        .new_agent()
+}
+
+/// 校验 URL 协议与主机边界：仅允许 `https://`，以及 `localhost` / 私有内网的 `http://`。
+pub(crate) fn validate_ocr_url(raw_url: &str, flag_name: &str) -> Result<String, CoreError> {
+    let trimmed = raw_url.trim().trim_end_matches('/');
     if trimmed.is_empty() {
-        return Err(CoreError::InvalidOption(String::from(
-            "使用 `--ocr-provider openai-compat` 时必须提供 `--ocr-base-url`（如 `http://localhost:11434/v1`）。",
+        return Err(CoreError::InvalidOption(format!(
+            "`{flag_name}` 不能为空。"
         )));
     }
     if trimmed.chars().any(char::is_whitespace) {
-        return Err(CoreError::InvalidOption(String::from(
-            "`--ocr-base-url` 不能包含空白字符。",
+        return Err(CoreError::InvalidOption(format!(
+            "`{flag_name}` 不能包含空白字符。"
         )));
     }
 
@@ -234,20 +237,20 @@ pub(crate) fn normalize_and_validate_endpoint(raw_base: &str) -> Result<String, 
     } else if let Some(r) = trimmed.strip_prefix("http://") {
         (true, r)
     } else {
-        return Err(CoreError::InvalidOption(String::from(
-            "`--ocr-base-url` 必须以 `https://` 或（本地/内网）`http://` 开头。",
+        return Err(CoreError::InvalidOption(format!(
+            "`{flag_name}` 必须以 `https://` 或（本地/内网）`http://` 开头。"
         )));
     };
 
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() {
-        return Err(CoreError::InvalidOption(String::from(
-            "`--ocr-base-url` 缺少有效主机名。",
+        return Err(CoreError::InvalidOption(format!(
+            "`{flag_name}` 缺少有效主机名。"
         )));
     }
     if authority.contains('@') {
-        return Err(CoreError::InvalidOption(String::from(
-            "`--ocr-base-url` 禁止内嵌用户名或密码，请改用 `--ocr-api-key-env`。",
+        return Err(CoreError::InvalidOption(format!(
+            "`{flag_name}` 禁止内嵌用户名或密码，请改用 `--ocr-api-key-env`。"
         )));
     }
 
@@ -258,8 +261,19 @@ pub(crate) fn normalize_and_validate_endpoint(raw_base: &str) -> Result<String, 
         )));
     }
 
+    Ok(trimmed.to_string())
+}
+
+/// 校验并补全 `/chat/completions` 地址；仅允许 `https://`，以及 `localhost` / 私有内网的 `http://`。
+pub(crate) fn normalize_and_validate_endpoint(raw_base: &str) -> Result<String, CoreError> {
+    if raw_base.trim().is_empty() {
+        return Err(CoreError::InvalidOption(String::from(
+            "使用 `--ocr-provider openai-compat` 时必须提供 `--ocr-base-url`（如 `http://localhost:11434/v1`）。",
+        )));
+    }
+    let trimmed = validate_ocr_url(raw_base, "--ocr-base-url")?;
     let endpoint = if trimmed.ends_with("/chat/completions") {
-        trimmed.to_string()
+        trimmed
     } else {
         format!("{trimmed}/chat/completions")
     };
@@ -291,7 +305,7 @@ fn is_local_or_private_host(host: &str) -> bool {
     }
 }
 
-fn redact_url_query(url: &str) -> &str {
+pub(crate) fn redact_url_query(url: &str) -> &str {
     url.split('?').next().unwrap_or(url)
 }
 

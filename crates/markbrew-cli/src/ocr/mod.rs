@@ -1,5 +1,6 @@
 pub mod cache;
 pub mod cmd;
+pub mod mineru;
 pub mod openai_compat;
 
 use std::path::PathBuf;
@@ -8,12 +9,14 @@ use markbrew_core::{CoreError, OcrDryRunReport, OcrPageRequest, OcrProvider};
 
 use crate::ocr::cache::OcrCache;
 use crate::ocr::cmd::{CmdOcrConfig, CmdOcrProvider};
+use crate::ocr::mineru::{DEFAULT_MINERU_API_KEY_ENV, MinerUConfig, MinerUProvider};
 use crate::ocr::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider};
 
-/// OCR 适配器类型枚举（当前支持 `openai-compat` 与 `cmd`，后续批次接 `mineru`）。
+/// OCR 适配器类型枚举（覆盖首版 Top 3：`openai-compat` / `mineru` / `cmd`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OcrProviderKind {
     OpenAiCompat,
+    MinerU,
     Cmd,
 }
 
@@ -21,10 +24,19 @@ impl OcrProviderKind {
     pub(crate) fn parse_label(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "openai-compat" | "openai" => Ok(Self::OpenAiCompat),
+            "mineru" => Ok(Self::MinerU),
             "cmd" => Ok(Self::Cmd),
             other => Err(format!(
-                "不支持的 `--ocr-provider` 值「{other}」；当前版本支持 `openai-compat` 或 `cmd`。"
+                "不支持的 `--ocr-provider` 值「{other}」；可选 `openai-compat` / `mineru` / `cmd`。"
             )),
+        }
+    }
+
+    pub(crate) const fn default_api_key_env(self) -> &'static str {
+        match self {
+            Self::OpenAiCompat => "OPENAI_API_KEY",
+            Self::MinerU => DEFAULT_MINERU_API_KEY_ENV,
+            Self::Cmd => "",
         }
     }
 }
@@ -92,6 +104,7 @@ pub(crate) struct OcrBuildParams<'a> {
 
 pub(crate) enum AnyOcrProvider {
     OpenAiCompat(OpenAiCompatProvider),
+    MinerU(MinerUProvider),
     Cmd(CmdOcrProvider),
 }
 
@@ -99,6 +112,7 @@ impl OcrProvider for AnyOcrProvider {
     fn name(&self) -> &str {
         match self {
             Self::OpenAiCompat(p) => p.name(),
+            Self::MinerU(p) => p.name(),
             Self::Cmd(p) => p.name(),
         }
     }
@@ -106,6 +120,7 @@ impl OcrProvider for AnyOcrProvider {
     fn model(&self) -> &str {
         match self {
             Self::OpenAiCompat(p) => p.model(),
+            Self::MinerU(p) => p.model(),
             Self::Cmd(p) => p.model(),
         }
     }
@@ -113,35 +128,46 @@ impl OcrProvider for AnyOcrProvider {
     fn recognize_page(&self, request: &OcrPageRequest) -> Result<String, CoreError> {
         match self {
             Self::OpenAiCompat(p) => p.recognize_page(request),
+            Self::MinerU(p) => p.recognize_page(request),
             Self::Cmd(p) => p.recognize_page(request),
         }
     }
 }
 
+fn read_optional_env_key(env_name: &str) -> Option<String> {
+    if env_name.trim().is_empty() {
+        return None;
+    }
+    std::env::var(env_name)
+        .ok()
+        .map(|val| val.trim().to_string())
+        .filter(|val| !val.is_empty())
+}
+
 pub(crate) fn build_provider(
     params: OcrBuildParams<'_>,
 ) -> Result<CachedOcrProvider<AnyOcrProvider>, CoreError> {
+    let env_name = if params.api_key_env.trim().is_empty() {
+        params.kind.default_api_key_env()
+    } else {
+        params.api_key_env
+    };
     let inner = match params.kind {
         OcrProviderKind::OpenAiCompat => {
-            let api_key = match std::env::var(params.api_key_env) {
-                Ok(val) => {
-                    let trimmed = val.trim().to_string();
-                    if trimmed.is_empty() {
-                        None
-                    } else {
-                        Some(trimmed)
-                    }
-                }
-                Err(_) => None,
-            };
             AnyOcrProvider::OpenAiCompat(OpenAiCompatProvider::new(OpenAiCompatConfig {
                 base_url: params.base_url.to_string(),
                 model: params.model.to_string(),
-                api_key,
+                api_key: read_optional_env_key(env_name),
                 prompt: params.prompt_override.map(ToString::to_string),
                 ..OpenAiCompatConfig::default()
             })?)
         }
+        OcrProviderKind::MinerU => AnyOcrProvider::MinerU(MinerUProvider::new(MinerUConfig {
+            base_url: params.base_url.to_string(),
+            model: params.model.to_string(),
+            api_key: read_optional_env_key(env_name),
+            ..MinerUConfig::default()
+        })?),
         OcrProviderKind::Cmd => AnyOcrProvider::Cmd(CmdOcrProvider::new(CmdOcrConfig {
             program: params.cmd_program.to_string(),
             args: params.cmd_args.to_vec(),

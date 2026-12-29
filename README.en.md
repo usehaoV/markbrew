@@ -23,6 +23,7 @@ flowchart LR
 
 - **For Agents & new contributors**: Start with the diagram above, then the format table and quickstart below. Full architecture and decision flowcharts live in [docs/architecture.md](docs/architecture.md) (Chinese).
 - **Stream contract**: `stdout` carries pure output only (JSON-RPC frames in MCP mode). All warnings and token reports go to `stderr`.
+- **Optional external OCR routing (default-off)**: Default builds stay 100% offline with zero bundled OCR models. Compiling with `--features ocr` enables per-page external OCR routing (`openai-compat` / `mineru` / `cmd`) for CLI single-file and `stdin` modes only; `markbrew mcp` never exposes or invokes external OCR.
 
 ## Supported Formats (17 Offline Formats)
 
@@ -109,6 +110,28 @@ markbrew mcp --allow-root ./docs
 
 See [docs/guides/mcp-setup.md](docs/guides/mcp-setup.md) (Chinese) for client configs and MCP call flow diagrams.
 
+### 4. Optional External OCR Routing (`--features ocr`, Default-Off)
+
+Default releases stay fully offline without the `ocr` feature. Enable it from source when you need scanned-PDF OCR routing (`cargo build --release --features ocr -p markbrew`).
+
+- **Top 3 providers**: `openai-compat` (any `/chat/completions`-compatible VLM endpoint; defaults to `OPENAI_API_KEY`), `mineru` (MinerU v4 async batch API; defaults to `https://mineru.net/api/v4`, `vlm`, `MINERU_API_KEY`), and `cmd` (shell-free local subprocess supporting `{input}`, `{page}`, `{mime}` placeholders and `MARKBREW_OCR_*` env vars).
+- **Cost & security defaults**: Only pages with `< --ocr-min-chars` (default `30`) non-whitespace chars **and** an embedded image object trigger OCR; default `--ocr-max-pages 20`, concurrency `2`, and zero-request `--ocr-dry-run` cost/size estimation. Results are cached under the OS user cache dir keyed by `sha256(pdf) + page + provider + model` (`--ocr-cache-dir` / `--no-ocr-cache`). Redirects are disabled, public plaintext `http://` URLs are rejected (only `https://` and loopback/private/link-local hosts allowed), and any page error fails fast.
+- **Scope boundary**: CLI single-file and `stdin` modes only (directory batching is not yet supported). Markdown output stays comment-free; OCR page numbers are recorded in `meta.ocr_pages` and `warnings`. `markbrew mcp` neither exposes nor invokes external OCR.
+
+```powershell
+# 1) Estimate scanned pages and image bytes with zero network requests
+markbrew scan.pdf --ocr-dry-run
+
+# 2) OpenAI-compatible VLM (e.g., local Ollama or compatible gateway)
+markbrew scan.pdf --ocr-provider openai-compat --ocr-base-url http://localhost:11434/v1 --ocr-model qwen2.5vl:7b
+
+# 3) MinerU v4 API (reads MINERU_API_KEY by default)
+markbrew scan.pdf --ocr-provider mineru -o scan.md
+
+# 4) Shell-free local CLI hook (example: tesseract)
+markbrew scan.pdf --ocr-provider cmd --ocr-cmd tesseract --ocr-cmd-arg "{input}" --ocr-cmd-arg stdout --ocr-cmd-arg -l --ocr-cmd-arg chi_sim+eng
+```
+
 ## Build & Dual-Track Tests
 
 Prerequisite: Rust toolchain (`edition = "2024"`, `rustc >= 1.92`).
@@ -118,6 +141,7 @@ cargo test --workspace                        # Default build (tokens + pdf + mc
 cargo test --workspace --no-default-features  # Slim build (zero heavy optional deps)
 cargo build --release                         # Default (22.52 MiB on Windows x64 v0.6.0)
 cargo build --release --no-default-features -p markbrew  # Slim (4.39 MiB)
+cargo build --release --features ocr -p markbrew         # Default + optional external OCR routing
 ```
 
 ## Benchmark Summary (vs Python `markitdown 0.1.10`)
@@ -140,9 +164,9 @@ Windows 10 x64 (8 logical CPUs), 14 zero-PII samples (8 PDFs + DOCX/XLSX/PPTX/HT
 | :--- | :--- | :--- |
 | `0` | Success (incl. warnings) | Clean conversion, encoding fallback, oversized code/table kept intact |
 | `1` | Runtime / file error | IO error, spoofed magic bytes, ZIP-bomb/size guard, partial batch failures |
-| `2` | Usage / corrupted input | Missing `--output-dir` or `--format jsonl`, corrupted PDF, `--tokens`/`mcp` on slim build |
+| `2` | Usage / corrupted input | Missing `--output-dir` or `--format jsonl`, corrupted PDF, `--tokens`/`mcp` on slim build, `--ocr-provider`/`--ocr-dry-run` without `ocr` feature |
 | `3` | Unsupported / protected | Legacy `.doc`/`.xls`/`.ppt`, `.pdf` on slim build, encrypted documents |
-| `4` | Needs OCR | Valid PDF with zero extractable text (scanned image-only PDF) |
+| `4` | Needs OCR | Valid PDF with zero extractable text (scanned image-only PDF without `--ocr-provider`) |
 | `5` | Hidden content blocked | `--fail-on-hidden` triggered by hidden or suspect invisible content (also returned by batch without `--fail-fast` when all failures are hidden-content blocks) |
 
 ## Documentation
