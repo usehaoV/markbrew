@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-29
+
+### Added
+
+- **MinerU v4 Markdown light normalization (zero new dependencies, enabled by default)**: Added and exported `normalize_ocr_markdown` in `markbrew-core` (reusing always-on `htmd` and `compact_html_markdown`, wired into `mineru.rs` ZIP extraction). Unescapes leading `\- ` list markers to `- ` and converts flat inline HTML `<table>...</table>` blocks (including headerless `<tr><td>` tables by promoting the first row to `<th>`) into compact GFM pipe tables so they enter `Document` IR as first-class `Block::Table` and `Block::List`. Protects fenced code blocks (`` ``` `` / `~~~`), ignores `colspan=` text inside cell prose, and safely preserves raw HTML on `colspan`/`rowspan`, nested `<table>`, unclosed tags, or blocks exceeding `256 KiB`.
+- **DOCX footnotes, endnotes, and comments parsing (reuses `DocxParseState`)**: Extended `DocxParser` to parse optional `word/footnotes.xml`, `word/endnotes.xml`, and `word/comments.xml` (plus optional `.rels`), skipping `separator` / `continuationSeparator` / `continuationNotice` entries and enforcing a `512`-entry cap per part and `128`-level XML depth guard. Footnotes and endnotes emit collision-free `[^1]` / `[^e1]` anchors only when the target has visible content and append dedicated `脚注` / `尾注` sections; comments append a dedicated `批注` section with lightweight `[批注 #1 | Author, Date]：` prefixes (only present fields shown) flowing through `--redact` and transform passes. All three reuse the main document `HiddenPolicy` (`w:vanish` / `w:del` filtering and `pending_hidden` accounting with scoped locations), while keeping revision handling at the Human-View default.
+
+### Changed
+
+- **Docs**: Updated `README.md`, `README.en.md`, `docs/guides/ocr-setup.md`, and `ROADMAP.md` to reflect `v0.8.0` MinerU light normalization and DOCX footnote/endnote/comment support (`ocr` remains default-off and `markbrew mcp` isolation is unchanged; Windows x64 release size labels retain the `v0.7.0` CI measurements pending the `v0.8.0` tag build).
+
 ## [0.7.0] - 2026-12-29
 
 ### Added

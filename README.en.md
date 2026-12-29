@@ -6,7 +6,7 @@ Pour in messy docs. Brew pure Markdown for LLMs.
 
 `markbrew` is a pure-Rust, single-binary document-to-Markdown CLI and `stdio` MCP Server with **zero Python** and **zero ONNX** dependencies. It converts office documents, PDFs, web pages, emails, and structured text offline into clean, redacted, token-efficient Markdown, JSON, or JSONL.
 
-> Status: `v0.7.0` -- **17 offline formats** supported (`.docx`, `.xlsx`, `.pptx`, `.epub`, `.odt`, `.pdf`, `.csv`, `.html`, `.json`, `.xml`, `.eml`, `.rtf`, `.ipynb`, `.yaml`, `.toml`, `.log`, `.txt`), with Human-View hidden-content isolation, DOCX / PPTX OMML-to-LaTeX math enabled by default, and optional default-off `--features ocr` external OCR routing.
+> Status: `v0.8.0` -- **17 offline formats** supported (`.docx`, `.xlsx`, `.pptx`, `.epub`, `.odt`, `.pdf`, `.csv`, `.html`, `.json`, `.xml`, `.eml`, `.rtf`, `.ipynb`, `.yaml`, `.toml`, `.log`, `.txt`), with Human-View hidden-content isolation, DOCX / PPTX OMML-to-LaTeX math, DOCX footnotes/endnotes/comments enabled by default, and optional default-off `--features ocr` external OCR routing (`mineru` output is lightly normalized by default).
 
 ## Pipeline at a Glance
 
@@ -29,7 +29,7 @@ flowchart LR
 
 | Category | Formats (aliases) | Key Highlights |
 | :--- | :--- | :--- |
-| Office & E-books | `.docx` / `.xlsx` / `.pptx` / `.epub` / `.odt` | ZIP magic & bomb preflight, DOCX / PPTX OMML-to-LaTeX math (`$...$`/`$$...$$`), PPTX slide order + notes, EPUB OPF `spine` order, ODT empty trailing column trim |
+| Office & E-books | `.docx` / `.xlsx` / `.pptx` / `.epub` / `.odt` | ZIP magic & bomb preflight, DOCX / PPTX OMML-to-LaTeX math (`$...$`/`$$...$$`), DOCX footnotes/endnotes/comments, PPTX slide order + notes, EPUB OPF `spine` order, ODT empty trailing column trim |
 | PDF | Text-layer `.pdf` (optional `pdf` feature) | `--pages` range extraction, multi-column & tables, scanned-PDF detection returning exit code `4` |
 | Tables & Web | `.csv` (`.tsv`) / `.html` (`.htm`) | Delimiter detection, script/style stripping, `title` / `author` metadata extraction |
 | Structured & Text | `.json` / `.xml` / `.eml` / `.rtf` / `.ipynb` / `.yaml` (`.yml`) / `.toml` / `.log` / `.txt` (`.md`) | Flat JSON arrays to tables, comment-stripped XML code blocks, EML folding/MIME/attachments, RTF GBK/`\uN`, IPYNB balanced outputs skipping base64 images, faithful YAML/TOML fences, ANSI-stripped deduplicated logs, GBK/GB18030/Big5 auto-decode |
@@ -114,7 +114,7 @@ See [docs/guides/mcp-setup.md](docs/guides/mcp-setup.md) (Chinese) for client co
 
 Default releases stay fully offline without the `ocr` feature. Enable it from source when you need scanned-PDF OCR routing (`cargo build --release --features ocr -p markbrew`).
 
-- **Top 3 providers**: `openai-compat` (any `/chat/completions`-compatible VLM endpoint; defaults to `OPENAI_API_KEY`), `mineru` (MinerU v4 async batch API; defaults to `https://mineru.net/api/v4`, `vlm`, `MINERU_API_KEY`), and `cmd` (shell-free local subprocess supporting `{input}`, `{page}`, `{mime}` placeholders and `MARKBREW_OCR_*` env vars).
+- **Top 3 providers**: `openai-compat` (any `/chat/completions`-compatible VLM endpoint; defaults to `OPENAI_API_KEY`), `mineru` (MinerU v4 async batch API; defaults to `https://mineru.net/api/v4`, `vlm`, `MINERU_API_KEY`; lightly normalizes HTML `<table>` and escaped `\- ` lists by default since `v0.8.0`), and `cmd` (shell-free local subprocess supporting `{input}`, `{page}`, `{mime}` placeholders and `MARKBREW_OCR_*` env vars).
 - **Cost & security defaults**: Only pages with `< --ocr-min-chars` (default `30`) non-whitespace chars **and** an embedded image object trigger OCR; default `--ocr-max-pages 20`, concurrency `2`, and zero-request `--ocr-dry-run` cost/size estimation. Results are cached under the OS user cache dir keyed by `sha256(pdf) + page + provider + model` (`--ocr-cache-dir` / `--no-ocr-cache`). Redirects are disabled, public plaintext `http://` URLs are rejected (only `https://` and loopback/private/link-local hosts allowed), and any page error fails fast.
 - **Scope boundary**: CLI single-file and `stdin` modes only (directory batching is not yet supported). Markdown output stays comment-free; OCR page numbers are recorded in `meta.ocr_pages` and `warnings`. `markbrew mcp` neither exposes nor invokes external OCR.
 

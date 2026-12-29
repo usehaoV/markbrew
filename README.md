@@ -6,7 +6,7 @@ Pour in messy docs. Brew pure Markdown for LLMs.
 
 `markbrew` 是零 Python、零 ONNX 依赖的纯 Rust 单二进制文档转 Markdown CLI 与 `stdio` MCP Server。把办公文档、PDF、网页、邮件与结构化文本离线萃取出干净、脱敏、省 Token 的 Markdown、JSON 或 JSONL。
 
-> 当前版本：`v0.7.0` -- 支持 **17 种纯离线格式**（`.docx` / `.xlsx` / `.pptx` / `.epub` / `.odt` / `.pdf` / `.csv` / `.html` / `.json` / `.xml` / `.eml` / `.rtf` / `.ipynb` / `.yaml` / `.toml` / `.log` / `.txt`），默认启用 Human-View 隐藏内容隔离与 DOCX / PPTX OMML 公式转 LaTeX，并提供默认关闭的可选 `--features ocr` 外部 OCR 路由。
+> 当前版本：`v0.8.0` -- 支持 **17 种纯离线格式**（`.docx` / `.xlsx` / `.pptx` / `.epub` / `.odt` / `.pdf` / `.csv` / `.html` / `.json` / `.xml` / `.eml` / `.rtf` / `.ipynb` / `.yaml` / `.toml` / `.log` / `.txt`），默认启用 Human-View 隐藏内容隔离、DOCX / PPTX OMML 公式转 LaTeX 与 DOCX 脚注／尾注／批注解析，并提供默认关闭的可选 `--features ocr` 外部 OCR 路由（`mineru` 输出默认轻归一化）。
 
 ## 一眼看懂工作流
 
@@ -29,7 +29,7 @@ flowchart LR
 
 | 分类 | 格式（含别名） | 关键特性 |
 | :--- | :--- | :--- |
-| 办公与电子书 | `.docx` / `.xlsx` / `.pptx` / `.epub` / `.odt` | ZIP 魔数与防炸弹预检、DOCX / PPTX OMML 公式转 LaTeX（`$...$`/`$$...$$`）、PPTX 放映顺序与备注、EPUB 按 OPF `spine` 排序、ODT 表格尾空列裁剪 |
+| 办公与电子书 | `.docx` / `.xlsx` / `.pptx` / `.epub` / `.odt` | ZIP 魔数与防炸弹预检、DOCX / PPTX OMML 公式转 LaTeX（`$...$`/`$$...$$`）、DOCX 脚注／尾注／批注、PPTX 放映顺序与备注、EPUB 按 OPF `spine` 排序、ODT 表格尾空列裁剪 |
 | PDF | 纯文本层 `.pdf`（可选 `pdf` feature） | 按页 `--pages` 提取、多栏与表格、扫描件精准返回退出码 `4` 提示前置 OCR |
 | 表格与网页 | `.csv`（`.tsv`）/ `.html`（`.htm`） | 自动识别分隔符、HTML 去脚本样式并提取 `title` / `author` |
 | 结构化与长尾 | `.json` / `.xml` / `.eml` / `.rtf` / `.ipynb` / `.yaml`（`.yml`）/ `.toml` / `.log` / `.txt`（`.md`） | JSON 扁平数组转表、XML 去注释保真代码块、EML 折叠头与附件清单、RTF GBK/`\uN` 解码、IPYNB 平衡输出并跳过 base64 图片、YAML/TOML 保真围栏、LOG 去 ANSI 与折叠重复行、GBK/GB18030/Big5 自动转码 |
@@ -114,7 +114,7 @@ markbrew mcp --allow-root ./docs
 
 默认发行版保持纯离线、不启用 `ocr` 特性；需要处理扫描 PDF 时可按需源码启用（`cargo build --release --features ocr -p markbrew`）。
 
-- **Top 3 适配器**：`openai-compat`（任意兼容 `/chat/completions` 的 VLM 端点，默认读取 `OPENAI_API_KEY`）、`mineru`（MinerU v4 异步批量接口，默认 `https://mineru.net/api/v4`、`vlm`、`MINERU_API_KEY`）、`cmd`（直调本机可执行文件，不经 shell，支持 `{input}` / `{page}` / `{mime}` 占位符与 `MARKBREW_OCR_*` 环境变量）。
+- **Top 3 适配器**：`openai-compat`（任意兼容 `/chat/completions` 的 VLM 端点，默认读取 `OPENAI_API_KEY`）、`mineru`（MinerU v4 异步批量接口，默认 `https://mineru.net/api/v4`、`vlm`、`MINERU_API_KEY`，`v0.8.0` 起默认轻归一化 HTML `<table>` 与转义 `\- ` 列表）、`cmd`（直调本机可执行文件，不经 shell，支持 `{input}` / `{page}` / `{mime}` 占位符与 `MARKBREW_OCR_*` 环境变量）。
 - **低成本与安全默认值**：仅对「去空白字符数 `< --ocr-min-chars`（默认 `30`）且含图像对象」的页面发起识别；默认 `--ocr-max-pages 20`、并发 `2`、`--ocr-dry-run` 零请求预估页数与图片体积；按 `sha256(pdf) + page + provider + model` 缓存在系统缓存目录（可用 `--ocr-cache-dir` 覆写或 `--no-ocr-cache` 关闭）；禁用重定向、拒绝公网明文 `http://`（仅允许 `https://` 与本机／内网地址）、单页失败立即中止。
 - **范围边界**：当前仅支持 CLI 单文件与 `stdin` 模式，不支持目录批处理；正文保持纯净无注释，OCR 页码写入 `meta.ocr_pages` 与 `warnings`；`markbrew mcp` 不暴露且不调用外部 OCR。
 

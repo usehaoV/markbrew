@@ -86,7 +86,7 @@ export MINERU_API_KEY="<你的MinerU_JWT_Token>"
 markbrew scan.pdf --ocr-provider mineru -o scan.md
 ```
 
-> 已知输出特征：`v0.7.0` 忠实透传 MinerU 返回的 `full.md`（因此可能保留内联 HTML `<table>...</table>` 与转义列表 `\- `）。将 HTML 表格 / 转义列表做可选轻归一化已列入后续迭代待办。
+> 输出轻归一化：`v0.8.0` 起 `mineru` 默认对 `full.md` 执行零新依赖轻归一化（复用 `htmd` 与 `compact_html_markdown`）：在保护围栏代码块的前提下，将行首转义 `\- ` 恢复为 `- `，将无合并单元格／无嵌套的 HTML `<table>...</table>`（含无 `<th>`/`<thead>` 的纯 `<tr><td>` 表格）转为标准 Markdown 管道表；遇 `colspan` / `rowspan` / 嵌套表格 / 未闭合或超 `256 KiB` 时原样保留 HTML。
 
 ### 路径 C：本地离线识别（`cmd` 钩子 或 本地 Ollama VLM）
 

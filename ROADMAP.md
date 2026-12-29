@@ -4,7 +4,7 @@
 
 ## 当前阶段
 
-`v0.7.0` 已正式发布上线（GitHub Releases 20/20 资产、`crates.io` 双包与 Official MCP Registry 均已同步 `0.7.0`，本机已热替换升级为 `markbrew 0.7.0` 默认版；可选 `ocr` 特性保持默认关闭）。
+`v0.8.0` 本地发版准备完成（MinerU v4 Markdown 轻归一化 + DOCX 脚注／尾注／批注解析已落地并提交 `09a8eda`，版本号升至 `0.8.0`，尚未提交本次发版准备改动、尚未推送与打标）；线上最新正式版本仍为 `v0.7.0`。
 
 ## 进行中
 
@@ -12,7 +12,7 @@
 
 ## 待办
 
-- **下阶段优先（`v0.8.0+`）**：MinerU v4 可选 HTML `<table>` / 转义 `\- ` 列表轻归一化（当前忠实透传 `full.md`）；RAG 与 Agent 管线增强、解析深度增强（脚注/批注/修订痕迹）
+- **下阶段优先（`v0.9.0+`）**：RAG 与 Agent 管线增强（`jsonl` schema v2、父子块／面包屑注入等）；DOCX 显式修订痕迹模式（`w:ins`/`w:del`，默认不破 Human-View）；ODT 脚注／批注对齐
 - **其他候选项**：本机如需实测 `--ocr-provider cmd` 可按需安装 `Tesseract`；独立 Homebrew Tap / Scoop Bucket；上游 `quick-xml` / `miniz_oxide` / `base64` / `syn` / `windows-sys` 传递重复依赖随上游跟进
 - **已知限制（受限于上游 `pdf_oxide 0.3.82`，不做 ML 版面识别或脆弱坐标启发式，已移出高频待办）**：PPT 风格 PDF 的多栏卡片页可能被 `TableMode::Full` 误吞为无竖线表格或出现标题错序；`pdf_oxide` 内置 `strip_running_headers_footers: true` + `include_artifacts: false` 在真实长手册与课件上会误删正文行、子标题并拆碎目录页（已保持默认 `&Default::default()`，后续随上游升级按需复测）
 
@@ -22,6 +22,7 @@
 
 ## 最近完成
 
+- 2026-12-29 16:28：完成 `v0.8.0` 本地发版准备（未提交本次文档升版/未推送/未打标）-- 功能提交 `09a8eda`（MinerU v4 `full.md` 默认轻归一化复用 `htmd` + DOCX `footnotes.xml`/`endnotes.xml`/`comments.xml` 解析复用 `DocxParseState`）已通过三轨测试与三轨 Clippy；经 `scripts/release.ps1 -Version 0.8.0 -Bump` 升版至 `0.8.0` 并刷新 `Cargo.lock`，补齐 `CHANGELOG.md` `[0.8.0]` 并同步 `README.md`、`README.en.md`、`docs/guides/ocr-setup.md` 与 `ROADMAP.md`（Windows x64 体积暂沿用 `v0.7.0` CI 实测标注，待发版 CI 回写；`ocr` 默认关闭与 `markbrew mcp` 隔离不变）
 - 2026-12-29 15:56：完成 `v0.7.0` 发布后文档升级 -- 新建 `docs/guides/ocr-setup.md`（覆盖与专业 OCR/MinerU 的互补选型、智谱 `glm-4v-flash` / MinerU v4 JWT 避坑 / 本地 `cmd` 与 Ollama 三条实操路径、真 API 延迟对比、安全护栏与排查表）；升级 `docs/architecture.md` 至 `v0.7.0`（补 `3.5` 可选外部 OCR 路由 Mermaid 架构图、`ocr` 目录树、`webpki-root-certs` 例外说明与 `v0.7.0` 演进记录）；同步 `docs/README.md`、`README.md`、`README.en.md`（对齐 `v0.7.0` CI Release Windows x64 体积 `22.62 MiB` / `4.41 MiB`）与 `ROADMAP.md`
 - 2026-12-29 15:47：`v0.7.0` 正式发布上线 -- `main` 与 annotated tag `v0.7.0` 指向 `1474862`；`CI`（`52472016151`，4/4）与 `Release`（`52472808943`，8/8 一次全绿）发布 `https://github.com/usehaoV/markbrew/releases/tag/v0.7.0`（20/20 资产，6 `.mcpb`）；双渠道同步上架成功（`crates.io` `markbrew-core`/`markbrew` `0.7.0`、Official MCP Registry `io.github.usehaoV/markbrew` `0.7.0` `active`）；本机经 `install.ps1` 原地热替换升级为 `markbrew 0.7.0`（旧版暂存 `markbrew.old.20261229154705.bak`，待重启 MCP 客户端后自动清理）
 - 2026-12-29 15:13：完成 `v0.7.0` 本地收口（未推送/未打标）-- 修复 CI `cargo-deny`（`55575c1` 在 `deny.toml` 仅对 `webpki-root-certs` 精确放行 `CDLA-Permissive-2.0`）并通过双云端真 API 冒烟（智谱 `glm-4v-flash` + MinerU v4 `vlm`）；经 `scripts/release.ps1 -Version 0.7.0 -Bump` 升版至 `0.7.0` 并刷新 `Cargo.lock`，将 `tests/ocr.rs` 加入 `crates/markbrew-cli/Cargo.toml` `exclude`，补齐 `CHANGELOG.md` `[0.7.0]` 并同步 `README.md`、`README.en.md`、`docs/guides/mcp-setup.md` 与 `ROADMAP.md`（继续保持 `ocr` 默认关闭，MinerU HTML `<table>` / 转义列表留作后续待办）
