@@ -6,6 +6,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-29
+
+**Summary**: Adds opt-in DOCX tracked-changes markup (`--track-changes accept|markup`, preserving Human-View by default), aligns ODT footnotes/endnotes/annotations with DOCX, and enriches RAG JSONL chunks with optional provenance and metadata fields (`section_labels`, `page_start`, `page_end`, `block_types`, `title`, `author`) while keeping `schema_version = 1` backward-compatible.
+
+### Added
+
+- **DOCX explicit tracked changes (`--track-changes accept|markup`, default `accept`)**: Added `TrackChangesMode` (`Accept` / `Markup`), `ParseContext::track_changes`, `PipelineOptions::track_changes`, CLI `--track-changes`, and symmetric MCP `track_changes` on `convert_file` and `convert_text`. Default `accept` keeps Human-View isolation unchanged; `markup` renders `w:ins` / `w:del` as CriticMarkup `{++text++}` / `{--text--}` with optional `[author, date]` (shortened ISO `YYYY-MM-DD`) and maps `w:moveFrom` / `w:moveTo` to `{--...--}[移出, ...]` / `{++...++}[移入, ...]`, while skipping `rPr`/`pPr` metadata tags and routing `oMath`/`r`/`hyperlink` cleanly. `CnFormatPass` (`--clean-cn`) protects `{++`, `++}`, `{--`, `--}` delimiters while still formatting inner prose.
+- **ODT footnotes, endnotes, and annotations aligned with DOCX**: Extended `OdtParser` to parse `text:note` (`footnote` -> `[^N]`, `endnote` -> `[^eN]`, dedicated `脚注` / `尾注` sections) and `office:annotation` (author, date, and multiline body reusing `docx::format_comment_paragraph`, dedicated `批注` section) with nested depth guards.
+- **RAG provenance & metadata filtering (keeps `schema_version = 1`)**: Added optional `section_labels` (deduplicated in appearance order), `page_start` / `page_end` (parsed from `"Page N"` and `"Slide N"` / `"Slide N: ..."` labels, 1-based), and `block_types` (canonical order `["heading", "text", "table", "code", "list", "quote"]`; `SectionBreak` does not tag `heading`) to `Chunk` IR and `JsonlChunkRecord`, plus optional `title` and `author` passthrough from `doc.meta` onto `JsonlChunkRecord`. All new fields use `#[serde(default, skip_serializing_if = ...)]` and are omitted when empty or `None`.
+
+### Fixed
+
+- **Redaction boundary leak inside CriticMarkup**: `match_email` rejected `{++` / `{--` immediately before the local part, and closing `--}` / `++}` were swallowed by `match_email`, `match_jwt`, `match_bearer_token`, and `match_known_api_key`. Added `ends_with_critic_open` and `starts_with_critic_close` guards in `redact.rs` so sensitive values inside revision markup are always redacted.
+
+### Changed
+
+- **Docs**: Updated `README.md`, `README.en.md`, `docs/guides/mcp-setup.md`, `docs/architecture.md`, and `ROADMAP.md` for `v0.11.0` (rolling the 5-release value table to `v0.7.0`--`v0.11.0`; Windows x64 binary size labels retain `v0.10.0` CI measurements pending the `v0.11.0` tag build).
+
 ## [0.10.0] - 2026-12-29
 
 **Summary**: Makes chunking trustworthy for real RAG pipelines by eliminating fabricated char offsets and list/quote/overlap formatting bugs, splitting oversized tables across chunks with repeated headers by default, and adding opt-in nested parent-child chunking (`--chunk-parent-tokens` / `chunk_parent_tokens`) while keeping `schema_version = 1` fully backward-compatible.

@@ -1,6 +1,6 @@
 # markbrew MCP 接入指南
 
-> 适用范围：`v0.10.0`（默认构建内置 `mcp` 特性，`stdio` 协议，纯离线运行，支持 17 种离线格式、隐藏内容默认隔离、DOCX / PPTX OMML 公式转 LaTeX、超大表跨块重复表头、`chunk_context` 面包屑注入、`chunk_parent_tokens` 父子块嵌套切块与 JSONL 导航元数据；默认不暴露也不触发外部 OCR 路由）。
+> 适用范围：`v0.11.0`（默认构建内置 `mcp` 特性，`stdio` 协议，纯离线运行，支持 17 种离线格式、隐藏内容默认隔离、DOCX `track_changes` 修订痕迹模式、DOCX / ODT 脚注尾注批注、DOCX / PPTX OMML 公式转 LaTeX、超大表跨块重复表头、`chunk_context` 面包屑注入、`chunk_parent_tokens` 父子块嵌套切块与 JSONL 溯源／元数据字段；默认不暴露也不触发外部 OCR 路由）。
 
 ## 1. Agent 推荐调用流程
 
@@ -28,15 +28,16 @@ sequenceDiagram
 - **无白名单模式**：未配置 `--allow-root` 或 `MARKBREW_ALLOW_ROOTS` 时仍可启动，`convert_text` 与 `analyze_markdown(text=...)` 可用，但 `convert_file` / `list_files` 会拒绝全部本地访问。
 - **隐藏内容防注入锁**：`hidden_policy` 默认 `isolate`；默认禁止工具调用方降级到 `keep`，仅当宿主启动命令显式传入 `markbrew mcp --allow-hidden-keep` 时才放开。
 - **外部 OCR 隔离**：即使二进制使用 `--features ocr` 编译，`markbrew mcp` 仍不暴露、不触发任何外部 OCR 调用（防止 Agent 侧误烧付费 API 或越权外传本地图像）；扫描 PDF 需在 CLI 侧显式使用 `--ocr-provider` 或先外部 OCR 后再传入 MCP。
-- **切块与续表行为**：超大表格默认按行跨块拆分并重复表头（单行加表头仍超预算时保留完整并告警）；单个代码块或超长单段超过预算时保持完整不硬拆；传入 `chunk_parent_tokens`（严格大于 `chunk_tokens`）启用嵌套父子块切块，JSONL 输出 `chunk_level`（`"parent"` / `"child"`）、`parent_chunk_id` 与同层前后导航链（保持 `schema_version = 1`）。
+- **切块与续表行为**：超大表格默认按行跨块拆分并重复表头（单行加表头仍超预算时保留完整并告警）；单个代码块或超长单段超过预算时保持完整不硬拆；传入 `chunk_parent_tokens`（严格大于 `chunk_tokens`）启用嵌套父子块切块，JSONL 输出 `chunk_level`（`"parent"` / `"child"`）、`parent_chunk_id`、同层前后导航链及可选溯源／元数据字段（`section_labels`、`page_start`、`page_end`、`block_types`、`title`、`author`），保持 `schema_version = 1`。
+- **DOCX 修订痕迹**：`convert_file` / `convert_text` 对称接受可选 `track_changes`（`"accept"` / `"markup"`，默认 `"accept"` 保持 Human-View）；`"markup"` 输出 CriticMarkup（`{++...++}` / `{--...--}`）且脱敏穿透生效。
 
 ## 2. 内置只读工具（4 个）
 
 | 工具名 | 作用 | 核心参数 |
 | :--- | :--- | :--- |
 | `list_files` | 列出白名单内受支持文档（遵循 `.gitignore`） | `subdir`、`glob`、`no_ignore`、`limit`（默认 200，上限 1000） |
-| `convert_file` | 离线转换本地文档（17 种受支持格式） | `path`、`from`、`pages`、`strip_links`、`clean_cn`、`redact`、`hidden_policy`、`fail_on_hidden`、`exclude_notes`、`chunk_tokens`、`chunk_parent_tokens`、`chunk_overlap`、`chunk_context`、`format`、`max_chars`、`preserve_tables` |
-| `convert_text` | 离线转换内联文本片段（`html`/`csv`/`json`/`xml`/`eml`/`rtf`/`ipynb`/`yaml`/`toml`/`log`/`txt`，零磁盘 IO） | `text`、`from`、`strip_links`、`clean_cn`、`redact`、`hidden_policy`、`fail_on_hidden`、`exclude_notes`、`chunk_tokens`、`chunk_parent_tokens`、`chunk_overlap`、`chunk_context`、`format`、`max_chars`、`preserve_tables` |
+| `convert_file` | 离线转换本地文档（17 种受支持格式） | `path`、`from`、`pages`、`strip_links`、`clean_cn`、`redact`、`hidden_policy`、`fail_on_hidden`、`track_changes`、`exclude_notes`、`chunk_tokens`、`chunk_parent_tokens`、`chunk_overlap`、`chunk_context`、`format`、`max_chars`、`preserve_tables` |
+| `convert_text` | 离线转换内联文本片段（`html`/`csv`/`json`/`xml`/`eml`/`rtf`/`ipynb`/`yaml`/`toml`/`log`/`txt`，零磁盘 IO） | `text`、`from`、`strip_links`、`clean_cn`、`redact`、`hidden_policy`、`fail_on_hidden`、`track_changes`、`exclude_notes`、`chunk_tokens`、`chunk_parent_tokens`、`chunk_overlap`、`chunk_context`、`format`、`max_chars`、`preserve_tables` |
 | `analyze_markdown` | 返回字数、中文占比、元数据、`sha256`、标题大纲、Token 估算、模板变量与敏感命中数（不回显原文） | `path` 或 `text`（二选一）、`from`、`pages`、`encoding`、`include_outline`（默认 `true`，上限 200） |
 
 - **隐藏摘要与拦截响应**：当存在隐藏发现时，转换结果附带第二个纯文本 `ContentBlock`（仅包含类别、策略、计数与可选 `mode=audit_only`，绝不回显原文）；命中 `fail_on_hidden` 时返回 `isError: true` 的紧凑 JSON 错误块（含 `"error_code": "hidden_content_blocked"`）。

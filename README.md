@@ -6,7 +6,7 @@ Pour in messy docs. Brew pure Markdown for LLMs.
 
 零 Python、零 ONNX 依赖的纯 Rust 单二进制文档转 Markdown CLI 与 `stdio` MCP Server。将办公文档、PDF、网页、邮件与结构化文本离线萃取为干净、脱敏、可切块的 Markdown、JSON 或 JSONL。
 
-> **核心优势（`v0.10.0`）**：**17 种纯离线格式**｜批处理较 `markitdown 0.1.10` 快 **60.1×**、峰值内存低 **5.0×**（`v0.1.0` 14 份轻量样本实测）｜单二进制即用（默认版 `22.67 MiB`，瘦身版 `4.45 MiB`）｜默认隔离隐藏内容并支持超大表跨块重复表头与父子块切块。
+> **核心优势（`v0.11.0`）**：**17 种纯离线格式**｜批处理较 `markitdown 0.1.10` 快 **60.1×**、峰值内存低 **5.0×**（`v0.1.0` 14 份轻量样本实测）｜单二进制即用（`v0.10.0` CI 实测默认版 `22.67 MiB`，瘦身版 `4.45 MiB`）｜默认隔离隐藏内容，支持 DOCX 显式修订痕迹、超大表重复表头与 RAG 溯源切块。
 
 ## 安装
 
@@ -43,7 +43,7 @@ markbrew mcp --allow-root ./docs
 
 | 分类 | 格式（含别名） | 关键特性 |
 | :--- | :--- | :--- |
-| 办公与电子书 | `.docx` `.xlsx` `.pptx` `.epub` `.odt` | ZIP 防炸弹、DOCX/PPTX OMML 公式转 LaTeX、DOCX 脚注／尾注／批注、PPTX 备注、EPUB `spine` 排序 |
+| 办公与电子书 | `.docx` `.xlsx` `.pptx` `.epub` `.odt` | ZIP 防炸弹、DOCX/PPTX OMML 公式转 LaTeX、DOCX 显式修订痕迹（`--track-changes`）、DOCX/ODT 脚注／尾注／批注、PPTX 备注、EPUB `spine` 排序 |
 | PDF | 纯文本层 `.pdf`（可选 `pdf` feature） | 按页 `--pages` 提取、多栏与表格、扫描件精准返回退出码 `4` |
 | 表格与网页 | `.csv`（`.tsv`）`.html`（`.htm`） | 自动识别分隔符、去脚本样式并提取 `title` / `author` |
 | 结构化与长尾 | `.json` `.xml` `.eml` `.rtf` `.ipynb` `.yaml` `.toml` `.log` `.txt`（`.md`） | JSON 数组转表、IPYNB 跳过 base64 图片、LOG 去 ANSI 与折叠重复行、GBK/Big5 自动转码 |
@@ -52,9 +52,9 @@ markbrew mcp --allow-root ./docs
 
 **场景预设**：`--preset llm`（去链 + 中文排版）、`rag`（`llm` + Frontmatter + `512/64` 切块）、`safe`（`llm` + 6 类离线脱敏）；显式传 `--chunk-tokens` 时不会强行带出预设 `64` 重叠。
 
-**RAG 切块（`schema_version = 1` 向后兼容）**：超大表格默认跨块按行拆分并重复表头；`--chunk-context` 在非空 `heading_path` 前置固定中文前缀 `[上下文：H1 > H2]` 并重算 Token（最终 `token_count` 可能略超 `--chunk-tokens`）；`--chunk-parent-tokens`（严格大于 `--chunk-tokens`）启用严格嵌套父子块；JSONL 自动输出可选 `prev_chunk_id` / `next_chunk_id` / `char_start` / `char_end` 与 `chunk_level` / `parent_chunk_id`（父子块模式切为同层导航链）。
+**RAG 切块（`schema_version = 1` 向后兼容）**：超大表格默认跨块按行拆分并重复表头；`--chunk-context` 在非空 `heading_path` 前置固定中文前缀 `[上下文：H1 > H2]` 并重算 Token（最终 `token_count` 可能略超 `--chunk-tokens`）；`--chunk-parent-tokens`（严格大于 `--chunk-tokens`）启用严格嵌套父子块；JSONL 自动输出可选 `prev_chunk_id` / `next_chunk_id` / `char_start` / `char_end`、`section_labels` / `page_start` / `page_end` / `block_types`、`title` / `author` 与 `chunk_level` / `parent_chunk_id`（父子块模式切为同层导航链）。
 
-**Human-View 安全隔离**：默认 `--hidden-policy isolate` 隔离确定不可见内容；加 `--fail-on-hidden` 命中时返回退出码 `5`；MCP 默认锁死 `keep` 降级，仅服务端显式传 `--allow-hidden-keep` 放开。
+**Human-View 安全隔离**：默认 `--hidden-policy isolate` 隔离确定不可见内容（DOCX 默认 `--track-changes accept` 保持纯净视图，传 `markup` 输出 CriticMarkup 修订痕迹且脱敏依然穿透生效）；加 `--fail-on-hidden` 命中时返回退出码 `5`；MCP 默认锁死 `keep` 降级，仅服务端显式传 `--allow-hidden-keep` 放开。
 
 ### 常用子命令与管道
 
@@ -112,15 +112,15 @@ cargo build --release --features ocr -p markbrew  # 可选外部 OCR 路由（Ru
 ```
 
 <details>
-<summary>近期版本价值速览（<code>v0.6.0</code>--<code>v0.10.0</code>）</summary>
+<summary>近期版本价值速览（<code>v0.7.0</code>--<code>v0.11.0</code>）</summary>
 
 | 版本 | 解决什么痛点 | 核心收益 |
 | :--- | :--- | :--- |
+| `v0.11.0` | 审阅修订与 ODT 批注丢失、RAG 缺页码／块类型／元数据过滤 | DOCX `--track-changes markup` 修订痕迹（保脱敏）；ODT 脚注／尾注／批注对齐；JSONL 新增可选 `section_labels`、`page_start`/`page_end`、`block_types`、`title`/`author` |
 | `v0.10.0` | 超大表撑爆预算、缺父子召回层级、列表／引用／偏移隐患 | 默认按行拆表并重复表头；可选父子块嵌套切块；修复失配伪造偏移、列表／引用粘连与中文 overlap 误插空格 |
 | `v0.9.0` | RAG 切块缺上下文、难定位原文 | 可选 `--chunk-context` 面包屑注入与 JSONL 前后链／字符偏移 |
 | `v0.8.0` | MinerU 表格为 HTML、DOCX 脚注／批注丢失 | MinerU v4 输出默认轻归一化为 GFM；回收 DOCX 脚注／尾注／批注 |
 | `v0.7.0` | 扫描 PDF 无法直转 | 新增默认关闭的 `--features ocr` 外部路由（3 适配器、缓存与预估） |
-| `v0.6.0` | 开发者文本与日志缺原生解析 | 离线格式 `13 -> 17`；macOS Release CI 提速约 **3.3×** |
 
 </details>
 

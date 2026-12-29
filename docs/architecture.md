@@ -1,6 +1,6 @@
 # markbrew 架构设计文档
 
-> 状态：现行版（`v0.10.0` 已正式发布上线）。
+> 状态：现行版（`v0.11.0` 本地收口待发布；线上已发布版本为 `v0.10.0`）。
 > 面向人类开发者与 AI Agent：**先看第 1 节流程图与分层表，30 秒摸清全局**；切块、可见性、OCR 与目录细节见后续章节。
 
 ## 1. 一页看懂（Agent 速读）
@@ -91,7 +91,7 @@ flowchart LR
 
 - **`Document`**：`meta: DocMeta`（`source_name`、`format`、`input_bytes`、`section_count`、`title`、`author`、`created_at`、`page_count`、`sha256`、`ocr_pages`、`warnings`）+ `blocks: Vec<Block>` + `pending_hidden: Vec<HiddenFinding>`（解析器到 `pipeline` 的内部传递通道，`serde` 跳过空数组，汇总后清空）。
 - **`Block`（8 种）**：`Heading`、`Paragraph`、`List`、`CodeBlock`、`Table`、`Quote`、`SectionBreak`、`ThematicBreak`。
-- **`Chunk` & `ChunkLevel`**：`index`、`heading_path`、`section_label`、`content`、`token_count`，以及全部为 `Option`（`skip_serializing_if = "Option::is_none"`）的可选字段：`char_start`、`char_end`、`chunk_level`（`"parent"` / `"child"`）、`parent_index`。
+- **`Chunk` & `ChunkLevel`**：`index`、`heading_path`、`section_label`、`section_labels`（去重保序）、`content`、`token_count`，以及全部为 `Option`（`skip_serializing_if = "Option::is_none"`）的可选字段：`char_start`、`char_end`、`page_start`、`page_end`、`chunk_level`（`"parent"` / `"child"`）、`parent_index` 与规范序 `block_types`（`Vec<String>`，空数组省略）；`JsonlChunkRecord` 同时透传 `doc.meta` 的可选 `title` 与 `author`。
 - **可见性契约类型**：`HiddenPolicy`（`Keep` / 默认 `Isolate` / `Strict`）、`HiddenBasis`（`SpecRule` / `Heuristic`）、`HiddenAction`（`Kept` / `KeptSuspect` / `Isolated`）、`HiddenKind`（13 类通道）与 `HiddenSummary`（含 `omitted_isolated_*` / `omitted_suspect_*` 分项省略账目与可选 `body_filtering`）。
 
 ```rust
@@ -99,6 +99,7 @@ pub struct ParseContext {
     pub hidden_policy: HiddenPolicy,
     pub capture_hidden_preview: bool,
     pub exclude_notes: bool,
+    pub track_changes: TrackChangesMode,
 }
 
 pub trait FormatParser {
@@ -222,13 +223,13 @@ markbrew/
     │   ├── parser/
     │   │   ├── zip_guard.rs    # ZIP 魔数、防炸弹实测解压预检、加密与 OOXML 路径解析
     │   │   ├── md_blocks.rs    # 轻量单遍 Markdown/纯文本 -> Block IR
-    │   │   ├── docx.rs         # Word XML（NsReader、ParaFrame/txbx、AlternateContent、脚注/尾注/批注、OMML）
+    │   │   ├── docx.rs         # Word XML（NsReader、ParaFrame/txbx、AlternateContent、显式修订痕迹、脚注/尾注/批注、OMML）
     │   │   ├── omml.rs         # 共享 OMML -> LaTeX 转换器（DOCX / PPTX 复用，128 层护栏）
     │   │   ├── xlsx.rs         # Excel（calamine 多工作表 -> SectionBreak + Table）
     │   │   ├── xlsx_visibility.rs # XLSX 隐藏工作表/行/列元数据解析
     │   │   ├── pptx.rs         # PowerPoint（NsReader、ShapeFrame、隐藏隔离、备注、OMML/AlternateContent）
     │   │   ├── epub.rs         # EPUB（OPF spine 顺序、防穿越、复用 HTML）
-    │   │   ├── odt.rs          # ODT（meta.xml + content.xml、裁剪尾空列、128 层护栏）
+    │   │   ├── odt.rs          # ODT（meta.xml + content.xml、裁剪尾空列、脚注/尾注/批注、128 层护栏）
     │   │   ├── pdf.rs          # PDF（pdf_oxide，--pages、扫描件识别与 audit_only span 审计）
     │   │   ├── csv.rs          # CSV / TSV
     │   │   ├── html.rs         # HTML（htmd/rcdom 可见性隔离与快路径、title/author 提取、normalize_ocr_markdown 轻归一化辅助）
@@ -243,8 +244,8 @@ markbrew/
     │   │   └── txt.rs          # TXT / MD
     │   ├── transform/
     │   │   ├── strip_links.rs  # 剥离外链（同长度反引号配对跳过代码）
-    │   │   ├── cn_format.rs    # 单遍 O(N) 中文排版净化（保护代码、LaTeX 公式与链接）
-    │   │   └── redact.rs       # 6 类零正则 O(N) 离线脱敏（含代码块）
+    │   │   ├── cn_format.rs    # 单遍 O(N) 中文排版净化（保护代码、LaTeX 公式、CriticMarkup 与链接）
+    │   │   └── redact.rs       # 6 类零正则 O(N) 离线脱敏（含代码块与 CriticMarkup 内边界保护）
     │   ├── chunker.rs          # 语义切块（列表/引用按行 + 拆表重复表头 + 诚实偏移 + 可选父子块）
     │   ├── tokens.rs           # tiktoken-rs 精确 BPE / 瘦身版估算回退
     │   ├── emitter/            # markdown.rs（含 render_table_parts）/ json.rs / jsonl.rs
@@ -275,3 +276,4 @@ markbrew/
 - **`v0.8.0`**：MinerU v4 输出默认轻归一化为 GFM（复用 `htmd`，保护代码块与跨格/嵌套/超大表）；DOCX 脚注／尾注／批注完整回收并沿用 `HiddenPolicy`。
 - **`v0.9.0`**：新增可选 `--chunk-context` 面包屑注入与 JSONL 导航元数据（`prev_chunk_id` / `next_chunk_id` / `char_start` / `char_end`，保持 `schema_version = 1`）。
 - **`v0.10.0`（已发布）**：修复 `find_chunk_char_span` 失配伪造偏移、`Block::List`/`Block::Quote` 切分粘连与 `extract_overlap_suffix` 中文空格／多行结构／非首行表格／词边界隐患；默认启用超大表跨块按行拆分并重复表头；新增可选 `--chunk-parent-tokens` / `chunk_parent_tokens` 两阶段嵌套父子块切块（同层导航链，`schema_version = 1` 兼容）。
+- **`v0.11.0`（本地收口待发布）**：新增 DOCX 显式修订痕迹模式（`--track-changes accept|markup` 与 MCP `track_changes`，默认 `accept` 保持 Human-View；`markup` 输出 CriticMarkup 且 `cn_format` 保护定界符、`redact` 穿透脱敏）；对齐 ODT 脚注／尾注／批注（复用 `docx::format_comment_paragraph`）；为 `Chunk` IR 与 `JsonlChunkRecord` 新增可选 `section_labels`、`page_start`/`page_end`、`block_types` 与 `title`/`author` 透传（保持 `schema_version = 1`）。
