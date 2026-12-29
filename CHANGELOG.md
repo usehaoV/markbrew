@@ -6,6 +6,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-29
+
+**Summary**: Makes chunking trustworthy for real RAG pipelines by eliminating fabricated char offsets and list/quote/overlap formatting bugs, splitting oversized tables across chunks with repeated headers by default, and adding opt-in nested parent-child chunking (`--chunk-parent-tokens` / `chunk_parent_tokens`) while keeping `schema_version = 1` fully backward-compatible.
+
+### Added
+
+- **Parent-child nested chunking (opt-in, keeps `schema_version = 1`)**: Added `ChunkLevel` (`parent` / `child`), optional `Chunk::chunk_level` and `Chunk::parent_index` (`#[serde(default, skip_serializing_if = "Option::is_none")]`), `ChunkOptions::parent_max_tokens`, CLI `--chunk-parent-tokens`, and MCP `chunk_parent_tokens` (requiring `--chunk-tokens` and strictly greater than it; exits `2` on invalid input). Splits parents first (`overlap = 0`) and nests children strictly inside each parent via IR `SourceItem` (preserving table continuation spans and isolating child overlap per parent). `JsonlEmitter` emits optional `chunk_level` and `parent_chunk_id` and switches `prev_chunk_id` / `next_chunk_id` to same-level sibling links when hierarchy mode is active (zero new fields when disabled).
+- **Oversized table row splitting with repeated headers (enabled by default)**: Extracted `render_table_parts` in `markdown.rs` as a single source of truth and added `split_oversized_table` in `chunker.rs` covering both `preserve_tables = true` (repeats Markdown header + separator rows) and `preserve_tables = false` (repeats plain header row). Continuation table chunks align `char_start` / `char_end` using raw un-repeated data rows (`span_parts`) so downstream cursors never desync, never leak table rows into overlap, and still warn when a header plus a single row exceeds `max_tokens`.
+
+### Fixed
+
+- **Honest char span alignment on mismatch**: `find_chunk_char_span` now returns `(Option<usize>, Option<usize>)`, emits `(None, None)` instead of fabricated fallback offsets when both exact and non-whitespace matching fail, and advances the cursor to the end to prevent false rematches against earlier repeated fragments and `O(K * N)` rescanning.
+- **Line-structured block splitting & overlap suffix hygiene**: Generalized `split_oversized_list` into `split_oversized_lines` covering both `Block::List` and `Block::Quote` (preserving `\n` / `\n\n` and forcing chunk breaks between split atoms so items/quotes never glue together or gain spurious blank lines). Fixed `extract_overlap_suffix` to block non-first-line Markdown tables, stop inserting ASCII spaces between Chinese sentences, preserve `\n` across multi-line lists/quotes, and avoid cutting mid-ASCII-word or emitting bare Markdown markers in fallback tail slicing.
+
+### Changed
+
+- **Docs**: Updated `README.md`, `README.en.md`, `docs/architecture.md`, and `ROADMAP.md` for `v0.10.0` (rolling the 5-release value table to `v0.6.0`--`v0.10.0`; Windows x64 binary size labels retain `v0.9.0` CI measurements pending the `v0.10.0` tag build).
+
 ## [0.9.0] - 2026-12-29
 
 **Summary**: Addresses context-blind RAG chunks and post-hoc offset tracking by adding opt-in `--chunk-context` breadcrumb headers (off by default, including `--preset rag`) and JSONL navigation metadata (`prev_chunk_id`, `next_chunk_id`, `char_start`, `char_end` aligned to rendered Markdown) while keeping `schema_version = 1` and full CLI/MCP parity.

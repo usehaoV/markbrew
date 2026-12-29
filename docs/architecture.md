@@ -21,7 +21,7 @@ flowchart TD
         Hid["hidden.rs (HiddenSummary 对账 / fail-on-hidden)"]
         IR["Document IR (DocMeta + blocks + pending_hidden)"]
         Pass["TransformPass (strip-links / clean-cn / redact)"]
-        Chunk["chunker.rs (标题面包屑 + 保护代码/表格)"]
+        Chunk["chunker.rs (标题面包屑 + 拆表重复表头 + 可选父子块)"]
         Emit["Emitter (Markdown / JSON / JSONL)"]
         Tok["tokens.rs (tiktoken-rs / 估算回退)"]
     end
@@ -225,7 +225,7 @@ markbrew/
     │   │   ├── strip_links.rs  # 剥离外链（同长度反引号配对跳过代码）
     │   │   ├── cn_format.rs    # 单遍 O(N) 中文排版净化（保护代码、LaTeX 公式与链接）
     │   │   └── redact.rs       # 6 类零正则 O(N) 离线脱敏（含代码块）
-    │   ├── chunker.rs          # 标题感知语义切块（代码块/表格整块保护 + 软上限告警）
+    │   ├── chunker.rs          # 标题感知语义切块（代码块保护 + 超大表按行拆并重复表头 + 可选父子块）
     │   ├── tokens.rs           # tiktoken-rs 精确 BPE / 瘦身版估算回退
     │   ├── emitter/            # markdown.rs（含可选 YAML Frontmatter）/ json.rs / jsonl.rs
     │   └── pipeline.rs         # PipelineOptions、convert_bytes、convert_file 总编排
@@ -241,7 +241,7 @@ markbrew/
 ## 5. 关键子系统与技术权衡
 
 - **统一安全护栏**：ZIP 类格式（`DOCX`/`XLSX`/`PPTX`/`EPUB`/`ODT`）共享 `zip_guard`；`XML`/`ODT`/`RTF` 设 `128` 层嵌套护栏；`EML` 设 `MAX_MIME_DEPTH = 8`、`MAX_MIME_PARTS = 256` 与解码体积上限；`cn_format` 与 `redact` 全程单遍 O(N) 扫描，杜绝 ReDoS。
-- **语义切块与增量指纹**：`chunker.rs` 追踪 H1--H6 面包屑与 `SectionBreak`，单段或代码块/表格超长时按软上限整块保留并追加告警；`JsonlEmitter` 输出 `schema_version` / `chunk_id` / `sha256` / `doc_sha256` 增量契约。
+- **语义切块与增量指纹**：`chunker.rs` 追踪 H1--H6 面包屑与 `SectionBreak`；列表／引用按行保留 `\n` 结构，超大表格默认跨块按行拆分并重复表头（单行加表头超预算时保留完整并告警），续表通过 `span_parts` 仅用原始数据行对齐偏移（失配诚实返回 `None` 并终止后续扫描防误匹配）；可选 `parent_max_tokens` 支持严格嵌套的两阶段父子块切分（子块 overlap 按父块隔离）；`JsonlEmitter` 保持 `schema_version = 1`，输出增量指纹与可选 `chunk_level` / `parent_chunk_id`（父子块模式切为同层前后链）。
 - **OOXML 状态机与命名空间重构**：`docx.rs` 与 `pptx.rs` 均采用 `NsReader` 兼容 Transitional 与 Strict OOXML URI 并统一设 `>= 128` 嵌套护栏；DOCX 用 `ParaFrame` + `txbx_stack` 修复文本框覆盖、`read_alternate_content_events` 对 `mc:AlternateContent` 按有效内容确定性选支；PPTX 用 `ShapeFrame` 栈修复 `p:grpSp` 嵌套覆盖，并对含 `oMath` / `oMathPara` 的 `mc:AlternateContent` 分支跳过 `Fallback` 防重；两者共享独立 `omml.rs` 将 `m:oMath` / `m:oMathPara` 渲染为 `$...$` / `$$...$$` LaTeX（表格内自动降级行内公式，未知算子降级保文本并跨文档去重告警）。
 - **MCP 沙箱、白名单与防降级锁**：`RootGuard` 对根目录与目标路径执行 `canonicalize`、剥离 Windows `\\?\` 前缀并按组件前缀校验，拦截 `..` 穿越与符号链接逃逸；默认拒绝工具调用方传入 `hidden_policy="keep"`（防提示注入绕过隔离），仅服务端启动加 `--allow-hidden-keep` 时放开。
 - **PDF 引擎与 `audit_only` 权衡**：经 10 份样本实测锁定 `pdf_oxide 0.3`（`default-features = false, features = ["legacy-crypto"]`），9/9 有效样本 `0` 乱码且 12 页仅 `23.37 ms`（快 `pdf-extract` 约 `13×`），详见 [PDF 引擎选型基准报告](../bench/PDF-BENCHMARK.md)。受限于 `pdf_oxide 0.3.82` 的 `convert_page_from_spans` 在双栏顺序、表格、链接与标题上严重回归，且 `drop_offpage_spans` 在返回前自动丢弃画布外文本，PDF 隐藏检测诚实采用 P2 `audit_only` 模式。
@@ -258,3 +258,4 @@ markbrew/
 - **`v0.5.0`（已发布）**：共享 `omml.rs` 接入 `pptx.rs` 实现 PPTX `OMML -> LaTeX` V2 与精简 `mc:AlternateContent` 公式防重；`release.yml` 放宽 `Build (macos-darwin)` 超时至 `60m`（实际仍冷编译 `35m 0s`）；首次启用并打通双渠道自动发布（`crates.io` 的 `markbrew-core`/`markbrew` 与 Official MCP Registry `io.github.usehaoV/markbrew`），`scripts/release.ps1` 增加 PS 5.1 JSON 判空、断线重连与双渠道在线核验。
 - **`v0.6.0`（已发布）**：新增 4 个零新依赖离线格式（`.ipynb` 平衡输出并跳过 base64 图片、`.yaml`/`.yml`、`.toml` 保真围栏、`.log` 去 ANSI 与折叠重复行），总格式数升至 17 种；实证定位 `Build (macos-darwin)` `35m 0s` 根因（tag ref 间缓存隔离致 `No cache found.` 且 `macos-15-intel` 串行慢编译），切回 Apple Silicon `macos-15` 并移除无效 `Swatinem/rust-cache@v2` 后耗时降至 `10m 36s`（提速约 3.3 倍）；发布后将 `scripts/release.ps1` 升级为 EOF 容错短请求 JSON 轮询并自动打印默认/瘦身版体积。
 - **`v0.7.0`（已发布）**：新增默认关闭的可选 `--features ocr` 外部 OCR 路由，内置 Top 3 适配器（`openai-compat`、`mineru` v4 四步异步协议、`cmd` 无 shell 子进程钩子）、`--ocr-dry-run` 零请求预估、本地 SHA-256 缓存、HTTPS / 禁重定向 / 防炸弹安全护栏，并保持 `markbrew mcp` 完全隔离；在 `deny.toml` 对 `webpki-root-certs` 精确放行 `CDLA-Permissive-2.0`、`tests/ocr.rs` 加入 crates.io `exclude`，完成智谱 `glm-4v-flash` 与 MinerU v4 `vlm` 真 API 冒烟并双渠道同步上线。
+- **`v0.10.0`（发版准备中）**：并入原 `v0.9.1` 切块缺陷修复与全面体检（`find_chunk_char_span` 失配返回 `None` 防误匹配、`Block::List`/`Block::Quote` 按行切分、`extract_overlap_suffix` 中文排版／多行结构／非首行表格拦截与词边界保护）；默认启用超大表格跨块按行拆分并重复表头（`preserve_tables = true/false`）；新增可选 `--chunk-parent-tokens` / `chunk_parent_tokens` 两阶段嵌套父子块切块，保持 `JSONL_SCHEMA_VERSION = 1` 向后兼容。

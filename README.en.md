@@ -8,7 +8,7 @@ Pour in messy docs. Brew pure Markdown for LLMs.
 
 > **Value Anchor (`v0.1.0`, 14 small samples vs `markitdown 0.1.10`)**: **60.1×** faster batch wall clock incl. startup (**33.4×** warm) | **5.0×** lower peak RSS | Zero Python / zero ONNX single offline binary.
 
-> Status: `v0.9.0` -- **17 offline formats** supported (`.docx`, `.xlsx`, `.pptx`, `.epub`, `.odt`, `.pdf`, `.csv`, `.html`, `.json`, `.xml`, `.eml`, `.rtf`, `.ipynb`, `.yaml`, `.toml`, `.log`, `.txt`), with Human-View hidden-content isolation, DOCX / PPTX OMML-to-LaTeX math, DOCX footnotes/endnotes/comments enabled by default, opt-in `--chunk-context` breadcrumb headers + JSONL navigation metadata (`schema_version = 1`), and optional default-off `--features ocr` external OCR routing (`mineru` output is lightly normalized by default).
+> Status: `v0.10.0` -- **17 offline formats** supported (`.docx`, `.xlsx`, `.pptx`, `.epub`, `.odt`, `.pdf`, `.csv`, `.html`, `.json`, `.xml`, `.eml`, `.rtf`, `.ipynb`, `.yaml`, `.toml`, `.log`, `.txt`), with Human-View hidden-content isolation, DOCX / PPTX OMML-to-LaTeX math, DOCX footnotes/endnotes/comments, and oversized table row splitting with repeated headers enabled by default, opt-in `--chunk-context` breadcrumbs + `--chunk-parent-tokens` parent-child chunking + JSONL navigation metadata (`schema_version = 1`), and optional default-off `--features ocr` external OCR routing (`mineru` output is lightly normalized by default).
 
 ## Pipeline at a Glance
 
@@ -36,15 +36,15 @@ flowchart LR
 | Tables & Web | `.csv` (`.tsv`) / `.html` (`.htm`) | Delimiter detection, script/style stripping, `title` / `author` metadata extraction |
 | Structured & Text | `.json` / `.xml` / `.eml` / `.rtf` / `.ipynb` / `.yaml` (`.yml`) / `.toml` / `.log` / `.txt` (`.md`) | Flat JSON arrays to tables, comment-stripped XML code blocks, EML folding/MIME/attachments, RTF GBK/`\uN`, IPYNB balanced outputs skipping base64 images, faithful YAML/TOML fences, ANSI-stripped deduplicated logs, GBK/GB18030/Big5 auto-decode |
 
-## Recent Releases: Value at a Glance (`v0.5.0`--`v0.9.0`)
+## Recent Releases: Value at a Glance (`v0.6.0`--`v0.10.0`)
 
 | Version | Pain Point Solved | Direct Gain / Value |
 | :--- | :--- | :--- |
+| `v0.10.0` | Oversized tables blew budgets, missing parent-child recall, list/quote/offset bugs | Default row-wise table splitting with repeated headers; opt-in `--chunk-parent-tokens` / `chunk_parent_tokens` (`schema_version = 1` compatible); honest `None` offsets on mismatch, preserved list/quote newlines, clean Chinese overlap |
 | `v0.9.0` | Context-blind RAG chunks and fragile offset tracking | Optional `--chunk-context` breadcrumb headers with recomputed tokens; optional JSONL neighbor IDs and char spans (`schema_version = 1`) |
 | `v0.8.0` | HTML tables in MinerU output & dropped DOCX notes | Default light GFM normalization for MinerU v4 output; recovers DOCX footnotes, endnotes, and comments under Human-View guards |
 | `v0.7.0` | Scanned PDFs blocked without risking silent network calls | Opt-in `--features ocr` routing (3 providers, caching, `--ocr-dry-run`); default binaries stay offline and MCP stays isolated |
 | `v0.6.0` | Dev notebooks/configs/logs needed ad-hoc cleanup scripts | Offline formats expanded `13 -> 17` (`.ipynb`/`.yaml`/`.toml`/`.log`); macOS Release CI cut `35m -> 10m 36s` (~**3.3×** faster) |
-| `v0.5.0` | Lost/duplicated PPTX equations & narrow distribution | PPTX OMML-to-LaTeX V2 with fallback dedup; published on `crates.io` and the Official MCP Registry |
 
 ## Which Edition: Default vs Slim
 
@@ -99,7 +99,7 @@ cargo install markbrew
 # 1) Single file using a preset (llm / rag / safe) + optional extra flags
 markbrew spec.docx --preset safe --frontmatter --tokens -o spec.md
 
-# 2) Concurrent directory batching to streaming RAG chunk JSONL (honors .gitignore; add --chunk-context for breadcrumb headers)
+# 2) Concurrent directory batching to streaming RAG chunk JSONL (honors .gitignore; add --chunk-context / --chunk-parent-tokens)
 markbrew ./docs --glob "*.pdf" --format jsonl --chunk-tokens 512 --chunk-overlap 64 --chunk-context
 
 # 3) Start read-only allowlisted stdio MCP Server (4 tools)
@@ -108,7 +108,7 @@ markbrew mcp --allow-root ./docs
 
 ### 3. More Useful Recipes & Subcommands
 
-- `markbrew spec.docx --preset llm` / `--preset rag` / `--preset safe` — `llm` (strip-links + clean-cn), `rag` (`llm` + frontmatter + `512/64` chunking), `safe` (`llm` + redaction). Flags compose additively; overriding `--chunk-tokens` skips the preset `64` overlap unless `--chunk-overlap` is passed explicitly. Adding `--chunk-context` (with `--chunk-tokens` or `--preset rag`) prepends the fixed Chinese prefix `[上下文：H1 > H2]` post-chunking when `heading_path` is non-empty and recomputes `token_count` (final `token_count` may exceed `--chunk-tokens`); `--format jsonl` (`schema_version = 1`) emits optional `prev_chunk_id`, `next_chunk_id`, `char_start`, and `char_end` aligned to frontmatter-free rendered Markdown.
+- `markbrew spec.docx --preset llm` / `--preset rag` / `--preset safe` — `llm` (strip-links + clean-cn), `rag` (`llm` + frontmatter + `512/64` chunking), `safe` (`llm` + redaction). Flags compose additively; overriding `--chunk-tokens` skips the preset `64` overlap unless `--chunk-overlap` is passed explicitly. Adding `--chunk-context` (with `--chunk-tokens` or `--preset rag`) prepends the fixed Chinese prefix `[上下文：H1 > H2]` post-chunking when `heading_path` is non-empty and recomputes `token_count` (final `token_count` may exceed `--chunk-tokens`); adding `--chunk-parent-tokens` (strictly greater than `--chunk-tokens`) enables nested parent-child chunking, while oversized tables split across chunks by row with repeated headers by default; `--format jsonl` (`schema_version = 1`) emits optional `prev_chunk_id`, `next_chunk_id`, `char_start`, `char_end`, plus `chunk_level` / `parent_chunk_id` with same-level sibling links in parent-child mode.
 - `markbrew spec.docx --hidden-policy isolate --fail-on-hidden` — default policy is `isolate` (isolates spec-defined hidden content; keeps heuristic suspects with warnings). Supports `strict` and `keep`; `--fail-on-hidden` exits `5`; `--show-hidden` adds previews to JSON output only (always redacted when `--redact` is on); `--exclude-notes` warns without recording hidden findings.
 - `markbrew inspect report.pdf --security` — scans hidden content (combines with `--show-hidden`, `--redact`, and `--fail-on-hidden`, which still emits full JSON/text before exiting `5`).
 - `markbrew mcp --allow-root ./docs` — MCP refuses caller downgrades to `hidden_policy="keep"` by default; pass `--allow-hidden-keep` explicitly if needed.

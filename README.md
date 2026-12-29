@@ -8,7 +8,7 @@ Pour in messy docs. Brew pure Markdown for LLMs.
 
 > **核心收益（`v0.1.0` 14 份轻量样本实测 vs `markitdown 0.1.10`）**：含启动墙钟快 **60.1×**（热启动 **33.4×**）｜峰值内存低 **5.0×**｜零 Python／零 ONNX 单二进制离线即用。
 
-> 当前版本：`v0.9.0` -- 支持 **17 种纯离线格式**（`.docx` / `.xlsx` / `.pptx` / `.epub` / `.odt` / `.pdf` / `.csv` / `.html` / `.json` / `.xml` / `.eml` / `.rtf` / `.ipynb` / `.yaml` / `.toml` / `.log` / `.txt`），默认启用 Human-View 隐藏内容隔离、DOCX / PPTX OMML 公式转 LaTeX 与 DOCX 脚注／尾注／批注解析，支持可选 `--chunk-context` 标题面包屑注入与 JSONL 导航元数据（`schema_version = 1`），并提供默认关闭的可选 `--features ocr` 外部 OCR 路由（`mineru` 输出默认轻归一化）。
+> 当前版本：`v0.10.0` -- 支持 **17 种纯离线格式**（`.docx` / `.xlsx` / `.pptx` / `.epub` / `.odt` / `.pdf` / `.csv` / `.html` / `.json` / `.xml` / `.eml` / `.rtf` / `.ipynb` / `.yaml` / `.toml` / `.log` / `.txt`），默认启用 Human-View 隐藏内容隔离、DOCX / PPTX OMML 公式转 LaTeX、DOCX 脚注／尾注／批注与超大表跨块按行拆分重复表头，支持可选 `--chunk-context` 面包屑注入、`--chunk-parent-tokens` 父子块嵌套切块与 JSONL 导航元数据（`schema_version = 1`），并提供默认关闭的可选 `--features ocr` 外部 OCR 路由（`mineru` 输出默认轻归一化）。
 
 ## 一眼看懂工作流
 
@@ -36,15 +36,15 @@ flowchart LR
 | 表格与网页 | `.csv`（`.tsv`）/ `.html`（`.htm`） | 自动识别分隔符、HTML 去脚本样式并提取 `title` / `author` |
 | 结构化与长尾 | `.json` / `.xml` / `.eml` / `.rtf` / `.ipynb` / `.yaml`（`.yml`）/ `.toml` / `.log` / `.txt`（`.md`） | JSON 扁平数组转表、XML 去注释保真代码块、EML 折叠头与附件清单、RTF GBK/`\uN` 解码、IPYNB 平衡输出并跳过 base64 图片、YAML/TOML 保真围栏、LOG 去 ANSI 与折叠重复行、GBK/GB18030/Big5 自动转码 |
 
-## 近期版本价值速览（`v0.5.0`--`v0.9.0`）
+## 近期版本价值速览（`v0.6.0`--`v0.10.0`）
 
 | 版本 | 解决什么痛点 | 直接提效／收益 |
 | :--- | :--- | :--- |
+| `v0.10.0` | 超大表整块撑爆预算、切块缺父子召回层级、列表／引用与偏移边界隐患 | 默认按行拆表并重复表头；新增可选 `--chunk-parent-tokens` / `chunk_parent_tokens` 父子块（`schema_version = 1` 兼容）；修复失配伪造偏移、列表／引用粘连与中文 overlap 误插空格 |
 | `v0.9.0` | RAG 切块缺章节上下文、难定位原文偏移 | 可选 `--chunk-context` 注入面包屑并重算 Token；JSONL 增可选前后链与字符区间，保持 `schema_version = 1` |
 | `v0.8.0` | MinerU 表格为 HTML、DOCX 脚注／批注丢失 | MinerU v4 输出默认轻归一化为 GFM；完整回收 DOCX 脚注／尾注／批注并沿用隐藏内容隔离 |
 | `v0.7.0` | 纯扫描 PDF 无法直转且担心隐式联网成本 | 新增默认关闭的 `--features ocr` 外部路由（3 适配器、缓存与 `--ocr-dry-run`），默认版保持全离线与 MCP 隔离 |
 | `v0.6.0` | 开发者常用文本与日志格式需额外脚本清洗 | 零新依赖离线格式 `13 -> 17`（`.ipynb`/`.yaml`/`.toml`/`.log`）；macOS Release 构建提速约 **3.3×**（`35m -> 10m 36s`） |
-| `v0.5.0` | PPTX 公式丢失／重复文本、安装渠道单一 | 补齐 PPTX OMML 转 LaTeX V2 与防重；上线 `crates.io` 与 Official MCP Registry 一键分发 |
 
 ## 版本选型：默认版 vs 瘦身版
 
@@ -99,7 +99,7 @@ cargo install markbrew
 # 1) 单文件场景预设净化（llm / rag / safe），可再叠加 --frontmatter / --tokens / -o
 markbrew spec.docx --preset safe --frontmatter --tokens -o spec.md
 
-# 2) 目录并发批处理并流式输出 RAG 切块 JSONL（遵循 .gitignore；加 --chunk-context 可注入标题面包屑）
+# 2) 目录并发批处理并流式输出 RAG 切块 JSONL（遵循 .gitignore；可选 --chunk-context / --chunk-parent-tokens）
 markbrew ./docs --glob "*.pdf" --format jsonl --chunk-tokens 512 --chunk-overlap 64 --chunk-context
 
 # 3) 启动只读白名单 stdio MCP Server（暴露 4 个工具）
@@ -108,7 +108,7 @@ markbrew mcp --allow-root ./docs
 
 ### 3. 常用扩展参数与子命令
 
-- `markbrew spec.docx --preset llm` / `--preset rag` / `--preset safe`：`llm` = 去链 + 中文排版；`rag` = `llm` + Frontmatter + `512/64` 切块；`safe` = `llm` + 脱敏。正向叠加，显式传 `--chunk-tokens` 时不会强行带出预设 `64` 重叠；加 `--chunk-context`（需配合 `--chunk-tokens` 或 `--preset rag`）会在非空 `heading_path` 切块后置注入 `[上下文：H1 > H2]` 并重算 `token_count`（实际 `token_count` 可能超过 `--chunk-tokens`），`--format jsonl`（保持 `schema_version = 1`）同步附带可选 `prev_chunk_id` / `next_chunk_id` / `char_start` / `char_end`（对齐无 frontmatter 渲染正文）。
+- `markbrew spec.docx --preset llm` / `--preset rag` / `--preset safe`：`llm` = 去链 + 中文排版；`rag` = `llm` + Frontmatter + `512/64` 切块；`safe` = `llm` + 脱敏。正向叠加，显式传 `--chunk-tokens` 时不会强行带出预设 `64` 重叠；加 `--chunk-context`（需配合 `--chunk-tokens` 或 `--preset rag`）会在非空 `heading_path` 切块后置注入 `[上下文：H1 > H2]` 并重算 `token_count`（实际 `token_count` 可能超过 `--chunk-tokens`）；加 `--chunk-parent-tokens`（需严格大于 `--chunk-tokens`）启用父子块嵌套切块，超大表格默认跨块按行拆分并重复表头；`--format jsonl`（保持 `schema_version = 1`）同步附带可选 `prev_chunk_id` / `next_chunk_id` / `char_start` / `char_end` 以及父子块模式下的 `chunk_level` / `parent_chunk_id`（同层导航链）。
 - `markbrew spec.docx --hidden-policy isolate --fail-on-hidden`：默认即 `isolate`（隔离规范确定不可见内容，可疑启发式项保留并告警）；可选 `strict` 或 `keep`；命中 `--fail-on-hidden` 时返回退出码 `5`；`--show-hidden` 仅在 JSON 报告中附带预览（搭配 `--redact` 强制脱敏）；`--exclude-notes` 仅告警不记 hidden finding。
 - `markbrew inspect report.pdf --security`：执行隐藏内容扫描（可叠加 `--show-hidden`、`--redact` 与 `--fail-on-hidden`）；`inspect --fail-on-hidden` 照常输出完整报告并以退出码 `5` 退出。
 - `markbrew mcp --allow-root ./docs`：MCP 默认拒绝调用方传入 `hidden_policy="keep"`（防提示注入绕过隔离）；确需放开时显式添加 `--allow-hidden-keep`。
