@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use htmd::HtmlToMarkdown;
@@ -18,6 +19,7 @@ use crate::traits::{FormatParser, ParseContext};
 const HTML_SKIP_TAGS: &[&str] = &[
     "script", "style", "noscript", "svg", "iframe", "canvas", "template", "head",
 ];
+const MAX_STYLE_SCAN_BYTES: usize = 64 * 1024;
 
 /// HTML 离线解析器：剔除脚本／样式噪音并紧凑化表格与列表后进入 `Document` IR。
 pub struct HtmlParser;
@@ -72,11 +74,10 @@ pub(crate) fn convert_html_to_blocks_with_ctx(
     }
 
     let dom = parse_document(RcDom::default(), ParseOpts::default()).one(html);
-    let isolate_hidden = ctx.hidden_policy != HiddenPolicy::Keep;
-    let action = if isolate_hidden {
-        HiddenAction::Isolated
+    let style_hidden_classes = if contains_ascii_ignore_case(html, b"<style") {
+        collect_style_hidden_classes(&dom.document, MAX_STYLE_SCAN_BYTES)
     } else {
-        HiddenAction::Kept
+        HashMap::new()
     };
     let preview_buf_cap = limits.max_hidden_preview_chars.saturating_mul(2).max(256);
 
@@ -85,12 +86,15 @@ pub(crate) fn convert_html_to_blocks_with_ctx(
     let mut seen_parents: HashSet<usize> = HashSet::new();
     let mut findings: Vec<HiddenFinding> = Vec::new();
 
-    let mut stack: Vec<(Rc<Node>, Option<Rc<Node>>)> = vec![(Rc::clone(&dom.document), None)];
+    // (node, parent, in_kept_suspect)
+    let mut stack: Vec<(Rc<Node>, Option<Rc<Node>>, bool)> =
+        vec![(Rc::clone(&dom.document), None, false)];
     let mut elem_seq = 0usize;
 
-    while let Some((node, parent_opt)) = stack.pop() {
+    while let Some((node, parent_opt, in_kept_suspect)) = stack.pop() {
         let mut should_descend = false;
-        let mut hidden_info: Option<(String, &'static str)> = None;
+        let mut child_in_kept_suspect = in_kept_suspect;
+        let mut hidden_info: Option<(String, Cow<'static, str>, HiddenBasis)> = None;
 
         match &node.data {
             NodeData::Element { name, attrs, .. } => {
@@ -99,8 +103,15 @@ pub(crate) fn convert_html_to_blocks_with_ctx(
                     continue;
                 }
                 elem_seq = elem_seq.saturating_add(1);
-                if let Some(reason) = detect_html_hidden_reason(&attrs.borrow()) {
-                    hidden_info = Some((tag.to_string(), reason));
+                if let Some((reason, basis)) =
+                    detect_html_hidden(&attrs.borrow(), &style_hidden_classes)
+                {
+                    if basis == HiddenBasis::Heuristic && in_kept_suspect {
+                        // 已在 KeptSuspect 父节点内：跳过重复启发式上报，但继续下钻以免漏掉内层 SpecRule。
+                        should_descend = true;
+                    } else {
+                        hidden_info = Some((tag.to_string(), reason, basis));
+                    }
                 } else {
                     should_descend = true;
                 }
@@ -111,13 +122,19 @@ pub(crate) fn convert_html_to_blocks_with_ctx(
             _ => {}
         }
 
-        if let Some((tag, reason)) = hidden_info {
+        if let Some((tag, reason, basis)) = hidden_info {
+            let action = match (basis, ctx.hidden_policy) {
+                (_, HiddenPolicy::Keep) => HiddenAction::Kept,
+                (HiddenBasis::SpecRule, HiddenPolicy::Isolate | HiddenPolicy::Strict)
+                | (HiddenBasis::Heuristic, HiddenPolicy::Strict) => HiddenAction::Isolated,
+                (HiddenBasis::Heuristic, HiddenPolicy::Isolate) => HiddenAction::KeptSuspect,
+            };
             let (char_count, preview) =
                 collect_hidden_subtree_text(&node, ctx.capture_hidden_preview, preview_buf_cap);
             if char_count > 0 {
                 findings.push(HiddenFinding {
                     kind: HiddenKind::HiddenHtmlElement,
-                    basis: HiddenBasis::SpecRule,
+                    basis,
                     action,
                     count: 1,
                     char_count,
@@ -125,27 +142,38 @@ pub(crate) fn convert_html_to_blocks_with_ctx(
                     preview,
                 });
             }
-            if isolate_hidden {
-                hidden_ptrs.insert(Rc::as_ptr(&node) as usize);
-                if let Some(parent) = parent_opt {
-                    let parent_ptr = Rc::as_ptr(&parent) as usize;
-                    if seen_parents.insert(parent_ptr) {
-                        parents_to_prune.push(parent);
+            match action {
+                HiddenAction::Isolated => {
+                    hidden_ptrs.insert(Rc::as_ptr(&node) as usize);
+                    if let Some(parent) = parent_opt {
+                        let parent_ptr = Rc::as_ptr(&parent) as usize;
+                        if seen_parents.insert(parent_ptr) {
+                            parents_to_prune.push(parent);
+                        }
                     }
+                    continue;
+                }
+                HiddenAction::Kept => {
+                    // Keep 策略下与 Isolate 保持外层聚合口径一致，不重复上报嵌套子隐藏节点。
+                    continue;
+                }
+                HiddenAction::KeptSuspect => {
+                    // 节点保留在正文中，继续下钻以确保内部的 SpecRule 节点仍会被隔离。
+                    should_descend = true;
+                    child_in_kept_suspect = true;
                 }
             }
-            continue;
         }
 
         if should_descend {
             let children_snapshot: Vec<Rc<Node>> = node.children.borrow().iter().cloned().collect();
             for child in children_snapshot.into_iter().rev() {
-                stack.push((child, Some(Rc::clone(&node))));
+                stack.push((child, Some(Rc::clone(&node)), child_in_kept_suspect));
             }
         }
     }
 
-    if !isolate_hidden {
+    if hidden_ptrs.is_empty() {
         return Ok((convert_html_to_blocks(html)?, findings));
     }
 
@@ -647,27 +675,305 @@ fn contains_ascii_ignore_case(haystack: &str, needle: &[u8]) -> bool {
         .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
-fn detect_html_hidden_reason(attrs: &[html5ever::Attribute]) -> Option<&'static str> {
+fn detect_html_hidden(
+    attrs: &[html5ever::Attribute],
+    style_hidden_classes: &HashMap<String, &'static str>,
+) -> Option<(Cow<'static, str>, HiddenBasis)> {
     if attrs
         .iter()
         .any(|attr| str::eq_ignore_ascii_case(&attr.name.local, "hidden"))
     {
-        return Some("attr=hidden");
+        return Some((Cow::Borrowed("attr=hidden"), HiddenBasis::SpecRule));
     }
+
+    let mut heuristic_hit: Option<Cow<'static, str>> = None;
 
     for attr in attrs {
         if str::eq_ignore_ascii_case(&attr.name.local, "style")
-            && let Some(reason) = detect_inline_style_hidden(&attr.value)
+            && let Some((reason, basis)) = detect_inline_style_hidden(&attr.value)
         {
-            return Some(reason);
+            if basis == HiddenBasis::SpecRule {
+                return Some((Cow::Borrowed(reason), HiddenBasis::SpecRule));
+            }
+            heuristic_hit.get_or_insert(Cow::Borrowed(reason));
+        }
+    }
+
+    if let Some(reason) = heuristic_hit {
+        return Some((reason, HiddenBasis::Heuristic));
+    }
+
+    if !style_hidden_classes.is_empty() {
+        for attr in attrs {
+            if str::eq_ignore_ascii_case(&attr.name.local, "class") {
+                for token in attr.value.split_ascii_whitespace() {
+                    if let Some(&reason) = style_hidden_classes.get(token) {
+                        return Some((
+                            Cow::Owned(format!("class=.{token}:{reason}")),
+                            HiddenBasis::Heuristic,
+                        ));
+                    }
+                }
+            }
         }
     }
 
     None
 }
 
-fn detect_inline_style_hidden(style: &str) -> Option<&'static str> {
-    for decl in style.split(';') {
+fn detect_inline_style_hidden(style: &str) -> Option<(&'static str, HiddenBasis)> {
+    let (reason, basis) = classify_css_declarations(style)?;
+    let prefixed = match reason {
+        "display:none" => "style=display:none",
+        "visibility:hidden" => "style=visibility:hidden",
+        "visibility:collapse" => "style=visibility:collapse",
+        "opacity:0" => "style=opacity:0",
+        "font-size:0" => "style=font-size:0",
+        "white-on-white" => "style=white-on-white",
+        "offscreen" => "style=offscreen",
+        "color:transparent" => "style=color:transparent",
+        other => other,
+    };
+    Some((prefixed, basis))
+}
+
+fn collect_style_hidden_classes(
+    root: &Rc<Node>,
+    max_bytes: usize,
+) -> HashMap<String, &'static str> {
+    let mut classes = HashMap::new();
+    let mut scanned_bytes = 0usize;
+    let mut stack: Vec<Rc<Node>> = vec![Rc::clone(root)];
+
+    while let Some(node) = stack.pop() {
+        if scanned_bytes >= max_bytes {
+            break;
+        }
+        match &node.data {
+            NodeData::Element { name, .. } => {
+                if str::eq_ignore_ascii_case(&name.local, "style") {
+                    let mut css = String::new();
+                    for child in node.children.borrow().iter() {
+                        if let NodeData::Text { contents } = &child.data {
+                            let text = contents.borrow();
+                            let remain = max_bytes.saturating_sub(scanned_bytes);
+                            if remain == 0 {
+                                break;
+                            }
+                            if text.len() <= remain {
+                                css.push_str(&text);
+                                scanned_bytes += text.len();
+                            } else {
+                                let end = floor_char_boundary(&text, remain);
+                                css.push_str(&text[..end]);
+                                scanned_bytes = max_bytes;
+                                break;
+                            }
+                        }
+                    }
+                    if !css.is_empty() {
+                        parse_style_hidden_classes(&css, &mut classes);
+                    }
+                    continue;
+                }
+                if matches!(
+                    name.local.as_ref(),
+                    "script" | "noscript" | "svg" | "iframe" | "canvas" | "template"
+                ) {
+                    continue;
+                }
+                let children = node.children.borrow();
+                for child in children.iter().rev() {
+                    stack.push(Rc::clone(child));
+                }
+            }
+            NodeData::Document => {
+                let children = node.children.borrow();
+                for child in children.iter().rev() {
+                    stack.push(Rc::clone(child));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    classes
+}
+
+fn strip_css_comments(css: &str) -> Cow<'_, str> {
+    if !css.contains("/*") {
+        return Cow::Borrowed(css);
+    }
+    let bytes = css.as_bytes();
+    let mut out = String::with_capacity(css.len());
+    let mut i = 0usize;
+    let mut last = 0usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            out.push_str(&css[last..i]);
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            if i + 1 < bytes.len() {
+                i += 2;
+            } else {
+                i = bytes.len();
+            }
+            last = i;
+        } else {
+            i += 1;
+        }
+    }
+    if last < css.len() {
+        out.push_str(&css[last..]);
+    }
+    Cow::Owned(out)
+}
+
+/// 线性扫描 `<style>` 顶层简单 `.class { ... }` 规则（自动跳过 `@media` / `@keyframes` 等条件块）。
+fn parse_style_hidden_classes(css: &str, out: &mut HashMap<String, &'static str>) {
+    let cleaned = strip_css_comments(css);
+    let src = cleaned.as_ref();
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+
+        if bytes[i] == b'@' {
+            // 跳过 `@import ...;` 或 `@media (...) { ... }` 整块，避免响应式/打印规则误报。
+            i += 1;
+            let mut quote: Option<u8> = None;
+            while i < len {
+                let b = bytes[i];
+                if let Some(q) = quote {
+                    if b == b'\\' && i + 1 < len {
+                        i += 2;
+                        continue;
+                    }
+                    if b == q {
+                        quote = None;
+                    }
+                } else if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                } else if b == b';' {
+                    i += 1;
+                    break;
+                } else if b == b'{' {
+                    i = skip_css_brace_block(bytes, i);
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        let sel_start = i;
+        let mut quote: Option<u8> = None;
+        let mut brace_pos: Option<usize> = None;
+        while i < len {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quote = Some(b);
+            } else if b == b'{' {
+                brace_pos = Some(i);
+                break;
+            } else if b == b'}' {
+                i += 1;
+                break;
+            }
+            i += 1;
+        }
+
+        let Some(open_brace) = brace_pos else {
+            continue;
+        };
+        let block_end = skip_css_brace_block(bytes, open_brace);
+        let decl_end = if block_end > open_brace + 1 && bytes[block_end - 1] == b'}' {
+            block_end - 1
+        } else {
+            block_end
+        };
+        let selector_list = src[sel_start..open_brace].trim();
+        let decl_block = &src[open_brace + 1..decl_end];
+        i = block_end;
+
+        if let Some((reason, _basis)) = classify_css_declarations(decl_block) {
+            for raw_sel in selector_list.split(',') {
+                if let Some(class_name) = parse_simple_class_selector(raw_sel.trim()) {
+                    out.insert(class_name.to_string(), reason);
+                }
+            }
+        }
+    }
+}
+
+fn skip_css_brace_block(bytes: &[u8], open_brace: usize) -> usize {
+    let len = bytes.len();
+    let mut i = open_brace + 1;
+    let mut depth = 1usize;
+    let mut quote: Option<u8> = None;
+    while i < len && depth > 0 {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < len {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'{' {
+            depth += 1;
+        } else if b == b'}' {
+            depth -= 1;
+        }
+        i += 1;
+    }
+    i
+}
+
+fn parse_simple_class_selector(sel: &str) -> Option<&str> {
+    let name = sel.strip_prefix('.')?;
+    if name.is_empty() {
+        return None;
+    }
+    if name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || !c.is_ascii())
+    {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+fn classify_css_declarations(style: &str) -> Option<(&'static str, HiddenBasis)> {
+    let cleaned = strip_css_comments(style);
+    let mut heuristic: Option<&'static str> = None;
+    let mut color_white = false;
+    let mut bg_white = false;
+    let mut positioned = false;
+    let mut offscreen_offset = false;
+
+    for decl in cleaned.split(';') {
         let Some((raw_prop, raw_val)) = decl.split_once(':') else {
             continue;
         };
@@ -679,14 +985,152 @@ fn detect_inline_style_hidden(style: &str) -> Option<&'static str> {
                 val = clean_val.trim_end().to_string();
             }
         }
-        match (prop.as_str(), val.as_str()) {
-            ("display", "none") => return Some("style=display:none"),
-            ("visibility", "hidden") => return Some("style=visibility:hidden"),
-            ("visibility", "collapse") => return Some("style=visibility:collapse"),
+        match prop.as_str() {
+            "display" if val == "none" => return Some(("display:none", HiddenBasis::SpecRule)),
+            "visibility" if val == "hidden" => {
+                return Some(("visibility:hidden", HiddenBasis::SpecRule));
+            }
+            "visibility" if val == "collapse" => {
+                return Some(("visibility:collapse", HiddenBasis::SpecRule));
+            }
+            "opacity" if is_css_zero_number(&val) => {
+                heuristic.get_or_insert("opacity:0");
+            }
+            "font-size" if is_css_zero_length(&val) => {
+                heuristic.get_or_insert("font-size:0");
+            }
+            "color" => {
+                if is_css_white_color(&val) {
+                    color_white = true;
+                } else if val == "transparent" {
+                    heuristic.get_or_insert("color:transparent");
+                }
+            }
+            "background" | "background-color" => {
+                if is_css_white_background(&val) {
+                    bg_white = true;
+                }
+            }
+            "position" if matches!(val.as_str(), "absolute" | "fixed") => {
+                positioned = true;
+            }
+            "left" | "top" | "right" | "bottom" if is_large_negative_css_offset(&val) => {
+                offscreen_offset = true;
+            }
+            "text-indent" if is_large_negative_css_offset(&val) => {
+                heuristic.get_or_insert("offscreen");
+            }
             _ => {}
         }
     }
-    None
+
+    if color_white && bg_white {
+        heuristic.get_or_insert("white-on-white");
+    }
+    if positioned && offscreen_offset {
+        heuristic.get_or_insert("offscreen");
+    }
+
+    heuristic.map(|reason| (reason, HiddenBasis::Heuristic))
+}
+
+fn is_css_zero_number(val: &str) -> bool {
+    let trimmed = val.trim().strip_suffix('%').unwrap_or(val.trim()).trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed
+        .parse::<f64>()
+        .is_ok_and(|n| n.is_finite() && n == 0.0)
+}
+
+fn is_css_zero_length(val: &str) -> bool {
+    let trimmed = val.trim();
+    let num_part = [
+        "vmin", "vmax", "rem", "px", "pt", "em", "vw", "vh", "ch", "ex", "cm", "mm", "in", "pc",
+        "%",
+    ]
+    .iter()
+    .find_map(|unit| trimmed.strip_suffix(unit))
+    .unwrap_or(trimmed);
+    is_css_zero_number(num_part)
+}
+
+fn is_css_white_color(val: &str) -> bool {
+    let trimmed = val.trim();
+    if matches!(trimmed, "white" | "#fff" | "#ffffff" | "#ffffffff") {
+        return true;
+    }
+    let inner = trimmed
+        .strip_prefix("rgb(")
+        .or_else(|| trimmed.strip_prefix("rgba("))
+        .and_then(|s| s.strip_suffix(')'));
+    let Some(inner) = inner else {
+        return false;
+    };
+    let parts: Vec<&str> = inner
+        .split(|c: char| c == ',' || c == '/' || c.is_ascii_whitespace())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() < 3 || parts.len() > 4 {
+        return false;
+    }
+    let parse_channel = |s: &str| -> Option<f64> {
+        if let Some(pct) = s.strip_suffix('%') {
+            pct.parse::<f64>().ok().map(|p| p * 2.55)
+        } else {
+            s.parse::<f64>().ok()
+        }
+    };
+    let (Some(r), Some(g), Some(b)) = (
+        parse_channel(parts[0]),
+        parse_channel(parts[1]),
+        parse_channel(parts[2]),
+    ) else {
+        return false;
+    };
+    if r < 250.0 || g < 250.0 || b < 250.0 {
+        return false;
+    }
+    if let Some(alpha_raw) = parts.get(3) {
+        let alpha = if let Some(pct) = alpha_raw.strip_suffix('%') {
+            pct.parse::<f64>().ok().map(|p| p / 100.0)
+        } else {
+            alpha_raw.parse::<f64>().ok()
+        };
+        return alpha.is_some_and(|a| a >= 0.9);
+    }
+    true
+}
+
+fn is_css_white_background(val: &str) -> bool {
+    if is_css_white_color(val) {
+        return true;
+    }
+    val.split_ascii_whitespace()
+        .any(|tok| !tok.contains('(') && is_css_white_color(tok))
+}
+
+fn is_large_negative_css_offset(val: &str) -> bool {
+    let trimmed = val.trim();
+    if !trimmed.starts_with('-') {
+        return false;
+    }
+    if let Some(num) = trimmed
+        .strip_suffix("px")
+        .or_else(|| trimmed.strip_suffix("pt"))
+    {
+        return num.trim().parse::<f64>().is_ok_and(|n| n <= -1000.0);
+    }
+    if let Some(num) = trimmed
+        .strip_suffix("rem")
+        .or_else(|| trimmed.strip_suffix("em"))
+        .or_else(|| trimmed.strip_suffix("vw"))
+        .or_else(|| trimmed.strip_suffix("vh"))
+    {
+        return num.trim().parse::<f64>().is_ok_and(|n| n <= -100.0);
+    }
+    false
 }
 
 fn collect_hidden_subtree_text(
@@ -1156,5 +1600,133 @@ mod tests {
                 .any(|b| matches!(b, Block::List { ordered: false, .. }))
         );
         assert!(blocks.iter().any(|b| matches!(b, Block::Table { .. })));
+    }
+
+    #[test]
+    fn html_heuristic_styles_and_style_classes_respect_isolate_strict_and_keep() {
+        let html = br#"<!doctype html><html><head><style>
+            /* adversarial class rules */
+            .sr-hack { position: absolute; left: -9999px; }
+            .ghost { color: #ffffff; background: #fff; }
+            .zero { font-size: 0px !important; }
+            .cls-none { display: none; }
+            @media (max-width: 768px) {
+                .responsive-ok { display: none; }
+            }
+            .hover-ok:hover { opacity: 0; }
+        </style></head><body>
+            <p>VISIBLE_BODY</p>
+            <p class="responsive-ok">VISIBLE_RESPONSIVE</p>
+            <p class="hover-ok">VISIBLE_HOVER</p>
+            <div style="display:none">SPEC_DISPLAY</div>
+            <div style="opacity: 0.0 !important">HEUR_OPACITY</div>
+            <p style="font-size:0px">HEUR_INLINE_ZERO</p>
+            <p class="foo ghost">HEUR_WHITE_CLASS</p>
+            <p class="sr-hack">HEUR_OFFSCREEN_CLASS</p>
+            <p class="zero">HEUR_ZERO_CLASS</p>
+            <div class="cls-none">HEUR_STYLE_DISPLAY_NONE<span style="display:none">NESTED_SPEC_IN_HEUR</span></div>
+        </body></html>"#;
+
+        // 1. Isolate（默认）：SpecRule 隔离；Heuristic（含 <style> 类与 opacity/font-size:0）保留正文并记 KeptSuspect
+        let isolated = HtmlParser
+            .parse_with_context(
+                html,
+                "adv.html",
+                &Limits::default(),
+                &ParseContext::default(),
+            )
+            .expect("isolate parse");
+        let iso_rendered = format!("{:?}", isolated.blocks).replace("\\\\_", "_");
+        assert!(iso_rendered.contains("VISIBLE_BODY"));
+        assert!(iso_rendered.contains("VISIBLE_RESPONSIVE"));
+        assert!(iso_rendered.contains("VISIBLE_HOVER"));
+        assert!(!iso_rendered.contains("SPEC_DISPLAY"));
+        assert!(!iso_rendered.contains("NESTED_SPEC_IN_HEUR"));
+        for heur in [
+            "HEUR_OPACITY",
+            "HEUR_INLINE_ZERO",
+            "HEUR_WHITE_CLASS",
+            "HEUR_OFFSCREEN_CLASS",
+            "HEUR_ZERO_CLASS",
+            "HEUR_STYLE_DISPLAY_NONE",
+        ] {
+            assert!(
+                iso_rendered.contains(heur),
+                "isolate should keep heuristic in body: {heur}"
+            );
+        }
+        let spec_count = isolated
+            .pending_hidden
+            .iter()
+            .filter(|f| f.basis == HiddenBasis::SpecRule && f.action == HiddenAction::Isolated)
+            .count();
+        let suspect_count = isolated
+            .pending_hidden
+            .iter()
+            .filter(|f| f.basis == HiddenBasis::Heuristic && f.action == HiddenAction::KeptSuspect)
+            .count();
+        assert_eq!(spec_count, 2, "findings: {:?}", isolated.pending_hidden);
+        assert_eq!(suspect_count, 6, "findings: {:?}", isolated.pending_hidden);
+
+        // 2. Strict：SpecRule 与 Heuristic 全部从正文隔离
+        let strict_ctx = ParseContext {
+            hidden_policy: HiddenPolicy::Strict,
+            ..ParseContext::default()
+        };
+        let strict = HtmlParser
+            .parse_with_context(html, "adv.html", &Limits::default(), &strict_ctx)
+            .expect("strict parse");
+        let strict_rendered = format!("{:?}", strict.blocks).replace("\\\\_", "_");
+        assert!(strict_rendered.contains("VISIBLE_BODY"));
+        assert!(strict_rendered.contains("VISIBLE_RESPONSIVE"));
+        assert!(strict_rendered.contains("VISIBLE_HOVER"));
+        for hidden_marker in [
+            "SPEC_DISPLAY",
+            "NESTED_SPEC_IN_HEUR",
+            "HEUR_OPACITY",
+            "HEUR_INLINE_ZERO",
+            "HEUR_WHITE_CLASS",
+            "HEUR_OFFSCREEN_CLASS",
+            "HEUR_ZERO_CLASS",
+            "HEUR_STYLE_DISPLAY_NONE",
+        ] {
+            assert!(
+                !strict_rendered.contains(hidden_marker),
+                "strict leaked marker: {hidden_marker}"
+            );
+        }
+        assert!(
+            strict
+                .pending_hidden
+                .iter()
+                .all(|f| f.action == HiddenAction::Isolated)
+        );
+        assert_eq!(strict.pending_hidden.len(), 7);
+
+        // 3. Keep：全部保留并标 Kept
+        let keep_ctx = ParseContext {
+            hidden_policy: HiddenPolicy::Keep,
+            ..ParseContext::default()
+        };
+        let kept = HtmlParser
+            .parse_with_context(html, "adv.html", &Limits::default(), &keep_ctx)
+            .expect("keep parse");
+        let kept_rendered = format!("{:?}", kept.blocks).replace("\\\\_", "_");
+        assert!(kept_rendered.contains("SPEC_DISPLAY"));
+        assert!(kept_rendered.contains("HEUR_WHITE_CLASS"));
+        assert!(
+            kept.pending_hidden
+                .iter()
+                .all(|f| f.action == HiddenAction::Kept)
+        );
+
+        // 4. <style> 扫描上限防线（超限截断后不报错、不越界）
+        let padding = "a".repeat(200);
+        let tiny_cap_html = format!(
+            "<html><head><style>/*{padding}*/.late {{ display:none; }}</style></head><body><p class=\"late\">X</p></body></html>"
+        );
+        let dom = parse_document(RcDom::default(), ParseOpts::default()).one(tiny_cap_html);
+        let map = collect_style_hidden_classes(&dom.document, 32);
+        assert!(!map.contains_key("late"));
     }
 }

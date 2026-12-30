@@ -290,6 +290,17 @@ impl ChunkAccumulator {
         }
     }
 
+    fn first_atom_budget(&self, budget: usize, encoding: TokenEncoding) -> usize {
+        if self.pending_heading_blocks.is_empty() {
+            return budget;
+        }
+        let headings_joined = self.pending_heading_blocks.join("\n\n");
+        let headings_tokens = count_tokens_for_chunking(&headings_joined, encoding);
+        let sep_tokens = count_tokens_for_chunking("\n\n", encoding);
+        let remain = budget.saturating_sub(headings_tokens.saturating_add(sep_tokens));
+        if remain == 0 { budget } else { remain }
+    }
+
     fn push_atoms(
         &mut self,
         atoms: Vec<RenderedAtom>,
@@ -299,6 +310,7 @@ impl ChunkAccumulator {
         max_tokens: usize,
         encoding: TokenEncoding,
     ) {
+        let sep_tokens = count_tokens_for_chunking("\n\n", encoding);
         for (atom_idx, atom) in atoms.into_iter().enumerate() {
             if !self.pending_heading_blocks.is_empty() {
                 let headings_joined = self.pending_heading_blocks.join("\n\n");
@@ -323,25 +335,39 @@ impl ChunkAccumulator {
                     self.section_label = section_label.clone();
                 }
                 self.record_section_label(section_label);
+                let extra_sep = if self.parts.is_empty() { 0 } else { sep_tokens };
                 self.push_atom_parts(atom);
-                self.tokens = self.tokens.saturating_add(atom_tokens);
+                self.tokens = self
+                    .tokens
+                    .saturating_add(extra_sep)
+                    .saturating_add(atom_tokens);
                 self.has_body = true;
                 self.flush();
                 continue;
             }
 
             let force_atom_break = force_break_after_first && atom_idx > 0;
+            let extra_sep = if self.parts.is_empty() { 0 } else { sep_tokens };
             if self.has_body
-                && (force_atom_break || self.tokens.saturating_add(atom_tokens) > max_tokens)
+                && (force_atom_break
+                    || self
+                        .tokens
+                        .saturating_add(extra_sep)
+                        .saturating_add(atom_tokens)
+                        > max_tokens)
             {
                 self.flush();
                 self.heading_path = heading_path.to_vec();
                 self.section_label = section_label.clone();
             }
 
+            let final_sep = if self.parts.is_empty() { 0 } else { sep_tokens };
             self.record_section_label(section_label);
             self.push_atom_parts(atom);
-            self.tokens = self.tokens.saturating_add(atom_tokens);
+            self.tokens = self
+                .tokens
+                .saturating_add(final_sep)
+                .saturating_add(atom_tokens);
             self.has_body = true;
         }
     }
@@ -401,6 +427,7 @@ pub fn chunk_document(doc: &mut Document, opts: &ChunkOptions) -> Result<Vec<Chu
             opts.encoding,
             opts.preserve_tables,
             true,
+            opts.inject_context,
         );
 
         let mut p_byte_cursor = 0usize;
@@ -438,6 +465,7 @@ pub fn chunk_document(doc: &mut Document, opts: &ChunkOptions) -> Result<Vec<Chu
                 opts.max_tokens,
                 opts.encoding,
                 opts.preserve_tables,
+                opts.inject_context,
             );
             child_warnings.extend(warnings);
             let child_chunks = emit_raw_chunks(
@@ -465,6 +493,7 @@ pub fn chunk_document(doc: &mut Document, opts: &ChunkOptions) -> Result<Vec<Chu
         opts.encoding,
         opts.preserve_tables,
         false,
+        opts.inject_context,
     );
     doc.meta.warnings.extend(warnings);
 
@@ -485,12 +514,38 @@ pub fn chunk_document(doc: &mut Document, opts: &ChunkOptions) -> Result<Vec<Chu
     ))
 }
 
+fn format_context_header(heading_path: &[String]) -> Option<String> {
+    if heading_path.is_empty() {
+        None
+    } else {
+        Some(format!("[上下文：{}]", heading_path.join(" > ")))
+    }
+}
+
+fn effective_chunk_budget(
+    max_tokens: usize,
+    heading_path: &[String],
+    inject_context: bool,
+    encoding: TokenEncoding,
+) -> usize {
+    if !inject_context {
+        return max_tokens;
+    }
+    let Some(header) = format_context_header(heading_path) else {
+        return max_tokens;
+    };
+    let header_with_sep = format!("{header}\n\n");
+    let overhead = count_tokens_for_chunking(&header_with_sep, encoding);
+    max_tokens.saturating_sub(overhead).max(1)
+}
+
 fn pack_document_blocks(
     blocks: &[Block],
     max_tokens: usize,
     encoding: TokenEncoding,
     preserve_tables: bool,
     capture_sources: bool,
+    inject_context: bool,
 ) -> (Vec<RawChunk>, Vec<String>) {
     let mut heading_stack: Vec<(u8, String)> = Vec::new();
     let mut current_section: Option<String> = None;
@@ -550,14 +605,14 @@ fn pack_document_blocks(
                 }
             }
             Block::Table { headers, rows } => {
-                let table_atoms = split_oversized_table(
-                    headers,
-                    rows,
-                    preserve_tables,
+                let budget = effective_chunk_budget(
                     max_tokens,
+                    &current_heading_path,
+                    inject_context,
                     encoding,
-                    false,
                 );
+                let table_atoms =
+                    split_oversized_table(headers, rows, preserve_tables, budget, encoding, false);
                 if table_atoms.is_empty() {
                     continue;
                 }
@@ -580,7 +635,7 @@ fn pack_document_blocks(
                     true,
                     &current_heading_path,
                     &current_section,
-                    max_tokens,
+                    budget,
                     encoding,
                 );
             }
@@ -588,6 +643,12 @@ fn pack_document_blocks(
                 let Some(rendered) = render_block(block, preserve_tables) else {
                     continue;
                 };
+                let budget = effective_chunk_budget(
+                    max_tokens,
+                    &current_heading_path,
+                    inject_context,
+                    encoding,
+                );
                 let source = capture_sources.then(|| SourceItem::CodeBlock {
                     rendered: rendered.clone(),
                 });
@@ -603,7 +664,7 @@ fn pack_document_blocks(
                     false,
                     &current_heading_path,
                     &current_section,
-                    max_tokens,
+                    budget,
                     encoding,
                 );
             }
@@ -611,37 +672,49 @@ fn pack_document_blocks(
                 let Some(rendered) = render_block(block, preserve_tables) else {
                     continue;
                 };
+                let budget = effective_chunk_budget(
+                    max_tokens,
+                    &current_heading_path,
+                    inject_context,
+                    encoding,
+                );
+                let first_budget = acc.first_atom_budget(budget, encoding);
                 let is_list = matches!(block, Block::List { .. });
-                let atoms = split_oversized_lines(&rendered, max_tokens, encoding)
-                    .into_iter()
-                    .map(|piece| {
-                        let source = capture_sources.then(|| {
-                            if is_list {
-                                SourceItem::List {
-                                    rendered: piece.clone(),
-                                }
-                            } else {
-                                SourceItem::Quote {
-                                    rendered: piece.clone(),
-                                }
+                let atoms = split_oversized_lines_with_first_budget(
+                    &rendered,
+                    first_budget,
+                    budget,
+                    encoding,
+                )
+                .into_iter()
+                .map(|piece| {
+                    let source = capture_sources.then(|| {
+                        if is_list {
+                            SourceItem::List {
+                                rendered: piece.clone(),
                             }
-                        });
-                        RenderedAtom {
-                            text: piece,
-                            span_text: None,
-                            protected: false,
-                            kind_label: "文本段",
-                            block_type: if is_list { "list" } else { "quote" },
-                            source,
+                        } else {
+                            SourceItem::Quote {
+                                rendered: piece.clone(),
+                            }
                         }
-                    })
-                    .collect();
+                    });
+                    RenderedAtom {
+                        text: piece,
+                        span_text: None,
+                        protected: false,
+                        kind_label: "文本段",
+                        block_type: if is_list { "list" } else { "quote" },
+                        source,
+                    }
+                })
+                .collect();
                 acc.push_atoms(
                     atoms,
                     true,
                     &current_heading_path,
                     &current_section,
-                    max_tokens,
+                    budget,
                     encoding,
                 );
             }
@@ -649,28 +722,40 @@ fn pack_document_blocks(
                 let Some(rendered) = render_block(block, preserve_tables) else {
                     continue;
                 };
-                let atoms = split_oversized_text(&rendered, max_tokens, encoding)
-                    .into_iter()
-                    .map(|piece| {
-                        let source = capture_sources.then(|| SourceItem::Text {
-                            rendered: piece.clone(),
-                        });
-                        RenderedAtom {
-                            text: piece,
-                            span_text: None,
-                            protected: false,
-                            kind_label: "文本段",
-                            block_type: "text",
-                            source,
-                        }
-                    })
-                    .collect();
+                let budget = effective_chunk_budget(
+                    max_tokens,
+                    &current_heading_path,
+                    inject_context,
+                    encoding,
+                );
+                let first_budget = acc.first_atom_budget(budget, encoding);
+                let atoms = split_oversized_text_with_first_budget(
+                    &rendered,
+                    first_budget,
+                    budget,
+                    encoding,
+                )
+                .into_iter()
+                .map(|piece| {
+                    let source = capture_sources.then(|| SourceItem::Text {
+                        rendered: piece.clone(),
+                    });
+                    RenderedAtom {
+                        text: piece,
+                        span_text: None,
+                        protected: false,
+                        kind_label: "文本段",
+                        block_type: "text",
+                        source,
+                    }
+                })
+                .collect();
                 acc.push_atoms(
                     atoms,
                     false,
                     &current_heading_path,
                     &current_section,
-                    max_tokens,
+                    budget,
                     encoding,
                 );
             }
@@ -687,7 +772,9 @@ fn pack_source_items(
     max_tokens: usize,
     encoding: TokenEncoding,
     preserve_tables: bool,
+    inject_context: bool,
 ) -> (Vec<RawChunk>, Vec<String>) {
+    let budget = effective_chunk_budget(max_tokens, heading_path, inject_context, encoding);
     let mut acc = ChunkAccumulator::new(heading_path.to_vec(), section_label.clone(), false);
 
     for item in sources {
@@ -705,7 +792,7 @@ fn pack_source_items(
                     headers,
                     rows,
                     preserve_tables,
-                    max_tokens,
+                    budget,
                     encoding,
                     *is_continuation,
                 );
@@ -713,14 +800,7 @@ fn pack_source_items(
                     continue;
                 }
                 let atoms = table_atoms.into_iter().map(|ta| ta.atom).collect();
-                acc.push_atoms(
-                    atoms,
-                    true,
-                    heading_path,
-                    section_label,
-                    max_tokens,
-                    encoding,
-                );
+                acc.push_atoms(atoms, true, heading_path, section_label, budget, encoding);
             }
             SourceItem::CodeBlock { rendered } => {
                 acc.push_atoms(
@@ -735,7 +815,7 @@ fn pack_source_items(
                     false,
                     heading_path,
                     section_label,
-                    max_tokens,
+                    budget,
                     encoding,
                 );
             }
@@ -745,46 +825,44 @@ fn pack_source_items(
                 } else {
                     "quote"
                 };
-                let atoms = split_oversized_lines(rendered, max_tokens, encoding)
-                    .into_iter()
-                    .map(|piece| RenderedAtom {
-                        text: piece,
-                        span_text: None,
-                        protected: false,
-                        kind_label: "文本段",
-                        block_type,
-                        source: None,
-                    })
-                    .collect();
-                acc.push_atoms(
-                    atoms,
-                    true,
-                    heading_path,
-                    section_label,
-                    max_tokens,
+                let first_budget = acc.first_atom_budget(budget, encoding);
+                let atoms = split_oversized_lines_with_first_budget(
+                    rendered,
+                    first_budget,
+                    budget,
                     encoding,
-                );
+                )
+                .into_iter()
+                .map(|piece| RenderedAtom {
+                    text: piece,
+                    span_text: None,
+                    protected: false,
+                    kind_label: "文本段",
+                    block_type,
+                    source: None,
+                })
+                .collect();
+                acc.push_atoms(atoms, true, heading_path, section_label, budget, encoding);
             }
             SourceItem::Text { rendered } => {
-                let atoms = split_oversized_text(rendered, max_tokens, encoding)
-                    .into_iter()
-                    .map(|piece| RenderedAtom {
-                        text: piece,
-                        span_text: None,
-                        protected: false,
-                        kind_label: "文本段",
-                        block_type: "text",
-                        source: None,
-                    })
-                    .collect();
-                acc.push_atoms(
-                    atoms,
-                    false,
-                    heading_path,
-                    section_label,
-                    max_tokens,
+                let first_budget = acc.first_atom_budget(budget, encoding);
+                let atoms = split_oversized_text_with_first_budget(
+                    rendered,
+                    first_budget,
+                    budget,
                     encoding,
-                );
+                )
+                .into_iter()
+                .map(|piece| RenderedAtom {
+                    text: piece,
+                    span_text: None,
+                    protected: false,
+                    kind_label: "文本段",
+                    block_type: "text",
+                    source: None,
+                })
+                .collect();
+                acc.push_atoms(atoms, false, heading_path, section_label, budget, encoding);
             }
         }
     }
@@ -829,8 +907,7 @@ fn emit_raw_chunks(
             base_body
         };
 
-        if inject_context && !raw.heading_path.is_empty() {
-            let ctx_header = format!("[上下文：{}]", raw.heading_path.join(" > "));
+        if inject_context && let Some(ctx_header) = format_context_header(&raw.heading_path) {
             content = if content.is_empty() {
                 ctx_header
             } else {
@@ -1082,8 +1159,13 @@ fn split_oversized_table(
 
 /// 若超长行结构块（列表／引用）超过 Token 预算，按行边界切分并保留 `\n` 分隔符，避免相邻项粘连；
 /// 单行自身仍超预算时，再退化为普通文本句界／字符安全切分。
-fn split_oversized_lines(text: &str, max_tokens: usize, encoding: TokenEncoding) -> Vec<String> {
-    if count_tokens_for_chunking(text, encoding) <= max_tokens {
+fn split_oversized_lines_with_first_budget(
+    text: &str,
+    first_max_tokens: usize,
+    max_tokens: usize,
+    encoding: TokenEncoding,
+) -> Vec<String> {
+    if count_tokens_for_chunking(text, encoding) <= first_max_tokens {
         return vec![text.to_string()];
     }
 
@@ -1100,15 +1182,27 @@ fn split_oversized_lines(text: &str, max_tokens: usize, encoding: TokenEncoding)
             continue;
         }
 
-        if count_tokens_for_chunking(trimmed_end, encoding) > max_tokens {
-            let mut pieces = split_oversized_text(trimmed_end, max_tokens, encoding).into_iter();
+        let active_limit = if out.is_empty() {
+            first_max_tokens
+        } else {
+            max_tokens
+        };
+
+        if count_tokens_for_chunking(trimmed_end, encoding) > active_limit {
+            let mut pieces = split_oversized_text_with_first_budget(
+                trimmed_end,
+                active_limit,
+                max_tokens,
+                encoding,
+            )
+            .into_iter();
             if let Some(first) = pieces.next() {
                 if current.is_empty() {
                     current = first;
                 } else {
                     let sep = if pending_blank { "\n\n" } else { "\n" };
                     let candidate = format!("{current}{sep}{first}");
-                    if count_tokens_for_chunking(&candidate, encoding) <= max_tokens {
+                    if count_tokens_for_chunking(&candidate, encoding) <= active_limit {
                         current = candidate;
                     } else {
                         out.push(std::mem::take(&mut current));
@@ -1132,7 +1226,7 @@ fn split_oversized_lines(text: &str, max_tokens: usize, encoding: TokenEncoding)
 
         let sep = if pending_blank { "\n\n" } else { "\n" };
         let candidate = format!("{current}{sep}{trimmed_end}");
-        if count_tokens_for_chunking(&candidate, encoding) <= max_tokens {
+        if count_tokens_for_chunking(&candidate, encoding) <= active_limit {
             current = candidate;
             pending_blank = false;
         } else {
@@ -1154,8 +1248,13 @@ fn split_oversized_lines(text: &str, max_tokens: usize, encoding: TokenEncoding)
 }
 
 /// 若单个普通文本块超过 Token 预算，优先按换行与中英文句界切分，最后兜底按字符安全切分。
-fn split_oversized_text(text: &str, max_tokens: usize, encoding: TokenEncoding) -> Vec<String> {
-    if count_tokens_for_chunking(text, encoding) <= max_tokens {
+fn split_oversized_text_with_first_budget(
+    text: &str,
+    first_max_tokens: usize,
+    max_tokens: usize,
+    encoding: TokenEncoding,
+) -> Vec<String> {
+    if count_tokens_for_chunking(text, encoding) <= first_max_tokens {
         return vec![text.to_string()];
     }
 
@@ -1169,11 +1268,22 @@ fn split_oversized_text(text: &str, max_tokens: usize, encoding: TokenEncoding) 
             continue;
         }
 
-        if count_tokens_for_chunking(trimmed, encoding) > max_tokens {
+        let active_limit = if out.is_empty() {
+            first_max_tokens
+        } else {
+            max_tokens
+        };
+
+        if count_tokens_for_chunking(trimmed, encoding) > active_limit {
             if !current.is_empty() {
                 out.push(std::mem::take(&mut current));
             }
-            out.extend(split_by_char_budget(trimmed, max_tokens, encoding));
+            let char_limit = if out.is_empty() {
+                first_max_tokens
+            } else {
+                max_tokens
+            };
+            out.extend(split_by_char_budget(trimmed, char_limit, encoding));
             continue;
         }
 
@@ -1183,7 +1293,7 @@ fn split_oversized_text(text: &str, max_tokens: usize, encoding: TokenEncoding) 
         }
 
         let candidate = join_sentence_fragments(&current, trimmed);
-        if count_tokens_for_chunking(&candidate, encoding) <= max_tokens {
+        if count_tokens_for_chunking(&candidate, encoding) <= active_limit {
             current = candidate;
         } else {
             out.push(std::mem::take(&mut current));
@@ -2360,5 +2470,85 @@ mod tests {
             parsed[1]["block_types"],
             serde_json::json!(["heading", "table", "code", "list", "quote"])
         );
+    }
+
+    #[test]
+    fn deducts_context_header_budget_in_flat_and_parent_child_chunking() {
+        let long_h1 = "Comprehensive Evaluation of Retrieval-Augmented Generation Systems at Scale";
+        let long_h2 = "Experimental Methodology, Provenance Tracking, and Token Budget Enforcement";
+        let para = "Retrieval systems rely on predictable chunk token limits so that downstream embedding models never silently truncate trailing context. ";
+        let mut doc = Document::new(String::from("paper.pdf"), FormatKind::Pdf, 4096);
+        doc.blocks = vec![
+            Block::Heading {
+                level: 1,
+                text: String::from(long_h1),
+            },
+            Block::Heading {
+                level: 2,
+                text: String::from(long_h2),
+            },
+        ];
+        for i in 0..24 {
+            doc.blocks.push(Block::Paragraph(format!(
+                "Section paragraph {i}: {para}{para}"
+            )));
+        }
+
+        // 1. 扁平切块开启 inject_context 时，每个块总 token 不应因上下文头而超额
+        let flat_opts = ChunkOptions {
+            max_tokens: 120,
+            inject_context: true,
+            ..ChunkOptions::default()
+        };
+        let flat_chunks = chunk_document(&mut doc, &flat_opts).expect("flat chunking succeeds");
+        assert!(flat_chunks.len() >= 4);
+        for chunk in &flat_chunks {
+            assert!(chunk.content.starts_with("[上下文："));
+            let tc = chunk.token_count.expect("token_count present");
+            assert!(
+                tc <= flat_opts.max_tokens,
+                "flat chunk {} exceeded max_tokens {}: got {tc}",
+                chunk.index,
+                flat_opts.max_tokens
+            );
+            assert!(chunk.char_start.is_some() && chunk.char_end.is_some());
+        }
+
+        // 2. 父子块切块同时开启 inject_context 时，父块与子块均遵守各自上限
+        let pc_opts = ChunkOptions {
+            max_tokens: 120,
+            parent_max_tokens: Some(300),
+            inject_context: true,
+            ..ChunkOptions::default()
+        };
+        let pc_chunks = chunk_document(&mut doc, &pc_opts).expect("parent-child chunking succeeds");
+        let parents: Vec<&Chunk> = pc_chunks
+            .iter()
+            .filter(|c| c.chunk_level == Some(ChunkLevel::Parent))
+            .collect();
+        let children: Vec<&Chunk> = pc_chunks
+            .iter()
+            .filter(|c| c.chunk_level == Some(ChunkLevel::Child))
+            .collect();
+        assert!(parents.len() >= 2);
+        assert!(children.len() > parents.len());
+        for p in &parents {
+            let tc = p.token_count.expect("parent token_count");
+            assert!(tc <= 300, "parent chunk {} exceeded 300: got {tc}", p.index);
+        }
+        for c in &children {
+            let tc = c.token_count.expect("child token_count");
+            assert!(tc <= 120, "child chunk {} exceeded 120: got {tc}", c.index);
+        }
+
+        // 3. 极小 max_tokens 小于上下文头开销时安全保底（不 panic、不产出空块）
+        let tiny_opts = ChunkOptions {
+            max_tokens: 8,
+            inject_context: true,
+            ..ChunkOptions::default()
+        };
+        let tiny_chunks = chunk_document(&mut doc, &tiny_opts).expect("tiny budget succeeds");
+        assert!(!tiny_chunks.is_empty());
+        assert!(tiny_chunks.iter().all(|c| !c.content.trim().is_empty()));
     }
 }

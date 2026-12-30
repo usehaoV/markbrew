@@ -472,7 +472,8 @@ fn parse_pdf_impl(
         } else {
             md_for_blocks.as_str()
         };
-        let mut page_blocks = markdown_to_blocks(cleaned_md);
+        let normalized_md = expand_latin_ligatures(cleaned_md);
+        let mut page_blocks = markdown_to_blocks(&normalized_md);
         if !is_ocr && total_pages > 1 {
             strip_edge_page_number_blocks(&mut page_blocks, page_idx + 1, total_pages);
         }
@@ -551,6 +552,29 @@ fn parse_pdf_impl(
 
     doc.meta.section_count = non_empty_pages;
     Ok(doc)
+}
+
+/// 将 PDF 文本层常见的拉丁连字（Unicode Alphabetic Presentation Forms `U+FB00..=U+FB06`）
+/// 展开为标准 ASCII 字母序列，提升 BM25／精确检索与 LLM 分词召回；无连字时零分配返回。
+#[cfg(feature = "pdf")]
+fn expand_latin_ligatures(input: &str) -> std::borrow::Cow<'_, str> {
+    if !input.chars().any(|c| matches!(c, '\u{FB00}'..='\u{FB06}')) {
+        return std::borrow::Cow::Borrowed(input);
+    }
+
+    let mut out = String::with_capacity(input.len() + 16);
+    for ch in input.chars() {
+        match ch {
+            '\u{FB00}' => out.push_str("ff"),
+            '\u{FB01}' => out.push_str("fi"),
+            '\u{FB02}' => out.push_str("fl"),
+            '\u{FB03}' => out.push_str("ffi"),
+            '\u{FB04}' => out.push_str("ffl"),
+            '\u{FB05}' | '\u{FB06}' => out.push_str("st"),
+            _ => out.push(ch),
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 #[cfg(feature = "pdf")]
@@ -1611,5 +1635,21 @@ BT /F1 12 Tf 0 0 0 rg 0 Tr 72 550 Td (MIXED_PREFIX ) Tj 3 Tr (MIXED_TR3_INLINE) 
             pdf_oxide::geometry::Rect::new(70.0, 12.0, 20.0, 10.0),
             &[backdrop]
         ));
+    }
+
+    #[test]
+    fn expands_latin_ligatures_with_zero_alloc_fast_path() {
+        use std::borrow::Cow;
+
+        let clean = "Normal ASCII, 中文排版, and math italic 𝑓(x) = ∑ α";
+        assert!(matches!(expand_latin_ligatures(clean), Cow::Borrowed(s) if s == clean));
+
+        let with_ligatures = "e\u{FB00}ect \u{FB01}gure \u{FB02}ow e\u{FB03}cient ba\u{FB04}e \u{FB05}op \u{FB06}art 𝑓(x)";
+        let expanded = expand_latin_ligatures(with_ligatures);
+        assert!(matches!(expanded, Cow::Owned(_)));
+        assert_eq!(
+            expanded.as_ref(),
+            "effect figure flow efficient baffle stop start 𝑓(x)"
+        );
     }
 }
