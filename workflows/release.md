@@ -15,7 +15,7 @@ powershell -ExecutionPolicy Bypass -File scripts/release.ps1 -Version X.Y.Z -Bum
 ## 四步闭环（单次总闸门）
 
 1. **自动预检（只读）**：运行 `powershell -ExecutionPolicy Bypass -File scripts/release.ps1 -Version X.Y.Z`，校验双处版本号、`CHANGELOG.md`、工作区干净、本地/远端 tag 不冲突、`origin/main == HEAD` 以及 `HEAD` 的 `CI` 全绿。
-2. **输出放行卡并确认（唯一人工闸门）**：直接把脚本打印的 `RELEASE GATE CARD`（版本、commit SHA、CI run、预计资产、外发开关状态、回滚命令）发给主人，一次确认是否执行打标与公开 Release。
+2. **输出放行卡并确认（唯一人工闸门）**：直接把脚本打印的 `RELEASE GATE CARD`（版本、commit SHA、CI run、预计资产、外发开关状态、回滚命令）发给维护者，一次确认是否执行打标与公开 Release。
 3. **连续执行发布与验货**：获准后运行：
 
    ```powershell

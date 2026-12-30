@@ -69,6 +69,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          cargo_home="${CARGO_HOME:-${HOME}/.cargo}"
+          sep=$'\x1f'
+          remap_flags="--remap-path-prefix=${HOME}=/home${sep}--remap-path-prefix=${cargo_home}=/cargo${sep}--remap-path-prefix=${GITHUB_WORKSPACE}=/src"
+          if [ -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]; then
+            export CARGO_ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS}${sep}${remap_flags}"
+          elif [ -n "${RUSTFLAGS:-}" ]; then
+            export CARGO_ENCODED_RUSTFLAGS="${RUSTFLAGS// /${sep}}${sep}${remap_flags}"
+          else
+            export CARGO_ENCODED_RUSTFLAGS="${remap_flags}"
+          fi
           mkdir -p dist
           for target in ${{ matrix.targets }}; do
             cargo build --release -p markbrew --target "${target}"
@@ -98,6 +108,18 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+          $sep = [char]0x1f
+          $flagParts = @()
+          if ($env:CARGO_ENCODED_RUSTFLAGS) {
+            $flagParts += $env:CARGO_ENCODED_RUSTFLAGS
+          } elseif ($env:RUSTFLAGS) {
+            $flagParts += ($env:RUSTFLAGS -split '\s+' | Where-Object { $_ })
+          }
+          $flagParts += "--remap-path-prefix=$($env:USERPROFILE)=/home"
+          $flagParts += "--remap-path-prefix=$cargoHome=/cargo"
+          $flagParts += "--remap-path-prefix=$($env:GITHUB_WORKSPACE)=/src"
+          $env:CARGO_ENCODED_RUSTFLAGS = ($flagParts -join $sep)
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           foreach ($target in "${{ matrix.targets }}".Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)) {
             cargo build --release -p markbrew --target $target
