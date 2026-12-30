@@ -9,6 +9,9 @@ Thumbs.db
 .env
 .env.*
 !.env.example
+*.key
+*.pem
+id_rsa
 
 # AI Working Artifacts & Local Config
 .tmp/
