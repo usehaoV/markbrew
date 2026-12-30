@@ -24,18 +24,33 @@ Alternatives: pass `MARKBREW_VARIANT=slim` for the slim build (Windows: `$env:MA
 
 ## Quick Start
 
-```powershell
+```sh
 # 1) Single file with preset purification (llm / rag / safe; add --frontmatter / --tokens / -o)
 markbrew spec.docx --preset safe --tokens -o spec.md
 
 # 2) Concurrent directory batching to streaming RAG chunk JSONL (breadcrumbs + parent-child)
 markbrew ./docs --glob "*.pdf" --format jsonl --chunk-tokens 512 --chunk-parent-tokens 1536 --chunk-overlap 64 --chunk-context
 
-# 3) Start read-only allowlisted stdio MCP Server (4 tools)
+# 3) Start a read-only, allowlisted stdio MCP Server (4 tools)
 markbrew mcp --allow-root ./docs
 ```
 
 > `stdout` carries pure output only (JSON-RPC frames in MCP mode). All warnings and token reports go to `stderr`.
+
+### MCP Client Config (Claude Desktop / Cursor / VS Code)
+
+```json
+{
+  "mcpServers": {
+    "markbrew": {
+      "command": "markbrew",
+      "args": ["mcp", "--allow-root", "/path/to/docs"]
+    }
+  }
+}
+```
+
+Exposes 4 read-only tools: `list_files`, `analyze_markdown`, `convert_file`, and `convert_text` (files outside `--allow-root` and symlinks escaping the root are rejected; `hidden_policy="keep"` is blocked unless `--allow-hidden-keep` is passed).
 
 ## Core Capabilities
 
@@ -44,17 +59,17 @@ markbrew mcp --allow-root ./docs
 | Category | Formats (aliases) | Key Highlights |
 | :--- | :--- | :--- |
 | Office & E-books | `.docx` `.xlsx` `.pptx` `.epub` `.odt` | ZIP bomb guards, DOCX/PPTX OMML-to-LaTeX math, DOCX tracked changes (`--track-changes`), DOCX/ODT footnotes/endnotes/comments, PPTX notes, EPUB `spine` order |
-| PDF | Text-layer `.pdf` (optional `pdf` feature) | `--pages` ranges, multi-column & tables, scanned-PDF detection (exit `4`) |
-| Tables & Web | `.csv` (`.tsv`) `.html` (`.htm`) | Delimiter detection, script/style stripping, `title` / `author` extraction |
+| PDF | Text-layer `.pdf` (optional `pdf` feature) | `--pages` ranges, multi-column & tables, Latin ligature expansion (`main`), scanned-PDF detection (exit `4`) |
+| Tables & Web | `.csv` (`.tsv`) `.html` (`.htm`) | Delimiter detection, script/style stripping, `title` / `author` extraction, hidden-markup isolation |
 | Structured & Text | `.json` `.xml` `.eml` `.rtf` `.ipynb` `.yaml` `.toml` `.log` `.txt` (`.md`) | Flat JSON arrays to tables, IPYNB skipping base64 images, ANSI-stripped deduplicated logs, GBK/Big5 auto-decode |
 
 ### Purification, Chunking & Safety
 
-**Presets**: `--preset llm` (strip-links + clean-cn), `rag` (`llm` + frontmatter + `512/64` chunking), `safe` (`llm` + 6-category offline redaction). Passing `--chunk-tokens` explicitly skips the preset `64` overlap unless `--chunk-overlap` is set.
+**Presets**: `--preset llm` (strip-links + CJK typography cleanup), `rag` (`llm` + frontmatter + `512/64` chunking), `safe` (`llm` + 6-category offline redaction). Passing `--chunk-tokens` explicitly skips the preset `64` overlap unless `--chunk-overlap` is set.
 
-**RAG Chunking (`schema_version = 1` compatible)**: Oversized tables split across chunks by row with repeated headers by default; `--chunk-context` prepends the fixed Chinese prefix `[上下文：H1 > H2]` when `heading_path` is non-empty and recomputes tokens (final `token_count` may exceed `--chunk-tokens`); `--chunk-parent-tokens` (strictly greater than `--chunk-tokens`) enables strictly nested parent-child chunking. JSONL emits optional `prev_chunk_id`, `next_chunk_id`, `char_start`, `char_end`, `section_labels`, `page_start`, `page_end`, `block_types`, `title`, `author`, plus `chunk_level` / `parent_chunk_id` with same-level sibling links in parent-child mode.
+**RAG Chunking (`schema_version = 1` compatible)**: Oversized tables split across chunks by row with repeated headers by default; `--chunk-context` prepends the fixed prefix `[上下文：H1 > H2]` when `heading_path` is non-empty (on `main`, header, heading, and separator budgets are pre-deducted before splitting; in `v0.11.0`, final `token_count` may slightly exceed `--chunk-tokens`); `--chunk-parent-tokens` (strictly greater than `--chunk-tokens`) enables strictly nested parent-child chunking. JSONL emits optional `prev_chunk_id`, `next_chunk_id`, `char_start`, `char_end`, `section_labels`, `page_start`, `page_end`, `block_types`, `title`, `author`, plus `chunk_level` / `parent_chunk_id` with same-level sibling links in parent-child mode.
 
-**Human-View Isolation**: Defaults to `--hidden-policy isolate` (isolating spec-confirmed hidden content; DOCX defaults to `--track-changes accept`, while `markup` emits CriticMarkup with redaction active inside delimiters). Add `--fail-on-hidden` to return exit code `5`. MCP blocks caller `hidden_policy="keep"` downgrades unless started with `--allow-hidden-keep`.
+**Human-View Isolation**: Defaults to `--hidden-policy isolate` (isolating spec-confirmed hidden elements such as `display:none`, `visibility:hidden`, `hidden`, Word `vanish`, hidden sheets/rows/cols/slides; DOCX defaults to `--track-changes accept`, while `markup` emits CriticMarkup with redaction active inside delimiters). Heuristic detections -- including DOCX/PDF white/tiny text and, on `main`, inline `opacity:0` / `font-size:0` plus bounded top-level `<style>` `.class` hiding rules -- are reported as suspects under `isolate` and stripped under `--hidden-policy strict`. Add `--fail-on-hidden` to return exit code `5`. MCP blocks caller `hidden_policy="keep"` downgrades unless started with `--allow-hidden-keep`.
 
 ### Utilities & Optional OCR
 
@@ -91,6 +106,13 @@ Qualitative positioning (no cross-tool head-to-head runs beyond `markitdown` abo
 | `MinerU` | ML PDF layout analysis & scanned OCR | Run `markbrew` offline daily; upgrade scanned/complex PDFs via `--ocr-provider mineru` |
 | `Docling` | Enterprise Python/ML document AI | Prefer `markbrew` for lightweight local CLI, CI batching & `stdio` MCP |
 | `Pandoc` | Haskell markup format conversion | Pandoc excels at publishing conversions; `markbrew` focuses on LLM ingestion, chunking & MCP |
+
+### When NOT to Use `markbrew`
+
+- **Scanned or image-only PDFs out of the box**: Default binaries bundle zero OCR models and exit with code `4` (`NeedsOcr`) rather than silently returning empty text. Enable `--features ocr` with an explicit provider, or route scans through an OCR pipeline.
+- **Borderless invoices, forms, or heavy visual-layout PDFs**: Text-layer PDF extraction relies on `pdf_oxide` without ML layout detection; sparse borderless invoices, chart-heavy slides, or legacy Symbol-font formulas are better served by `pdfplumber`, `MinerU`, or `Docling`.
+- **Browser-grade HTML security boundary**: Static DOM + bounded CSS inspection catches common hidden-text prompt injections (`isolate` / `strict`), but `markbrew` does not execute JavaScript or compute full CSS layouts. Untrusted web pages still need downstream isolation.
+- **Legacy binary Office & multimedia**: `.doc`, `.xls`, `.ppt`, audio/video transcription, desktop GUI, and embedded Python/ONNX inference are explicitly out of scope.
 
 ## Exit Codes
 
