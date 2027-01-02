@@ -1,6 +1,6 @@
 # markbrew 架构设计文档
 
-> 状态：现行版（`v0.11.0` 已正式发布上线，`v0.11.1` 本地发版准备收口中）。
+> 状态：现行版（`v0.11.1` 已正式发布上线）。
 > 面向人类开发者与 AI Agent：**先看第 1 节流程图与分层表，30 秒摸清全局**；切块、可见性、OCR 与目录细节见后续章节。
 
 ## 1. 一页看懂（Agent 速读）
@@ -40,7 +40,7 @@ flowchart TD
 | :--- | :--- | :--- | :--- |
 | 核心库 | `crates/markbrew-core` | 格式嗅探、17 种解析器、IR、隐藏内容隔离与审计、O(N) 净化脱敏、语义切块与父子块、渲染、Token 计量 | 零目录遍历、零线程池、零 CLI 参数 |
 | 可执行层 | `crates/markbrew-cli`（包 `markbrew`） | `clap` 参数、退出码映射、`inspect`、`ignore + rayon` 批处理、可选 `stdio` MCP | `stdout` 仅输出纯净结果或 JSON-RPC 帧 |
-| 可选特性 | `tokens` / `pdf` / `mcp` / `ocr` | 默认开启前 3 项（`v0.11.0` CI Windows x64 Release 为 `22.68 MiB`）；`--no-default-features` 编译出 `4.47 MiB` 瘦身版；`ocr` 默认关闭 | 瘦身版遇 `.pdf` 返回 `3`，`--tokens`/`mcp` 返回 `2`；未编入 `ocr` 传 `--ocr-provider` 返回 `2` |
+| 可选特性 | `tokens` / `pdf` / `mcp` / `ocr` | 默认开启前 3 项（`v0.11.1` CI Windows x64 Release 为 `24.18 MiB`）；`--no-default-features` 编译出 `4.51 MiB` 瘦身版；`ocr` 默认关闭 | 瘦身版遇 `.pdf` 返回 `3`，`--tokens`/`mcp` 返回 `2`；未编入 `ocr` 传 `--ocr-provider` 返回 `2` |
 
 ## 2. 定位与长期边界
 
@@ -265,7 +265,7 @@ markbrew/
 - **OOXML 状态机与命名空间**：`docx.rs` 与 `pptx.rs` 均采用 `NsReader` 兼容 Transitional 与 Strict OOXML URI；DOCX 以 `ParaFrame` + `txbx_stack`、`read_alternate_content_events` 支撑文本框与多分支，并解析脚注／尾注／批注复用 `HiddenPolicy`；PPTX 以 `ShapeFrame` 栈修复组合形状覆盖并跳过含公式分支的 `Fallback`；两者共享 `omml.rs` 输出 LaTeX（表格内自动降级行内公式，未知算子降级保文本并去重告警）。
 - **MCP 沙箱与防降级锁**：`RootGuard` 对根目录与目标路径执行 `canonicalize`、剥离 Windows `\\?\` 前缀并按组件前缀校验，拦截 `..` 穿越与符号链接逃逸；默认拒绝 `hidden_policy="keep"`，仅服务端显式传 `--allow-hidden-keep` 时放开。
 - **PDF 引擎与 `audit_only` 权衡**：锁定 `pdf_oxide >= 0.3.83`（`default-features = false, features = ["legacy-crypto"]`），详见 [PDF 引擎选型基准报告](../bench/PDF-BENCHMARK.md)。`inspect_pdf` 抽样文本层检测采用单页 `has_text_layer`（跳过整文档扫描与 Markdown 渲染）；因 `0.3.83` 仍保留 `drop_offpage_spans` 且 `convert_page_from_spans` 存在多栏／表格限制，PDF 隐藏检测保持诚实的 P2 `audit_only` 模式。
-- **依赖与体积治理**：Rust `edition = "2024"`、`rust-version = "1.92"`、`resolver = "3"`、Release `opt-level = 3 / lto = "thin" / strip = true / panic = "abort"`；`deny.toml` 仅为 `webpki-root-certs` 精确放行 `CDLA-Permissive-2.0`；`v0.11.0` CI Windows x64 Release 为默认版 `22.68 MiB` / 瘦身版 `4.47 MiB`。
+- **依赖与体积治理**：Rust `edition = "2024"`、`rust-version = "1.92"`、`resolver = "3"`、Release `opt-level = 3 / lto = "thin" / strip = true / panic = "abort"`；`deny.toml` 仅为 `webpki-root-certs` 精确放行 `CDLA-Permissive-2.0`；`v0.11.1` CI Windows x64 Release 为默认版 `24.18 MiB` / 瘦身版 `4.51 MiB`。
 - **协议**：`MITNC-1.1`（[LICENSE](../LICENSE)），`Cargo.toml` 统一使用 `license-file = "LICENSE"`。
 
 ## 6. 版本演进
@@ -277,4 +277,4 @@ markbrew/
 - **`v0.9.0`**：新增可选 `--chunk-context` 面包屑注入与 JSONL 导航元数据（`prev_chunk_id` / `next_chunk_id` / `char_start` / `char_end`，保持 `schema_version = 1`）。
 - **`v0.10.0`（已发布）**：修复 `find_chunk_char_span` 失配伪造偏移、`Block::List`/`Block::Quote` 切分粘连与 `extract_overlap_suffix` 中文空格／多行结构／非首行表格／词边界隐患；默认启用超大表跨块按行拆分并重复表头；新增可选 `--chunk-parent-tokens` / `chunk_parent_tokens` 两阶段嵌套父子块切块（同层导航链，`schema_version = 1` 兼容）。
 - **`v0.11.0`（已发布）**：新增 DOCX 显式修订痕迹模式（`--track-changes accept|markup` 与 MCP `track_changes`，默认 `accept` 保持 Human-View；`markup` 输出 CriticMarkup 且 `cn_format` 保护定界符、`redact` 穿透脱敏）；对齐 ODT 脚注／尾注／批注（复用 `docx::format_comment_paragraph`）；为 `Chunk` IR 与 `JsonlChunkRecord` 新增可选 `section_labels`、`page_start`/`page_end`、`block_types` 与 `title`/`author` 透传（保持 `schema_version = 1`）。
-- **`v0.11.1`（本地收口，待发布）**：升级 `pdf_oxide` 至 `0.3.83` 并将 `inspect_pdf` 抽样检测切换为单页 `has_text_layer`；新增 PDF 拉丁连字零分配展开、HTML 有界 `<style>` `.class` 与内联启发式隐藏检测、以及 `--chunk-context` 预算预扣；补充 Release 构建路径重映射与 `.gitignore` 私钥防护。
+- **`v0.11.1`（已发布）**：升级 `pdf_oxide` 至 `0.3.83` 并将 `inspect_pdf` 抽样检测切换为单页 `has_text_layer`；新增 PDF 拉丁连字零分配展开、HTML 有界 `<style>` `.class` 与内联启发式隐藏检测、以及 `--chunk-context` 预算预扣；补充 Release 构建路径重映射与 `.gitignore` 私钥防护。
