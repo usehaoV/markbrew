@@ -6,7 +6,7 @@ Pour in messy docs. Brew pure Markdown for LLMs.
 
 A pure-Rust, single-binary document-to-Markdown CLI and `stdio` MCP Server with **zero Python** and **zero ONNX** dependencies. Convert office docs, PDFs, web pages, emails, and structured text offline into clean, redacted, chunk-ready Markdown, JSON, or JSONL.
 
-> **Why markbrew (`v0.11.0`)**: **17 offline formats** | **60.1×** faster batch wall clock & **5.0×** lower RSS vs `markitdown 0.1.10` (`v0.1.0`, 14 light samples) | Single binary (`22.68 MiB` default / `4.47 MiB` slim) | Default hidden-content isolation, DOCX tracked-changes markup, repeated-header table splitting, and RAG provenance chunking.
+> **Why markbrew (`v0.11.1`)**: **17 offline formats** | **60.1×** faster batch wall clock & **5.0×** lower RSS vs `markitdown 0.1.10` (`v0.1.0`, 14 light samples) | Single binary (`22.68 MiB` default / `4.47 MiB` slim) | Default hidden-content isolation, DOCX tracked-changes markup, repeated-header table splitting, and RAG provenance chunking.
 
 ## Install
 
@@ -59,7 +59,7 @@ Exposes 4 read-only tools: `list_files`, `analyze_markdown`, `convert_file`, and
 | Category | Formats (aliases) | Key Highlights |
 | :--- | :--- | :--- |
 | Office & E-books | `.docx` `.xlsx` `.pptx` `.epub` `.odt` | ZIP bomb guards, DOCX/PPTX OMML-to-LaTeX math, DOCX tracked changes (`--track-changes`), DOCX/ODT footnotes/endnotes/comments, PPTX notes, EPUB `spine` order |
-| PDF | Text-layer `.pdf` (optional `pdf` feature) | `--pages` ranges, multi-column & tables, Latin ligature expansion (`main`), scanned-PDF detection (exit `4`) |
+| PDF | Text-layer `.pdf` (optional `pdf` feature) | `--pages` ranges, multi-column & tables, Latin ligature expansion, fast single-page text-layer sampling, scanned-PDF detection (exit `4`) |
 | Tables & Web | `.csv` (`.tsv`) `.html` (`.htm`) | Delimiter detection, script/style stripping, `title` / `author` extraction, hidden-markup isolation |
 | Structured & Text | `.json` `.xml` `.eml` `.rtf` `.ipynb` `.yaml` `.toml` `.log` `.txt` (`.md`) | Flat JSON arrays to tables, IPYNB skipping base64 images, ANSI-stripped deduplicated logs, GBK/Big5 auto-decode |
 
@@ -67,9 +67,9 @@ Exposes 4 read-only tools: `list_files`, `analyze_markdown`, `convert_file`, and
 
 **Presets**: `--preset llm` (strip-links + CJK typography cleanup), `rag` (`llm` + frontmatter + `512/64` chunking), `safe` (`llm` + 6-category offline redaction). Passing `--chunk-tokens` explicitly skips the preset `64` overlap unless `--chunk-overlap` is set.
 
-**RAG Chunking (`schema_version = 1` compatible)**: Oversized tables split across chunks by row with repeated headers by default; `--chunk-context` prepends the fixed prefix `[上下文：H1 > H2]` when `heading_path` is non-empty (on `main`, header, heading, and separator budgets are pre-deducted before splitting; in `v0.11.0`, final `token_count` may slightly exceed `--chunk-tokens`); `--chunk-parent-tokens` (strictly greater than `--chunk-tokens`) enables strictly nested parent-child chunking. JSONL emits optional `prev_chunk_id`, `next_chunk_id`, `char_start`, `char_end`, `section_labels`, `page_start`, `page_end`, `block_types`, `title`, `author`, plus `chunk_level` / `parent_chunk_id` with same-level sibling links in parent-child mode.
+**RAG Chunking (`schema_version = 1` compatible)**: Oversized tables split across chunks by row with repeated headers by default; `--chunk-context` prepends the fixed prefix `[上下文：H1 > H2]` when `heading_path` is non-empty and pre-deducts header, pending-heading, and separator budgets before splitting; `--chunk-parent-tokens` (strictly greater than `--chunk-tokens`) enables strictly nested parent-child chunking. JSONL emits optional `prev_chunk_id`, `next_chunk_id`, `char_start`, `char_end`, `section_labels`, `page_start`, `page_end`, `block_types`, `title`, `author`, plus `chunk_level` / `parent_chunk_id` with same-level sibling links in parent-child mode.
 
-**Human-View Isolation**: Defaults to `--hidden-policy isolate` (isolating spec-confirmed hidden elements such as `display:none`, `visibility:hidden`, `hidden`, Word `vanish`, hidden sheets/rows/cols/slides; DOCX defaults to `--track-changes accept`, while `markup` emits CriticMarkup with redaction active inside delimiters). Heuristic detections -- including DOCX/PDF white/tiny text and, on `main`, inline `opacity:0` / `font-size:0` plus bounded top-level `<style>` `.class` hiding rules -- are reported as suspects under `isolate` and stripped under `--hidden-policy strict`. Add `--fail-on-hidden` to return exit code `5`. MCP blocks caller `hidden_policy="keep"` downgrades unless started with `--allow-hidden-keep`.
+**Human-View Isolation**: Defaults to `--hidden-policy isolate` (isolating spec-confirmed hidden elements such as `display:none`, `visibility:hidden`, `hidden`, Word `vanish`, hidden sheets/rows/cols/slides; DOCX defaults to `--track-changes accept`, while `markup` emits CriticMarkup with redaction active inside delimiters). Heuristic detections -- including DOCX/PDF white/tiny text, inline `opacity:0` / `font-size:0`, and bounded top-level `<style>` `.class` hiding rules -- are reported as suspects under `isolate` and stripped under `--hidden-policy strict`. Add `--fail-on-hidden` to return exit code `5`. MCP blocks caller `hidden_policy="keep"` downgrades unless started with `--allow-hidden-keep`.
 
 ### Utilities & Optional OCR
 
@@ -134,15 +134,15 @@ cargo build --release --features ocr -p markbrew  # With optional external OCR (
 ```
 
 <details>
-<summary>Recent Releases: Value at a Glance (<code>v0.7.0</code>--<code>v0.11.0</code>)</summary>
+<summary>Recent Releases: Value at a Glance (<code>v0.8.0</code>--<code>v0.11.1</code>)</summary>
 
 | Version | Pain Point Solved | Core Gain |
 | :--- | :--- | :--- |
+| `v0.11.1` | Upstream PDF perf regression & heavy inspect sampling, ligature garbling, CSS hiding gaps, context-header budget overrun | `pdf_oxide 0.3.83` + single-page `has_text_layer` inspect; PDF Latin ligature expansion; HTML `<style>` `.class` & inline heuristic hiding; `--chunk-context` budget pre-deduction |
 | `v0.11.0` | Lost review revisions & ODT notes; missing RAG page/type/meta filters | DOCX `--track-changes markup` (with redaction guard); ODT footnotes/endnotes/annotations; optional JSONL `section_labels`, `page_start`/`page_end`, `block_types`, `title`/`author` |
 | `v0.10.0` | Oversized tables, missing parent-child recall, list/quote/offset bugs | Default row-wise table splitting with repeated headers; opt-in nested parent-child chunking; honest `None` offsets, clean lists/quotes & Chinese overlap |
 | `v0.9.0` | Context-blind chunks & fragile offsets | Optional `--chunk-context` breadcrumbs + JSONL neighbor IDs & char spans |
 | `v0.8.0` | MinerU HTML tables & dropped DOCX notes | Default light GFM normalization for MinerU v4; DOCX footnotes/endnotes/comments |
-| `v0.7.0` | Scanned PDFs blocked | Opt-in `--features ocr` routing (3 providers, cache & dry-run) |
 
 </details>
 

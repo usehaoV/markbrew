@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.11.1] - 2027-01-02
+
+**Summary**: Upgrades `pdf_oxide` to `0.3.83` (faster text/table extraction and safer JBIG2/warning bounds), switches `inspect` PDF sampling to single-page `has_text_layer`, expands PDF Latin ligatures, closes HTML CSS heuristic hiding gaps, and pre-deducts `--chunk-context` budgets so chunks stay within token limits.
+
+### Fixed
+
+- **Upstream `pdf_oxide` `0.3.83` & single-page PDF `inspect` sampling**: Bumped `pdf_oxide` minimum pin and lockfile from `0.3.82` to `0.3.83` (recovering CMap/table extraction speed, WinAnsi bullet / ligature / word-gap fixes, JBIG2 bounds, and 1,000-warning cap). Switched `inspect_pdf` sampling (still capped at 5 pages) from full-page `to_markdown` to single-page `has_text_layer`, avoiding whole-document running-artifact scans and layout rendering, propagating encrypted-PDF authentication errors cleanly, and adding regression coverage for empty text objects, whitespace-only, clipped, and off-page PDFs.
+- **PDF Latin ligature expansion**: Added zero-allocation fast-path `expand_latin_ligatures` in `pdf.rs` to expand `U+FB00..=U+FB06` Latin ligatures (`ff`/`fi`/`fl`/`ffi`/`ffl`/`st`) while keeping mathematical italic glyphs untouched.
+- **HTML heuristic hidden-content coverage**: Added a bounded `64 KiB` top-level `<style>` `.class` rule extractor (skipping `@media`/`@keyframes`/pseudo-classes) plus inline `opacity:0`, `font-size:0`, white-on-white, and off-screen negative-offset checks in `html.rs`, classified as `HiddenBasis::Heuristic` (`KeptSuspect` in `isolate` with inner `SpecRule` still isolated, fully stripped in `strict`).
+- **`--chunk-context` budget pre-deduction**: Pre-deducted `[上下文：...]\n\n` breadcrumb headers, multi-paragraph `\n\n` separators, and pending heading blocks upfront in both flat and parent-child chunking (`chunker.rs`) so final `token_count` stays within `--chunk-tokens` / `--chunk-parent-tokens` budgets without changing `schema_version = 1`.
+
+### Changed
+
+- **Build hygiene & docs**: Added `--remap-path-prefix` path remapping to Release builds, hardened `.gitignore` against common private-key files, expanded bilingual README MCP client config and suitability boundaries, and updated `README.md`, `README.en.md`, `docs/architecture.md`, and `ROADMAP.md` for `v0.11.1` (rolling the 5-release value table to `v0.8.0`--`v0.11.1`; Windows x64 binary size labels retain `v0.11.0` CI measurements pending the `v0.11.1` tag build).
+
 ## [0.11.0] - 2026-12-29
 
 **Summary**: Adds opt-in DOCX tracked-changes markup (`--track-changes accept|markup`, preserving Human-View by default), aligns ODT footnotes/endnotes/annotations with DOCX, and enriches RAG JSONL chunks with optional provenance and metadata fields (`section_labels`, `page_start`, `page_end`, `block_types`, `title`, `author`) while keeping `schema_version = 1` backward-compatible.
