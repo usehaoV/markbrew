@@ -26,7 +26,7 @@ htmd = { version = "0.8", features = ["rcdom"] }
 html5ever = "0.40"
 ignore = "0.4"
 markup5ever_rcdom = "0.40"
-pdf_oxide = { version = "0.3", default-features = false, features = ["legacy-crypto"] }
+pdf_oxide = { version = "0.3.83", default-features = false, features = ["legacy-crypto"] }
 quick-xml = "0.43"
 rayon = "1"
 rmcp = { version = "3.17", default-features = false, features = ["server", "macros", "transport-io"] }

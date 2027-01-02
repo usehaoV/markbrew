@@ -451,30 +451,45 @@ fn inspect_pdf(bytes: &[u8], report: &mut InspectReport) {
         Err(_) => (None, None, None),
     };
 
-    // 抽样最多 5 页（前 3 页；若全空且总页数 > 3，补抽中间页与末页）判断是否存在文本层。
+    // 抽样最多 5 页（前 3 页；若均无文本层且总页数 > 3，补抽中间页与末页）判断是否存在可用文本层。
+    // 使用 pdf_oxide 0.3.83+ 的单页 `has_text_layer`：跳过整文档页眉页脚扫描与 Markdown 渲染，
+    // 且不会把空文本对象、纯空格、裁剪路径或画布外文本误判为可用文本层。
     let mut sample_indices: Vec<usize> = (0..page_count.min(PDF_SAMPLE_HEAD_PAGES)).collect();
-    let mut text_found = false;
-    let mut sampled_pages = 0usize;
-
-    for idx in sample_indices.drain(..) {
-        sampled_pages += 1;
-        if let Ok(md) = pdf_doc.to_markdown(idx, &Default::default())
-            && md.chars().any(|c| !c.is_whitespace())
-        {
-            text_found = true;
-            break;
+    if page_count > PDF_SAMPLE_HEAD_PAGES {
+        for extra_idx in [page_count / 2, page_count - 1] {
+            if extra_idx >= PDF_SAMPLE_HEAD_PAGES && !sample_indices.contains(&extra_idx) {
+                sample_indices.push(extra_idx);
+            }
         }
     }
 
-    if !text_found && page_count > PDF_SAMPLE_HEAD_PAGES {
-        for extra_idx in [page_count / 2, page_count - 1] {
-            if extra_idx >= PDF_SAMPLE_HEAD_PAGES {
-                sampled_pages += 1;
-                if let Ok(md) = pdf_doc.to_markdown(extra_idx, &Default::default())
-                    && md.chars().any(|c| !c.is_whitespace())
-                {
-                    text_found = true;
-                    break;
+    let mut text_found = false;
+    let mut sampled_pages = 0usize;
+
+    for idx in sample_indices {
+        sampled_pages += 1;
+        match pdf_doc.has_text_layer(idx) {
+            Ok(true) => {
+                text_found = true;
+                break;
+            }
+            Ok(false) => {}
+            Err(err) => {
+                if let CoreError::EncryptedOrProtected(msg) = map_pdf_error(err) {
+                    report.encrypted = true;
+                    report.supported = false;
+                    report.warnings.push(msg.clone());
+                    report.error = Some(msg);
+                    report.pdf = Some(PdfInspectInfo {
+                        page_count,
+                        sampled_pages,
+                        text_layer_detected: None,
+                        encrypted: true,
+                        title,
+                        author,
+                        created_at,
+                    });
+                    return;
                 }
             }
         }
@@ -775,6 +790,90 @@ mod tests {
         assert!(!mixed.needs_ocr);
         assert_eq!(
             mixed.pdf.as_ref().and_then(|p| p.text_layer_detected),
+            Some(true)
+        );
+    }
+
+    #[cfg(feature = "pdf")]
+    fn build_minimal_pdf(content_stream: &str) -> Vec<u8> {
+        let mut out = Vec::from(b"%PDF-1.4\n".as_slice());
+        let mut offsets = vec![0usize];
+
+        let mut push_obj = |id: usize, body: &str| {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{id} 0 obj\n{body}\nendobj\n").as_bytes());
+        };
+
+        push_obj(1, "<< /Type /Catalog /Pages 2 0 R >>");
+        push_obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        push_obj(
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        );
+        push_obj(4, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+        push_obj(
+            5,
+            &format!(
+                "<< /Length {} >>\nstream\n{content_stream}\nendstream",
+                content_stream.len()
+            ),
+        );
+
+        let xref_offset = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n", offsets.len()).as_bytes());
+        out.extend_from_slice(b"0000000000 65535 f \n");
+        for off in &offsets[1..] {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+                offsets.len()
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    #[cfg(feature = "pdf")]
+    #[test]
+    fn inspect_pdf_treats_empty_whitespace_clipped_and_offpage_text_as_no_text_layer() {
+        let non_visible_cases = [
+            ("empty_text_object.pdf", "BT ET"),
+            (
+                "whitespace_only.pdf",
+                "BT /F1 12 Tf 72 700 Td (     ) Tj ET",
+            ),
+            (
+                "offpage_only.pdf",
+                "BT /F1 12 Tf 900 900 Td (OFF_PAGE) Tj ET",
+            ),
+            (
+                "clipped_only.pdf",
+                "q 0 0 1 1 re W n BT /F1 12 Tf 72 580 Td (CLIPPED) Tj ET Q",
+            ),
+        ];
+
+        for (name, stream) in non_visible_cases {
+            let bytes = build_minimal_pdf(stream);
+            let report =
+                inspect_bytes(name, &bytes, &InspectOptions::default()).expect("inspect succeeds");
+            assert_eq!(report.format, Some(FormatKind::Pdf), "case {name}");
+            assert!(report.supported, "case {name}");
+            assert!(report.needs_ocr, "case {name} should require OCR");
+            assert_eq!(
+                report.pdf.as_ref().and_then(|p| p.text_layer_detected),
+                Some(false),
+                "case {name} should not detect usable text layer"
+            );
+        }
+
+        let visible_pdf = build_minimal_pdf("BT /F1 12 Tf 72 700 Td (Hello markbrew) Tj ET");
+        let visible = inspect_bytes("visible.pdf", &visible_pdf, &InspectOptions::default())
+            .expect("inspect visible pdf");
+        assert!(!visible.needs_ocr);
+        assert_eq!(
+            visible.pdf.as_ref().and_then(|p| p.text_layer_detected),
             Some(true)
         );
     }
